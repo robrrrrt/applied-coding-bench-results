@@ -6,7 +6,7 @@ ACB is the harness: fixtures, grading, runtime epochs and profiles. It names no 
 
 - **Campaigns**: each is a set of models run through the same fixtures to answer stated questions. A campaign records its hypotheses, fixture set, runtime epoch, profiles, and each model build's metadata.
 - **Results**: the sample records each campaign produced, with the ACB commit that produced them.
-- **The comparison site**, built from these results by the ACB commit named in [`ACB_REF`](ACB_REF), and the generated tables in [`RESULTS.md`](RESULTS.md).
+- **The comparison site**, built from these results by the ACB tag or commit named in [`ACB_REF`](ACB_REF) (one tag per campaign, such as `campaign/2026-12-oqh-builds`), and the generated tables in [`RESULTS.md`](RESULTS.md).
 
 ## Layout
 
