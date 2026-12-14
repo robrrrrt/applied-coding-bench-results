@@ -6,15 +6,24 @@ ACB is the harness: fixtures, grading, runtime epochs and profiles. It names no 
 
 - **Campaigns**: each is a set of models run through the same fixtures to answer stated questions. A campaign records its hypotheses, fixture set, runtime epoch, profiles, and each model build's metadata.
 - **Results**: the sample records each campaign produced, with the ACB commit that produced them.
-- **The comparison site**, built from these results with a pinned ACB version (to come).
+- **The comparison site**, built from these results by the ACB commit named in [`ACB_REF`](ACB_REF), and the generated tables in [`RESULTS.md`](RESULTS.md).
 
 ## Layout
 
 ```
 campaigns/<campaign-id>/
   campaign.json                 hypotheses, fixture set, runtime epoch(s), profiles, builds
-  <epoch>/<model-build>/        (to come) result records for one build under one epoch and profile
+  <epoch>/runs/<run>/           fixture-results.json (exported by ACB) and a README for one run
 ```
+
+Rebuild the tables and site with the pinned harness:
+
+```sh
+git -C ../applied-coding-bench checkout "$(cat ACB_REF)"
+python3.12 ../applied-coding-bench/tools/public_site.py --results . --out site
+```
+
+Import a run: `python3.12 ../applied-coding-bench/tools/public_site.py --results . --import-results <matrix.json> --into campaigns/<id>/<epoch>/runs/<run>`.
 
 Builds are described by what they are, read from the checkpoint, not from its name: model family, quantization format (for oQh: v1 or v2-trellis; `e` builds are plain affine), build backend (Metal, CUDA, or Metal with CUDA trellis search), builder commit and Hugging Face revision. Rows that differ in any of these are separate rows.
 
