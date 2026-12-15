@@ -1,0 +1,10 @@
+# R2 runs, in progress
+
+Results so far for the [2026-12 oQh builds campaign](../campaign.json), on runtime epoch R2, as of December 15, 2026. The campaign is partway through: pass 1 of every active fixture for every local build comes first, then pass 2. Fixtures a build has not reached yet show as "Not run" in [RESULTS.md](../../../RESULTS.md).
+
+Each folder under `runs/` holds the `fixture-results.json` exported by ACB from one results folder. A build can have two:
+
+- `runs/<build>/`: the build's first results folder, which may already hold two passes of the fixtures it started with.
+- `runs/<build>-x/`: fixtures the build reached after that, run one pass at a time.
+
+The tables merge both into one row per build. Passes are not seeded, so one pass is one sample, not a stable rate.
