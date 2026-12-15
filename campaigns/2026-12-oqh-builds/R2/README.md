@@ -8,3 +8,5 @@ Each folder under `runs/` holds the `fixture-results.json` exported by ACB from 
 - `runs/<build>-x/`: fixtures the build reached after that, run one pass at a time.
 
 The tables merge both into one row per build. Passes are not seeded, so one pass is one sample, not a stable rate.
+
+Display labels come from each build's `label` in [campaign.json](../campaign.json), in one form: quantization, then format and build backend in parentheses, such as "oQ2h (v2-trellis CUDA-built)", "oQ2h (v1 Metal-built)" or "oQ6e (affine CUDA-built)".
