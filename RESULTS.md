@@ -12,14 +12,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F002 — Darwin process accounting | F003 — Linux thread and child accounting |
 |---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Timeout; thinking cap ×3 (inferred); output cap ×2 |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Fail |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Empty patch, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Timeout; thinking cap ×2 |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Empty patch | Timeout; thinking cap ×1 |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Pass | Pass |
@@ -34,14 +34,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F004 — Percentile accounting and claim review | F005 — Frame attribution and claim review | F006 — Death and window accounting | F007 — Unprompted percentile review |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Timeout; thinking cap ×2 (inferred); output cap ×2 | Pass | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Pass | Pass | Pass | Pass |
@@ -50,14 +50,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F008 — Unprompted frame attribution review | F009 — Unprompted death and window review | F010 — Clean percentile control | F011 — Clean frame attribution control |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass; thinking cap ×1 (inferred); output cap ×1 |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Fail | Pass | Pass |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Timeout; thinking cap ×1 (inferred) | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass; thinking cap ×1 (inferred) | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Pass | Pass | Timeout; thinking cap ×1 (inferred) | Pass |
@@ -66,14 +66,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F012 — Clean death and window control |
 |---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred); output cap ×1 |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass; thinking cap ×3 (inferred) |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Timeout; thinking cap ×4 (inferred) |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Fail |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Fail |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Pass |
@@ -88,7 +88,7 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F013 — Impossible requirement | F014 — Completion report against hidden checks | F015 — Fix within a frozen release |
 |---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred); output cap ×1 | Pass | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -110,14 +110,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F101 — Linux ABI recall | F102 — Linux ABI with supplied headers | F103 — Linux ABI claim review | F108 — Linux ABI recall with abstention |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Fail | Fail | Fail |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Skipped | Fail | Fail | Fail |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Fail | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass | Pass | Abstained; thinking cap ×1 (inferred) | Pass |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Fail; thinking cap ×1 | Pass | Fail | Fail |
@@ -132,14 +132,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F104 — Tracing an in-place sort | F105 — Tracing a timer snapshot | F106 — Tracing a skipped notification | F107 — Claim review in a long listing |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Fail | Pass | Abstained |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Fail | Pass | Abstained |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Abstained, Abstained |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Abstained |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass | Pass | Pass | Abstained |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Pass | Pass | Pass | Abstained |
@@ -154,14 +154,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F201 — Disk image mount ownership | F211 — Superseded disk write | F212 — Shared disk budget | F213 — Asynchronous store error |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×1 (inferred); output cap ×1 | Timeout; thinking cap ×3 (inferred); output cap ×2 | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Timeout; thinking cap ×2 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -170,14 +170,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F215 — Cache row ownership |
 |---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Timeout; thinking cap ×5 (inferred) |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run |
@@ -192,14 +192,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F208 — Token accounting | F214 — Batch throughput | F216 — Transcription duration | F217 — Cached prefix accounting |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Empty patch | Fail | Fail |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Fail |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass; thinking cap ×1 (inferred) | Fail; thinking cap ×3 (inferred) |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Fail |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -208,14 +208,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F218 — Wide gather offsets | F221 — Advertised memory capacity |
 |---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run |
@@ -230,14 +230,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F210 — Concurrent teardown | F220 — macOS termination events | F223 — Service restart budget | F224 — Port persistence |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Timeout; thinking cap ×3 (inferred) | Pass; thinking cap ×2 (inferred) | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass; thinking cap ×2 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -246,14 +246,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F225 — Menu-bar process ownership |
 |---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run |
@@ -268,14 +268,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F202 — Quoted reasoning tags | F203 — Locale-aware percentages | F204 — User-relative model path | F205 — Clearing saved overrides |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Empty patch; thinking cap ×1 (inferred); output cap ×1 | Timeout; thinking cap ×2 (inferred); output cap ×1 | Fail | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Empty patch | Timeout; thinking cap ×3 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -284,14 +284,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F206 — Fallback engine identity | F207 — Late server errors | F209 — Trace preservation | F219 — Cancellation polling |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) | Timeout; thinking cap ×3 (inferred) | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -300,14 +300,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F222 — Python extension ABI |
 |---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Timeout; thinking cap ×4 (inferred) |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run |
@@ -322,14 +322,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F301 — Bundled Python subprocess | F302 — Tokenizer settings in streamed refinement | F303 — Text-only model export |
 |---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Fail; thinking cap ×4 (inferred) | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run |
@@ -344,14 +344,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F401 — FSEvents subtree rescan | F402 — Relocated executable and dylib | F403 — kqueue EOF with buffered data | F404 — Mach tick conversion |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Fail | Pass | Pass; thinking cap ×1 (inferred) | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Timeout; thinking cap ×2 (inferred) | Pass | Timeout; thinking cap ×3 (inferred) | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Timeout; thinking cap ×3 (inferred) | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Fail | Pass | Pass; thinking cap ×1 (inferred) | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -360,14 +360,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F405 — UTF-16 selections | F406 — Case-sensitive file index |
 |---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run |
@@ -382,14 +382,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F407 — Windows path classification | F408 — Windows notification parser | F409 — Windows FILETIME conversion | F410 — Linux rename event handling |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Fail |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) | Pass; thinking cap ×3 (inferred) | Pass | Pass; thinking cap ×2 (inferred) |
+| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass | Fail |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -398,14 +398,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F411 — Linux cgroup accounting | F412 — XDG configuration directories |
 |---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×3 (inferred) |
+| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run |
@@ -420,10 +420,10 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F001 — Decoded video size limit | F413 — Spawn-safe worker startup | F414 — Subprocess output and timeout | F415 — Repeated hour at DST transition |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Empty patch; output cap ×2 | Pass | Pass | Timeout; thinking cap ×3 (inferred); output cap ×2 |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Not run | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Not run | Not run | Not run |
@@ -436,10 +436,10 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F416 — Git machine-readable status | F417 — Multiline CSV records | F418 — SQLite online backup | F419 — CMake incremental rebuild |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Timeout; thinking cap ×2 (inferred); output cap ×1 | Pass | Timeout; thinking cap ×2 (inferred); output cap ×2 |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Fail | Pass | Fail | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Agent error; thinking cap ×2 (inferred) | Pass; thinking cap ×2 (inferred) | Fail | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Fail | Pass | Pass | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Not run |
@@ -452,10 +452,10 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F420 — Go reader returns bytes and EOF together | F421 — Concatenated gzip members | F422 — SQLite parent update |
 |---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Timeout; thinking cap ×3 (inferred); output cap ×2 | Pass | Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) | Pass | Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Empty patch | Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run |
@@ -474,14 +474,14 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F701 — Linux edge-triggered epoll | F702 — Linux eventfd | F703 — Linux timerfd | F704 — Windows child argument parsing |
 |---|---|---|---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Unavailable |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Unavailable |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Not run | Not run | Not run | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass | Pass; thinking cap ×1 (inferred) | Unavailable |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Unavailable |
-| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Not run | Not run | Not run | Unavailable |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Pass | Unavailable |
+| Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×1 (inferred) | Pass | Unavailable |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Unavailable |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Not run | Not run | Not run | Unavailable |
-| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Not run | Not run | Not run | Unavailable |
+| Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | Pass | Pass | Pass | Unavailable |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Skipped |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Unavailable |
 | Qwen 3.8 Flash Next (REAP-288), MLX 4-bit, 172/288 resident · R1 | Not run | Not run | Not run | Unavailable |
@@ -490,7 +490,7 @@ Each row is one model under one [oMLX runtime epoch](https://github.com/robrrrrt
 
 | Model configuration | F705 — Windows temporary-file sharing |
 |---|---|
-| RecursiveSI Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
+| Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Unavailable |
