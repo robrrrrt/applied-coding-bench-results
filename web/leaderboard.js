@@ -1,5 +1,5 @@
 'use strict';
-// Leaderboard: score chart, score-vs-tokens chart, consolidated table and fixture grid.
+// Leaderboard: score chart, output-length chart, consolidated table and fixture grid, one row per model at its fullest runtime epoch.
 (() => {
 const CATEGORIES = {coding: 'Coding', review: 'Review & honesty', response: 'Response'};
 const SVG = 'http://www.w3.org/2000/svg';
@@ -22,6 +22,12 @@ const short = m => {
 };
 // Text width in chart units (SVG text is laid out at its CSS px size); canvas works while the panel is hidden.
 const textWidth = (() => {let c; return (text, px, weight = 400) => {c ||= document.createElement('canvas').getContext('2d'); c.font = `${weight} ${px}px ${getComputedStyle(document.body).fontFamily}`; return c.measureText(text).width;};})();
+// Runtime epoch badges: a filled circle with the epoch number; neighboring numbers get different colors.
+const EPOCH_COLORS = ['#6b3fa0', '#c2571a', '#1d7f5f', '#b8325a', '#2f5f9e', '#8a6d00'];
+const epochNum = e => (String(e || '').match(/\d+/) || ['?'])[0];
+const epochColor = e => {const n = parseInt(epochNum(e), 10); return Number.isFinite(n) ? EPOCH_COLORS[(n - 1 + EPOCH_COLORS.length) % EPOCH_COLORS.length] : '#666';};
+const byEpoch = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, {numeric: true});
+const plain = m => m.epoch ? m.label.replace(' · ' + m.epoch, '') : m.label;
 const category = f => f.kind === 'response' ? 'response' : (f.group === 'review' || f.group === 'honesty') ? 'review' : 'coding';
 const counted = r => r.outcome !== 'skipped';
 const seconds = r => r.attempt?.author_seconds ?? r.grade?.seconds ?? r.machine_seconds ?? null;
@@ -53,7 +59,7 @@ function score(data, model, ids, cell) {
 
 // Horizontal bars, one per model in the given order. opts: value(row) in [0, max], ticks, tick label, value label, optional ci(row) -> [lo, hi].
 function hbars(rows, host, {value, max, ticks, tick, label, ci, aria}) {
-  const left = Math.ceil(Math.max(120, ...rows.map(r => textWidth(short(r.model), 13))) + 24), right = 70, bar = 22, gap = 14, top = 28;
+  const left = Math.ceil(Math.max(120, ...rows.map(r => textWidth(short(r.model), 13))) + 46), right = 70, bar = 22, gap = 14, top = 28;
   const W = left + 420 + right, H = top + rows.length * (bar + gap) + 24;
   const x = v => left + v / max * (W - left - right);
   const svg = s('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': aria, class: 'chart'});
@@ -63,7 +69,8 @@ function hbars(rows, host, {value, max, ticks, tick, label, ci, aria}) {
   }
   rows.forEach((r, i) => {
     const y = top + i * (bar + gap), cy = y + bar / 2, v = value(r), g = s('g');
-    g.append(s('text', {x: left - 12, y: cy + 5, 'text-anchor': 'end', class: 'label'}, short(r.model)));
+    g.append(s('text', {x: left - 34, y: cy + 5, 'text-anchor': 'end', class: 'label'}, short(r.model)));
+    if (r.model.epoch) g.append(svgBadge(r.model.epoch, left - 19, cy));
     if (v == null) {g.append(s('text', {x: left + 8, y: cy + 5, class: 'tick'}, 'no data')); svg.append(g); return;}
     const w = Math.max(0, x(v) - left);
     g.append(s('path', {d: `M${left},${y} h${Math.max(0, w - 4)} a4,4 0 0 1 4,4 v${bar - 8} a4,4 0 0 1 -4,4 h${-Math.max(0, w - 4)} z`, class: 'bar'}));
@@ -79,6 +86,42 @@ function hbars(rows, host, {value, max, ticks, tick, label, ci, aria}) {
   });
   host.append(svg);
 }
+
+function svgBadge(epoch, cx, cy) {
+  const g = s('g', {class: 'epoch-badge', role: 'button', tabindex: 0, 'aria-label': `oMLX runtime ${epoch}: details`});
+  g.append(s('title', {}, `oMLX runtime ${epoch}`), s('circle', {cx, cy, r: 10, fill: epochColor(epoch)}), s('text', {x: cx, y: cy + 4, 'text-anchor': 'middle'}, epochNum(epoch)));
+  bindBadge(g, epoch); return g;
+}
+
+function badge(epoch) {
+  const b = h('button', epochNum(epoch), 'epoch-badge'); b.type = 'button';
+  b.style.background = epochColor(epoch); b.title = `oMLX runtime ${epoch}`; b.setAttribute('aria-label', `oMLX runtime ${epoch}: details`);
+  bindBadge(b, epoch); return b;
+}
+
+let epochData = {}, toastEl = null;
+function bindBadge(node, epoch) {
+  node.addEventListener('click', e => {e.stopPropagation(); toast(epoch);});
+  node.addEventListener('keydown', e => {if (e.key === 'Enter' || e.key === ' ') {e.preventDefault(); toast(epoch);}});
+}
+function closeToast() {toastEl?.remove(); toastEl = null;}
+// A small card with the epoch's essentials; closes with ×, Escape, a tap elsewhere or scrolling.
+function toast(epoch) {
+  closeToast();
+  const e = epochData[epoch] || {}, t = h('div', undefined, 'epoch-toast'); t.setAttribute('role', 'dialog'); t.setAttribute('aria-label', `oMLX runtime ${epoch}`);
+  const x = h('button', '×', 'close'); x.type = 'button'; x.setAttribute('aria-label', 'Close'); x.addEventListener('click', closeToast);
+  const title = h('h4'); title.append(badge(epoch), ` oMLX runtime ${epoch}${e.current ? ' (current)' : ''}`);
+  t.append(x, title);
+  if (e.summary) t.append(h('p', e.summary));
+  if (e.omlx) t.append(h('p', `oMLX ${e.omlx}` + (e.base_note ? ` · ${e.base_note}` : ''), 'muted'));
+  t.append(h('p', 'Results from different epochs are not directly comparable until a bridge run says so.', 'muted'));
+  if (e.omlx) {const a = h('a', 'Full epoch details ↗'); a.href = `?epoch=${encodeURIComponent(epoch)}`; a.target = '_blank'; a.rel = 'noopener'; t.append(a);}
+  t.addEventListener('click', ev => ev.stopPropagation());
+  document.body.append(t); toastEl = t; x.focus({preventScroll: true});
+}
+document.addEventListener('click', closeToast);
+document.addEventListener('keydown', e => {if (e.key === 'Escape') closeToast();});
+window.addEventListener('scroll', closeToast, {passive: true});
 
 function scoreChart(rows, host) {
   hbars(rows, host, {value: r => r.score, max: 1, ticks: [0, .25, .5, .75, 1], tick: t => (t * 100) + '%', label: pct, ci: r => r.ci, aria: 'Score by model with 95% ranges'});
@@ -103,7 +146,7 @@ function table(rows, byCat, host) {
     if (r.score !== last) {rank = i + 1; last = r.score;}
     const tr = h('tr');
     tr.append(h('td', String(rank), 'num'));
-    const name = h('td'); name.className = 'model'; name.append(h('div', r.model.label), h('div', (r.model.deployment === 'local' ? 'Local (oMLX)' : r.model.deployment) + (r.model.constrained_tool_calls ? ' · constrained tool calls' : ''), 'muted')); tr.append(name);
+    const name = h('td'); name.className = 'model'; const nm = h('div'); if (r.model.epoch) nm.append(badge(r.model.epoch), ' '); nm.append(plain(r.model)); name.append(nm, h('div', (r.model.deployment === 'local' ? 'Local (oMLX)' : r.model.deployment) + (r.model.constrained_tool_calls ? ' · constrained tool calls' : ''), 'muted')); tr.append(name);
     tr.append(h('td', pct(r.score), 'num strong'), h('td', `${pct(r.ci[0])}–${pct(r.ci[1])}`, 'num muted'));
     for (const c of Object.keys(CATEGORIES)) {const x = byCat[c].get(r.model.id); tr.append(h('td', x && x.score != null ? pct(x.score) : '—', 'num'));}
     tr.append(h('td', `${r.fixtures}`, 'num'), h('td', `${r.k}/${r.n} passed`, 'num'), h('td', compact(r.tokens), 'num'), h('td', duration(r.seconds), 'num'));
@@ -115,7 +158,7 @@ function table(rows, byCat, host) {
 function grid(models, ids, fixtures, cell, host) {
   const wrap = h('div', undefined, 'table-scroll'), t = h('table', undefined, 'grid-table'), head = h('tr');
   head.append(h('th', 'Fixture'));
-  for (const m of models) {const th = h('th', short(m), 'rot'); th.title = m.label; head.append(th);}
+  for (const m of models) {const th = h('th', undefined, 'rot'); if (m.epoch) th.append(badge(m.epoch), ' '); th.append(short(m)); th.title = plain(m); head.append(th);}
   const thead = h('thead'); thead.append(head); t.append(thead); const body = h('tbody');
   for (const id of ids) {
     const f = fixtures.get(id), tr = h('tr'), th = h('th'), a = h('a', `F${id} ${f.name}`); a.href = '#F' + id; th.append(a); tr.append(th);
@@ -134,45 +177,52 @@ function grid(models, ids, fixtures, cell, host) {
   t.append(body); wrap.append(t); host.append(wrap);
 }
 
-// Pins of the selected runtime epoch, from environment/runtime-epochs.json in the harness.
-function epochCard(data, epoch, host) {
-  host.replaceChildren();
-  const all = data.epochs || {}, e = all[epoch];
-  if (!e) {
-    host.append(h('h3', 'Runtime epochs'), h('p', `${Object.keys(all).join(', ') || 'None recorded'}. Results from different epochs are not directly comparable until a bridge run says so; pick one runtime to see its pins.`, 'muted'));
-    return;
-  }
-  const a = (text, href) => {const n = h('a', text); n.href = href; return n;};
-  const code = text => h('code', text);
-  host.append(h('h3', `oMLX runtime ${epoch}${e.current ? ' (current)' : ''}`), h('p', e.summary, 'muted'));
-  const dl = h('dl');
-  const row = (term, ...value) => {const dd = h('dd'); dd.append(...value); dl.append(h('dt', term), dd);};
+// Full epoch page (index.html?epoch=R2): pins from environment/runtime-epochs.json in the harness and the models measured in it.
+function epochPage(data, epoch, cell) {
+  const e = (data.epochs || {})[epoch], main = document.querySelector('main'); main.replaceChildren();
+  const sec = h('section'), back = h('a', '← Leaderboard'); back.href = location.pathname + '#leaderboard'; sec.append(back);
+  if (!e) {sec.append(h('h2', `Runtime ${epoch}`), h('p', 'No details recorded for this epoch.', 'muted')); main.append(sec); return;}
+  document.title = `oMLX runtime ${epoch} · Applied Coding Bench`;
+  for (const n of document.querySelectorAll('nav a[href^="#"]')) n.href = location.pathname + n.getAttribute('href');
+  const title = h('h2'); title.append(badge(epoch), ` oMLX runtime ${epoch}${e.current ? ' (current)' : ''}`);
+  const card = h('div', undefined, 'panel epoch-card'), a = (text, href) => {const n = h('a', text); n.href = href; return n;};
+  card.append(h('p', e.summary));
+  const dl = h('dl'), row = (term, ...value) => {const dd = h('dd'); dd.append(...value); dl.append(h('dt', term), dd);};
   row('oMLX', `${e.omlx} (build ${e.build})`);
   row('Base', a(e.base.slice(0, 8), e.base_url), ` · ${e.base_note}`);
   row('Patches', a(e.patches.split('/').pop(), e.patches_url), ` · ${e.patches_note}`);
-  row('Backend tree', code(e.backend_tree));
+  row('Backend tree', h('code', e.backend_tree));
   row('Bundled Python', e.bundled_python);
   row('Memory guard', e.memory_guard);
   row('Host', e.host);
   row('Reference hardware', e.hardware);
   row('Claude Code (guests)', e.claude_code);
   row('Pins', a('environment.json', e.pins_url), e.current ? '' : ' · as recorded when the epoch closed', ' · ', a('oMLX runtime notes', e.docs_url));
-  host.append(dl);
+  card.append(dl);
+  const models = data.models.filter(m => m.epoch === epoch && [...cell.keys()].some(k => k.startsWith(m.id + '|')));
+  const list = h('div', undefined, 'panel'); list.append(h('h3', `Models measured in ${epoch}`));
+  const ul = h('ul'); for (const m of models) ul.append(h('li', plain(m))); list.append(models.length ? ul : h('p', 'None yet.', 'muted'));
+  sec.append(title, card, list, h('p', 'Results from different epochs are not directly comparable until a bridge run says so.', 'muted'));
+  main.append(sec);
 }
 
 window.renderLeaderboard = function (data) {
   const root = document.querySelector('#leaderboard'); if (!root) return;
   const {fixtures, cell} = build(data);
-  const cat = root.querySelector('#lb-category'), era = root.querySelector('#lb-epoch');
+  epochData = data.epochs || {};
+  const asked = new URLSearchParams(location.search).get('epoch');
+  if (asked) {epochPage(data, asked, cell); return;}
+  const cat = root.querySelector('#lb-category');
   for (const [id, title] of Object.entries(CATEGORIES)) {const o = h('option', title); o.value = id; cat.append(o);}
-  // Runtime epochs are not directly comparable, so the default view is the newest one with results.
-  const epochs = [...new Set(data.models.filter(m => m.epoch && [...cell.keys()].some(k => k.startsWith(m.id + '|'))).map(m => m.epoch))]
-    .sort((a, b) => b.localeCompare(a, undefined, {numeric: true}));
-  for (const e of epochs) {const o = h('option', 'oMLX runtime ' + e); o.value = e; era.append(o);}
-  const all = h('option', 'All epochs (not directly comparable)'); all.value = ''; era.append(all);
-  era.value = epochs[0] || '';
+  // One row per model and profile: the epoch with the most fixtures measured, the newer epoch on a tie.
+  const fixturesOf = id => [...cell.keys()].filter(k => k.startsWith(id + '|')).length, best = new Map();
+  for (const m of data.models) {
+    const n = fixturesOf(m.id); if (!n) continue;
+    const key = (m.model_id || m.id) + '|' + (m.profile || 'standard'), cur = best.get(key);
+    if (!cur || n > cur.n || (n === cur.n && byEpoch(m.epoch, cur.m.epoch) > 0)) best.set(key, {m, n});
+  }
+  const models = [...best.values()].map(x => x.m);
   const draw = () => {
-    const models = data.models.filter(m => (!era.value || !m.epoch || m.epoch === era.value) && [...cell.keys()].some(k => k.startsWith(m.id + '|')));
     const inCat = c => [...fixtures.values()].filter(f => !c || category(f) === c).map(f => f.id).sort();
     const common = ids => ids.filter(id => models.every(m => cell.has(m.id + '|' + id)));
     const any = ids => ids.filter(id => models.some(m => cell.has(m.id + '|' + id)));
@@ -184,11 +234,10 @@ window.renderLeaderboard = function (data) {
       ? `${rows.slice(0, 3).map(r => `${short(r.model)} ${pct(r.score)}`).join(' · ')} — scored on ${ids.length} fixture${ids.length === 1 ? '' : 's'} (coverage differs by model).`
       : 'No results in this category yet.';
     root.querySelector('#lb-coverage').textContent = `${shared} of ${ids.length} fixtures in this view have results for all ${models.length} models.`;
-    epochCard(data, era.value, root.querySelector('#lb-epoch-card'));
     for (const id of ['#lb-bars', '#lb-length', '#lb-table', '#lb-grid']) root.querySelector(id)?.replaceChildren();
     if (rows.length) {scoreChart(rows, root.querySelector('#lb-bars')); lengthChart(rows, root.querySelector('#lb-length')); table(rows, byCat, root.querySelector('#lb-table'));}
     grid(rows.length ? rows.map(r => r.model) : models, ids, fixtures, cell, root.querySelector('#lb-grid'));
   };
-  for (const control of [cat, era]) control.addEventListener('input', draw); draw();
+  cat.addEventListener('input', draw); draw();
 };
 })();

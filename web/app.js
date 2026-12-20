@@ -5,6 +5,7 @@ const outcome={pass:'Pass',fail:'Fail',timeout:'Timeout',empty_patch:'Empty patc
 function link(text,path,base=github){const a=el('a',text);a.href=base+path;return a;}
 fetch('data.json').then(r=>{if(!r.ok)throw Error(r.status);return r.json();}).then(data=>{
  if(window.renderLeaderboard)window.renderLeaderboard(data);
+ if(new URLSearchParams(location.search).has('epoch'))return; // the epoch page replaces the rest
  const model=document.querySelector('#model'),group=document.querySelector('#group'),search=document.querySelector('#search');
  for(const m of data.models){const o=el('option',m.label);o.value=m.id;model.append(o);}
  for(const [id,title] of data.group_order.map(id=>[id,data.groups[id]])){const o=el('option',title);o.value=id;group.append(o);}
