@@ -6,7 +6,7 @@ ACB is the harness: fixtures, grading, runtime epochs and profiles. It names no 
 
 - **Campaigns**: each is a set of models run through the same fixtures to answer stated questions. A campaign records its hypotheses, fixture set, runtime epoch, profiles, and each model build's metadata.
 - **Results**: the sample records each campaign produced, with the ACB commit that produced them.
-- **The comparison site**, built from these results by the ACB tag or commit named in [`ACB_REF`](ACB_REF) (a campaign's harness tag, such as `campaign/2026-12-oqh-builds`, or a later tag that changes only the site, such as `campaign/2026-12-oqh-builds-1`), and the generated tables in [`RESULTS.md`](RESULTS.md).
+- **The comparison site**: the page files in [`web/`](web) (HTML, scripts, styles; edit them here), plus `data.json` and the tables in [`RESULTS.md`](RESULTS.md), which the ACB tag or commit named in [`ACB_REF`](ACB_REF) generates from these results. Pages rebuilds the site on every push to `main`; a page edit needs no ACB tag.
 
 ## Layout
 
@@ -31,4 +31,4 @@ Every record carries the ACB commit (`controller_sha256` and the environment loc
 
 ## License
 
-Results and campaign data: [CC BY 4.0](LICENSE). ACB itself is AGPL-3.0; nothing here is ACB code.
+Results and campaign data: [CC BY 4.0](LICENSE). The page files in [`web/`](web) started as ACB's site and stay [AGPL-3.0](web/LICENSE), like ACB; nothing else here is ACB code.
