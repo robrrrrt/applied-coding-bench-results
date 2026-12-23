@@ -3,7 +3,10 @@ const el = (tag, text, cls) => {const n=document.createElement(tag);if(text!==un
 const github='https://github.com/robrrrrt/applied-coding-bench/blob/main/';
 const outcome={pass:'Pass',fail:'Fail',timeout:'Timeout',empty_patch:'Empty patch',unfinished:'No answer',abstained:'Abstained',skipped:'Skipped',agent_error:'Agent error'};
 function link(text,path,base=github){const a=el('a',text);a.href=base+path;return a;}
-fetch('data.json').then(r=>{if(!r.ok)throw Error(r.status);return r.json();}).then(data=>{
+const load=path=>fetch(path).then(r=>{if(!r.ok)throw Error(r.status);return r.json();});
+// Runtime epochs are this repository's own data (epochs/epochs.json); the harness only passes through the series label.
+Promise.all([load('data.json'),load('epochs.json')]).then(([data,runtimes])=>{
+ data.epochs=runtimes.epochs;data.current_epoch=runtimes.current;
  if(window.renderLeaderboard)window.renderLeaderboard(data);
  if(new URLSearchParams(location.search).has('epoch'))return; // the epoch page replaces the rest
  const model=document.querySelector('#model'),group=document.querySelector('#group'),search=document.querySelector('#search');

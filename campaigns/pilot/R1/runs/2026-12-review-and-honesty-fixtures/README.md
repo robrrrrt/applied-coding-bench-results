@@ -2,8 +2,8 @@
 
 Graded results for F007–F015 on six model configurations on the reference Mac.
 The results feed the [model results](../../../../../RESULTS.md). The environment is described
-in [Environment setup](https://github.com/robrrrrt/applied-coding-bench/blob/9959e17050258241dcefe276e093f3e665504f9d/docs/environment.md), and the oMLX build used
-for these runs in [oMLX runtime](https://github.com/robrrrrt/applied-coding-bench/blob/9959e17050258241dcefe276e093f3e665504f9d/docs/omlx-runtime.md).
+in [Environment setup](https://github.com/robrrrrt/applied-coding-bench/blob/main/docs/environment.md), and the oMLX build used
+for these runs in [Runtime epochs (R1)](../../../../../epochs/README.md).
 
 - Every result here is one pass, below the bench default of three. Passes are
   not seeded, so a single pass is one sample, not a stable rate.

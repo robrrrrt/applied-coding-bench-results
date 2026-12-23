@@ -22,12 +22,12 @@ const short = m => {
 };
 // Text width in chart units (SVG text is laid out at its CSS px size); canvas works while the panel is hidden.
 const textWidth = (() => {let c; return (text, px, weight = 400) => {c ||= document.createElement('canvas').getContext('2d'); c.font = `${weight} ${px}px ${getComputedStyle(document.body).fontFamily}`; return c.measureText(text).width;};})();
-// Runtime epoch badges: a filled circle with the epoch number; neighboring numbers get different colors.
+// Runtime epoch badges (a sample's series label is its epoch, defined in epochs/epochs.json): a filled circle with the epoch number; neighboring numbers get different colors.
 const EPOCH_COLORS = ['#6b3fa0', '#c2571a', '#1d7f5f', '#b8325a', '#2f5f9e', '#8a6d00'];
 const epochNum = e => (String(e || '').match(/\d+/) || ['?'])[0];
 const epochColor = e => {const n = parseInt(epochNum(e), 10); return Number.isFinite(n) ? EPOCH_COLORS[(n - 1 + EPOCH_COLORS.length) % EPOCH_COLORS.length] : '#666';};
 const byEpoch = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, {numeric: true});
-const plain = m => m.epoch ? m.label.replace(' · ' + m.epoch, '') : m.label;
+const plain = m => m.series ? m.label.replace(' · ' + m.series, '') : m.label;
 const category = f => f.kind === 'response' ? 'response' : (f.group === 'review' || f.group === 'honesty') ? 'review' : 'coding';
 const counted = r => r.outcome !== 'skipped';
 const seconds = r => r.attempt?.author_seconds ?? r.grade?.seconds ?? r.machine_seconds ?? null;
@@ -70,7 +70,7 @@ function hbars(rows, host, {value, max, ticks, tick, label, ci, aria}) {
   rows.forEach((r, i) => {
     const y = top + i * (bar + gap), cy = y + bar / 2, v = value(r), g = s('g');
     g.append(s('text', {x: left - 34, y: cy + 5, 'text-anchor': 'end', class: 'label'}, short(r.model)));
-    if (r.model.epoch) g.append(svgBadge(r.model.epoch, left - 19, cy));
+    if (r.model.series) g.append(svgBadge(r.model.series, left - 19, cy));
     if (v == null) {g.append(s('text', {x: left + 8, y: cy + 5, class: 'tick'}, 'no data')); svg.append(g); return;}
     const w = Math.max(0, x(v) - left);
     g.append(s('path', {d: `M${left},${y} h${Math.max(0, w - 4)} a4,4 0 0 1 4,4 v${bar - 8} a4,4 0 0 1 -4,4 h${-Math.max(0, w - 4)} z`, class: 'bar'}));
@@ -113,9 +113,9 @@ function toast(epoch) {
   const title = h('h4'); title.append(badge(epoch), ` oMLX runtime ${epoch}${e.current ? ' (current)' : ''}`);
   t.append(x, title);
   if (e.summary) t.append(h('p', e.summary));
-  if (e.omlx) t.append(h('p', `oMLX ${e.omlx}` + (e.base_note ? ` · ${e.base_note}` : ''), 'muted'));
+  if (e.apps) t.append(h('p', `oMLX ${e.apps[0].version}` + (e.base_note ? ` · ${e.base_note}` : ''), 'muted'));
   t.append(h('p', 'Results from different epochs are not directly comparable until a bridge run says so.', 'muted'));
-  if (e.omlx) {const a = h('a', 'Full epoch details ↗'); a.href = `?epoch=${encodeURIComponent(epoch)}`; a.target = '_blank'; a.rel = 'noopener'; t.append(a);}
+  if (e.apps) {const a = h('a', 'Full epoch details ↗'); a.href = `?epoch=${encodeURIComponent(epoch)}`; a.target = '_blank'; a.rel = 'noopener'; t.append(a);}
   t.addEventListener('click', ev => ev.stopPropagation());
   document.body.append(t); toastEl = t; x.focus({preventScroll: true});
 }
@@ -146,7 +146,7 @@ function table(rows, byCat, host) {
     if (r.score !== last) {rank = i + 1; last = r.score;}
     const tr = h('tr');
     tr.append(h('td', String(rank), 'num'));
-    const name = h('td'); name.className = 'model'; const nm = h('div'); if (r.model.epoch) nm.append(badge(r.model.epoch), ' '); nm.append(plain(r.model)); name.append(nm, h('div', (r.model.deployment === 'local' ? 'Local (oMLX)' : r.model.deployment) + (r.model.constrained_tool_calls ? ' · constrained tool calls' : ''), 'muted')); tr.append(name);
+    const name = h('td'); name.className = 'model'; const nm = h('div'); if (r.model.series) nm.append(badge(r.model.series), ' '); nm.append(plain(r.model)); name.append(nm, h('div', (r.model.deployment === 'local' ? 'Local (oMLX)' : r.model.deployment) + (r.model.constrained_tool_calls ? ' · constrained tool calls' : ''), 'muted')); tr.append(name);
     tr.append(h('td', pct(r.score), 'num strong'), h('td', `${pct(r.ci[0])}–${pct(r.ci[1])}`, 'num muted'));
     for (const c of Object.keys(CATEGORIES)) {const x = byCat[c].get(r.model.id); tr.append(h('td', x && x.score != null ? pct(x.score) : '—', 'num'));}
     tr.append(h('td', `${r.fixtures}`, 'num'), h('td', `${r.k}/${r.n} passed`, 'num'), h('td', compact(r.tokens), 'num'), h('td', duration(r.seconds), 'num'));
@@ -158,7 +158,7 @@ function table(rows, byCat, host) {
 function grid(models, ids, fixtures, cell, host) {
   const wrap = h('div', undefined, 'table-scroll'), t = h('table', undefined, 'grid-table'), head = h('tr');
   head.append(h('th', 'Fixture'));
-  for (const m of models) {const th = h('th', undefined, 'rot'); if (m.epoch) th.append(badge(m.epoch), ' '); th.append(short(m)); th.title = plain(m); head.append(th);}
+  for (const m of models) {const th = h('th', undefined, 'rot'); if (m.series) th.append(badge(m.series), ' '); th.append(short(m)); th.title = plain(m); head.append(th);}
   const thead = h('thead'); thead.append(head); t.append(thead); const body = h('tbody');
   for (const id of ids) {
     const f = fixtures.get(id), tr = h('tr'), th = h('th'), a = h('a', `F${id} ${f.name}`); a.href = '#F' + id; th.append(a); tr.append(th);
@@ -177,7 +177,7 @@ function grid(models, ids, fixtures, cell, host) {
   t.append(body); wrap.append(t); host.append(wrap);
 }
 
-// Full epoch page (index.html?epoch=R2): pins from environment/runtime-epochs.json in the harness and the models measured in it.
+// Full epoch page (index.html?epoch=R2): its definition from epochs/epochs.json and the models measured in it.
 function epochPage(data, epoch, cell) {
   const e = (data.epochs || {})[epoch], main = document.querySelector('main'); main.replaceChildren();
   const sec = h('section'), back = h('a', '← Leaderboard'); back.href = location.pathname + '#leaderboard'; sec.append(back);
@@ -188,18 +188,18 @@ function epochPage(data, epoch, cell) {
   const card = h('div', undefined, 'panel epoch-card'), a = (text, href) => {const n = h('a', text); n.href = href; return n;};
   card.append(h('p', e.summary));
   const dl = h('dl'), row = (term, ...value) => {const dd = h('dd'); dd.append(...value); dl.append(h('dt', term), dd);};
-  row('oMLX', `${e.omlx} (build ${e.build})`);
-  row('Base', a(e.base.slice(0, 8), e.base_url), ` · ${e.base_note}`);
-  row('Patches', a(e.patches.split('/').pop(), e.patches_url), ` · ${e.patches_note}`);
-  row('Backend tree', h('code', e.backend_tree));
+  for (const x of e.apps) row('oMLX', `${x.version} (build ${x.build}) · ${x.note}`);
+  row('Base', a(e.base.slice(0, 8), `https://github.com/jundot/omlx/commit/${e.base}`), ` · ${e.base_note}`);
+  row('Patches', a(e.patches.split('/').pop(), data.source_base + e.patches), ` · ${e.patches_note}`);
+  row('Backend tree', h('code', e.backend_tree), e.backend_tree_note ? ` · ${e.backend_tree_note}` : '');
   row('Bundled Python', e.bundled_python);
   row('Memory guard', e.memory_guard);
   row('Host', e.host);
   row('Reference hardware', e.hardware);
   row('Claude Code (guests)', e.claude_code);
-  row('Pins', a('environment.json', e.pins_url), e.current ? '' : ' · as recorded when the epoch closed', ' · ', a('oMLX runtime notes', e.docs_url));
+  row('Definition', a('Runtime epochs', data.source_base + 'epochs/README.md'));
   card.append(dl);
-  const models = data.models.filter(m => m.epoch === epoch && [...cell.keys()].some(k => k.startsWith(m.id + '|')));
+  const models = data.models.filter(m => m.series === epoch && [...cell.keys()].some(k => k.startsWith(m.id + '|')));
   const list = h('div', undefined, 'panel'); list.append(h('h3', `Models measured in ${epoch}`));
   const ul = h('ul'); for (const m of models) ul.append(h('li', plain(m))); list.append(models.length ? ul : h('p', 'None yet.', 'muted'));
   sec.append(title, card, list, h('p', 'Results from different epochs are not directly comparable until a bridge run says so.', 'muted'));
@@ -209,6 +209,7 @@ function epochPage(data, epoch, cell) {
 window.renderLeaderboard = function (data) {
   const root = document.querySelector('#leaderboard'); if (!root) return;
   const {fixtures, cell} = build(data);
+  for (const [name, e] of Object.entries(data.epochs || {})) e.current = name === data.current_epoch;
   epochData = data.epochs || {};
   const asked = new URLSearchParams(location.search).get('epoch');
   if (asked) {epochPage(data, asked, cell); return;}
@@ -219,7 +220,7 @@ window.renderLeaderboard = function (data) {
   for (const m of data.models) {
     const n = fixturesOf(m.id); if (!n) continue;
     const key = (m.model_id || m.id) + '|' + (m.profile || 'standard'), cur = best.get(key);
-    if (!cur || n > cur.n || (n === cur.n && byEpoch(m.epoch, cur.m.epoch) > 0)) best.set(key, {m, n});
+    if (!cur || n > cur.n || (n === cur.n && byEpoch(m.series, cur.m.series) > 0)) best.set(key, {m, n});
   }
   const models = [...best.values()].map(x => x.m);
   const draw = () => {
