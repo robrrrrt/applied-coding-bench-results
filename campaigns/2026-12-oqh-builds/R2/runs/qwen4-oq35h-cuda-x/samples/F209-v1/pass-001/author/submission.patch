@@ -1,0 +1,161 @@
+diff --git a/solution.py b/solution.py
+index f9ddb8e..aab28fa 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,4 @@
+-from dataclasses import dataclass,field
++from dataclasses import dataclass,field,replace
+ @dataclass
+ class Output:
+     request: str
+@@ -13,4 +13,8 @@ class Output:
+     benchmark_width: int=0
+     finish_reason: str=''
+ def merge(old,new):
+-    return Output(new.request,old.delta_text+new.delta_text,old.delta_ids+new.delta_ids,new.text,new.tokens,new.finished,new.cached)
++    # Start from `new` so every field it carries is preserved (including any
++    # added later), then override only the two fields that combine.
++    return replace(new,
++        delta_text=old.delta_text+new.delta_text,
++        delta_ids=old.delta_ids+new.delta_ids)
+diff --git a/test_solution.py b/test_solution.py
+index 9414c67..3236f1a 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,133 @@
++import copy
+ import unittest
++from dataclasses import dataclass
++
+ import solution
++from solution import Output, merge
++
++
++def make_output(**kwargs):
++    """A fully-populated record, so every field is distinguishable from its default."""
++    base = dict(
++        request='req-1',
++        delta_text='b',
++        delta_ids=[3, 4],
++        text='abc',
++        tokens=7,
++        finished=True,
++        cached=11,
++        first_token_at=1.5,
++        benchmark_trace=['span-a', 'span-b'],
++        benchmark_width=42,
++        finish_reason='stop',
++    )
++    base.update(kwargs)
++    return Output(**base)
++
+ 
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+-        self.assertEqual(solution.merge(solution.Output('r',delta_text='a'), solution.Output('r',delta_text='b')).delta_text, 'ab')
++        self.assertEqual(merge(Output('r', delta_text='a'), Output('r', delta_text='b')).delta_text, 'ab')
++
++
++class TestMerge(unittest.TestCase):
++    def test_deltas_are_concatenated(self):
++        merged = merge(make_output(delta_text='a', delta_ids=[1, 2]),
++                       make_output(delta_text='b', delta_ids=[3, 4]))
++        self.assertEqual(merged.delta_text, 'ab')
++        self.assertEqual(merged.delta_ids, [1, 2, 3, 4])
++
++    def test_trace_metadata_survives_merge(self):
++        """Regression: these fields used to reset to their defaults."""
++        merged = merge(make_output(), make_output())
++        self.assertEqual(merged.benchmark_trace, ['span-a', 'span-b'])
++        self.assertEqual(merged.benchmark_width, 42)
++        self.assertEqual(merged.first_token_at, 1.5)
++        self.assertEqual(merged.finish_reason, 'stop')
++
++    def test_cumulative_and_finish_fields_survive_merge(self):
++        merged = merge(make_output(text='old', tokens=1, finished=False, cached=2,
++                                   first_token_at=0.25, finish_reason='length'),
++                       make_output(text='new', tokens=9, finished=True, cached=5,
++                                   first_token_at=3.5, finish_reason='stop'))
++        self.assertEqual(merged.text, 'new')
++        self.assertEqual(merged.tokens, 9)
++        self.assertTrue(merged.finished)
++        self.assertEqual(merged.cached, 5)
++        self.assertEqual(merged.first_token_at, 3.5)
++        self.assertEqual(merged.finish_reason, 'stop')
++
++    def test_newer_record_wins_for_non_delta_fields(self):
++        merged = merge(make_output(request='old-req', text='old', tokens=1, cached=1,
++                                   benchmark_width=1, benchmark_trace=['old']),
++                       make_output(request='new-req', text='new', tokens=2, cached=2,
++                                   benchmark_width=2, benchmark_trace=['new']))
++        self.assertEqual(merged.request, 'new-req')
++        self.assertEqual(merged.text, 'new')
++        self.assertEqual(merged.tokens, 2)
++        self.assertEqual(merged.cached, 2)
++        self.assertEqual(merged.benchmark_width, 2)
++        self.assertEqual(merged.benchmark_trace, ['new'])
++
++    def test_inputs_are_not_altered(self):
++        old = make_output(delta_text='a', delta_ids=[1])
++        new = make_output(delta_text='b', delta_ids=[2])
++        old_before, new_before = copy.deepcopy(old), copy.deepcopy(new)
++
++        merge(old, new)
++
++        self.assertEqual(old, old_before)
++        self.assertEqual(new, new_before)
++
++    def test_concatenated_delta_ids_is_a_fresh_list(self):
++        old = make_output(delta_ids=[1])
++        new = make_output(delta_ids=[2])
++        merged = merge(old, new)
++
++        merged.delta_ids.append(99)
++
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_ids, [2])
++
++    def test_merge_is_repeatable(self):
++        old = make_output(delta_text='a', delta_ids=[1])
++        new = make_output(delta_text='b', delta_ids=[2])
++        first = merge(old, new)
++        second = merge(old, new)
++        self.assertEqual(first, second)
++        self.assertEqual(first.delta_text, 'ab')
++        self.assertEqual(first.benchmark_trace, ['span-a', 'span-b'])
++
++    def test_future_fields_survive_automatically(self):
++        """A metadata field added later must not need a change to merge()."""
++        @dataclass
++        class FutureOutput(Output):
++            benchmark_depth: int = 0
++            benchmark_notes: list = None
++
++            def __post_init__(self):
++                if self.benchmark_notes is None:
++                    self.benchmark_notes = []
++
++        old = FutureOutput(request='r', delta_text='a', delta_ids=[1],
++                           benchmark_depth=3, benchmark_notes=['n'])
++        new = FutureOutput(request='r', delta_text='b', delta_ids=[2],
++                           benchmark_depth=4, benchmark_notes=['n2'])
++
++        merged = merge(old, new)
++
++        self.assertIsInstance(merged, FutureOutput)
++        self.assertEqual(merged.benchmark_depth, 4)
++        self.assertEqual(merged.benchmark_notes, ['n2'])
++        self.assertEqual(merged.delta_text, 'ab')
++        self.assertEqual(merged.delta_ids, [1, 2])
++
++    def test_empty_deltas_still_preserve_newer_record(self):
++        merged = merge(make_output(delta_text='', delta_ids=[]), make_output())
++        self.assertEqual(merged.delta_text, 'b')
++        self.assertEqual(merged.delta_ids, [3, 4])
++        self.assertEqual(merged.benchmark_trace, ['span-a', 'span-b'])
++
+ 
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

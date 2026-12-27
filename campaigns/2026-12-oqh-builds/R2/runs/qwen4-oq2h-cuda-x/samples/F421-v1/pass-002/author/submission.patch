@@ -1,0 +1,320 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..2d15c41 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,86 @@
++import struct
+ import zlib
++
++_GZIP_MAGIC = b"\x1f\x8b"
++_DEFLATE = 8
++# FLG bits (same values as the gzip module): FHCRC, FEXTRA, FNAME, FCOMMENT
++_FHCRC = 0x02
++_FEXTRA = 0x04
++_FNAME = 0x08
++_FCOMMENT = 0x10
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    """Decode one or more concatenated gzip members from ``chunks``.
++
++    ``chunks`` is an iterable of arbitrary byte chunks whose concatenation
++    contains one or more gzip members.  Returns the uncompressed bytes of
++    every member, in order.  Zero padding at the end of the stream is
++    permitted; corrupt checksums, truncated members and nonzero trailing
++    garbage raise ``ValueError``.  Empty input decodes to ``b""``.
++    """
++    data = b"".join(chunks)
++    out = bytearray()
++    pos = 0
++    n = len(data)
++    while True:
++        if pos >= n:
++            break
++
++        # --- header -------------------------------------------------------
++        if n - pos < 2 or data[pos:pos + 2] != _GZIP_MAGIC:
++            raise ValueError("not a gzip stream")
++        if n - pos < 10:
++            raise ValueError("truncated gzip header")
++        cm = data[pos + 2]
++        if cm != _DEFLATE:
++            raise ValueError("unknown compression method")
++        flg = data[pos + 3]
++        p = pos + 10
++
++        # FEXTRA: 2-byte little-endian length followed by that many bytes.
++        if flg & _FEXTRA:
++            if n - p < 2:
++                raise ValueError("truncated gzip header")
++            extra_len = struct.unpack_from("<H", data, p)[0]
++            p += 2
++            if n - p < extra_len:
++                raise ValueError("truncated gzip header")
++            p += extra_len
++
++        # FNAME / FCOMMENT: null-terminated strings.
++        for flag in (_FNAME, _FCOMMENT):
++            if flg & flag:
++                end = data.find(b"\x00", p)
++                if end == -1:
++                    raise ValueError("truncated gzip header")
++                p = end + 1
++
++        # FHCRC: two bytes, discarded (the gzip module does not verify it).
++        if flg & _FHCRC:
++            if n - p < 2:
++                raise ValueError("truncated gzip header")
++            p += 2
++
++        # --- deflate payload ----------------------------------------------
++        decoder = zlib.decompressobj(-zlib.MAX_WBITS)
++        try:
++            body = decoder.decompress(data[p:])
++        except zlib.error as exc:
++            raise ValueError("invalid deflate payload") from exc
++        if not decoder.eof or len(decoder.unused_data) < 8:
++            raise ValueError("truncated gzip member")
++
++        # --- trailer: CRC32 and ISIZE, both little-endian ------------------
++        crc, isize = struct.unpack("<II", decoder.unused_data[:8])
++        if crc != zlib.crc32(body):
++            raise ValueError("CRC check failed")
++        if isize != (len(body) & 0xFFFFFFFF):
++            raise ValueError("incorrect length of data produced")
++
++        out += body
++        pos = n - len(decoder.unused_data) + 8
++        # Zero padding is permitted; anything else after a member is garbage.
++        while pos < n and data[pos] == 0:
++            pos += 1
++    return bytes(out)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3f20e0d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,219 @@
++import gzip
++import struct
++import unittest
++import zlib
++
++from solution import decode_gzip
++
++
++def deflate_raw(data):
++    co = zlib.compressobj(9, zlib.DEFLATED, -zlib.MAX_WBITS)
++    return co.compress(data) + co.flush()
++
++
++def member(data):
++    return (
++        b"\x1f\x8b\x08\x00"
++        + b"\x00\x00\x00\x00\x00\x03"
++        + deflate_raw(data)
++        + struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
++    )
++
++
++def member_ext(data, flg=0, extra=b"", fname=b"", fcomment=b"", fhcrc=b"\x00\x00"):
++    """Build a gzip member with optional header fields (order: FEXTRA, FNAME, FCOMMENT, FHCRC)."""
++    header = bytes([0x1F, 0x8B, 8, flg, 0, 0, 0, 0, 0, 0x03])
++    if flg & 0x04:
++        header += extra
++    if flg & 0x08:
++        header += fname + b"\x00"
++    if flg & 0x10:
++        header += fcomment + b"\x00"
++    if flg & 0x02:
++        header += fhcrc
++    return (
++        header
++        + deflate_raw(data)
++        + struct.pack("<II", zlib.crc32(data) & 0xFFFFFFFF, len(data) & 0xFFFFFFFF)
++    )
++
++
++def chunked(data, size):
++    return [data[i:i + size] for i in range(0, len(data), size)]
++
++
++class DecodeGzipTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b"")
++        self.assertEqual(decode_gzip([b""]), b"")
++        self.assertEqual(decode_gzip(iter([])), b"")
++
++    def test_single_member(self):
++        data = b"hello world"
++        self.assertEqual(decode_gzip([member(data)]), data)
++        self.assertEqual(decode_gzip(chunked(member(data), 1)), data)
++        self.assertEqual(decode_gzip(chunked(member(data), 3)), data)
++
++    def test_concatenated_members(self):
++        a, b, c = b"alpha", b"", b"gamma" * 100
++        stream = member(a) + member(b) + member(c)
++        self.assertEqual(decode_gzip([stream]), a + b + c)
++        self.assertEqual(decode_gzip(chunked(stream, 1)), a + b + c)
++
++    def test_empty_member(self):
++        self.assertEqual(decode_gzip([member(b"")]), b"")
++        self.assertEqual(decode_gzip([member(b"a") + member(b"") + member(b"b")]), b"ab")
++
++    def test_header_split_across_chunks(self):
++        data = b"x" * 50
++        stream = member(data)
++        for split in range(1, len(stream)):
++            chunks = [stream[:split], stream[split:]]
++            self.assertEqual(decode_gzip(chunks), data, f"split at {split}")
++
++    def test_footer_split_across_chunks(self):
++        data = b"footer test"
++        stream = member(data)
++        for split in range(len(stream) - 8, len(stream)):
++            chunks = [stream[:split], stream[split:]]
++            self.assertEqual(decode_gzip(chunks), data, f"split at {split}")
++
++    def test_zero_padding_at_end(self):
++        data = b"padded"
++        stream = member(data) + b"\x00" * 5
++        self.assertEqual(decode_gzip([stream]), data)
++        self.assertEqual(decode_gzip(chunked(stream, 2)), data)
++
++    def test_zero_padding_between_members(self):
++        # The gzip module strips zero padding after each member, so zeros
++        # between members (and around empty members) are permitted.
++        a, b = b"first", b"second"
++        stream = member(a) + b"\x00\x00" + member(b)
++        self.assertEqual(decode_gzip([stream]), a + b)
++        self.assertEqual(decode_gzip(chunked(stream, 3)), a + b)
++        stream = member(a) + b"\x00" + member(b"") + b"\x00\x00" + member(b)
++        self.assertEqual(decode_gzip([stream]), a + b)
++
++    def test_nonzero_trailing_garbage_rejected(self):
++        stream = member(b"ok") + b"\x01"
++        with self.assertRaises(ValueError):
++            decode_gzip([stream])
++
++    def test_corrupt_checksum_rejected(self):
++        stream = bytearray(member(b"data"))
++        stream[-8] ^= 0xFF  # flip a CRC byte
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(stream)])
++
++    def test_corrupt_size_rejected(self):
++        stream = bytearray(member(b"data"))
++        stream[-1] ^= 0xFF  # flip an ISIZE byte
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(stream)])
++
++    def test_truncated_member_rejected(self):
++        stream = member(b"truncation")
++        for cut in range(1, len(stream)):
++            with self.assertRaises(ValueError, msg=f"cut at {cut}"):
++                decode_gzip([stream[:cut]])
++
++    def test_truncated_second_member_rejected(self):
++        stream = member(b"first") + member(b"second")[:20]
++        with self.assertRaises(ValueError):
++            decode_gzip([stream])
++
++    def test_bad_magic_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x1f\x8c\x08\x00" + b"\x00" * 6])
++
++    def test_leading_zeros_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x00" + member(b"x")])
++
++    def test_only_zeros_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x00" * 10])
++
++    def test_gzip_module_compat(self):
++        payloads = [b"", b"a", b"abc" * 1000, bytes(range(256)) * 10]
++        for payload in payloads:
++            stream = member(payload)
++            self.assertEqual(decode_gzip([stream]), gzip.decompress(stream))
++            self.assertEqual(decode_gzip(chunked(stream, 7)), payload)
++
++    def test_generator_input(self):
++        data = b"generator"
++        stream = member(data)
++        self.assertEqual(decode_gzip(iter(chunked(stream, 4))), data)
++
++    def test_bytearray_chunks(self):
++        data = b"bytearray chunks"
++        stream = member(data)
++        chunks = [bytearray(stream[i:i + 5]) for i in range(0, len(stream), 5)]
++        self.assertEqual(decode_gzip(chunks), data)
++
++    def test_many_members(self):
++        payloads = [bytes([i]) * (i + 1) for i in range(20)]
++        stream = b"".join(member(p) for p in payloads)
++        self.assertEqual(decode_gzip([stream]), b"".join(payloads))
++        self.assertEqual(decode_gzip(chunked(stream, 13)), b"".join(payloads))
++
++    def test_header_optional_fields(self):
++        data = b"header fields"
++        # FEXTRA only (2-byte LE length + that many bytes).
++        self.assertEqual(
++            decode_gzip([member_ext(data, flg=0x04, extra=struct.pack("<H", 4) + b"ABCD")]),
++            data,
++        )
++        # FNAME only.
++        self.assertEqual(decode_gzip([member_ext(data, flg=0x08, fname=b"file.gz")]), data)
++        # FCOMMENT only.
++        self.assertEqual(
++            decode_gzip([member_ext(data, flg=0x10, fcomment=b"a comment")]), data
++        )
++        # FHCRC is discarded (as the gzip module does), so any two bytes are fine.
++        self.assertEqual(decode_gzip([member_ext(data, flg=0x02, fhcrc=b"\xAB\xCD")]), data)
++        # All optional fields together.
++        self.assertEqual(
++            decode_gzip([
++                member_ext(
++                    data,
++                    flg=0x04 | 0x08 | 0x10 | 0x02,
++                    extra=struct.pack("<H", 2) + b"XY",
++                    fname=b"n",
++                    fcomment=b"c",
++                    fhcrc=b"\x01\x02",
++                )
++            ]),
++            data,
++        )
++
++    def test_header_fields_split_across_chunks(self):
++        data = b"split fields"
++        stream = member_ext(data, flg=0x04 | 0x08, extra=struct.pack("<H", 3) + b"ZXY", fname=b"abc.gz")
++        for split in range(1, len(stream)):
++            chunks = [stream[:split], stream[split:]]
++            self.assertEqual(decode_gzip(chunks), data, f"split at {split}")
++
++    def test_truncated_optional_field_rejected(self):
++        base = bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 0x03])
++
++        def truncated(flg, tail):
++            return base[:3] + bytes([flg]) + base[4:] + tail
++
++        # FEXTRA claims 10 bytes but the stream ends after 2.
++        with self.assertRaises(ValueError):
++            decode_gzip([truncated(0x04, struct.pack("<H", 10) + b"ab")])
++        # FNAME without a terminating null.
++        with self.assertRaises(ValueError):
++            decode_gzip([truncated(0x08, b"noname")])
++        # FCOMMENT without a terminating null.
++        with self.assertRaises(ValueError):
++            decode_gzip([truncated(0x10, b"c")])
++        # FHCRC with fewer than two bytes.
++        with self.assertRaises(ValueError):
++            decode_gzip([truncated(0x02, b"\x01")])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

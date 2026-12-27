@@ -1,0 +1,174 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..cd2f3de 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,42 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        self.entries.pop(identity, None)
++        path = self.root / (model + '-' + key)
++        path.write_bytes(data)
++        self.entries[identity] = (path, len(data))
++        total = sum(size for _, size in self.entries.values())
++        while total > self.limit:
++            victim = next(iter(self.entries))
++            victim_path, victim_size = self.entries.pop(victim)
++            try:
++                victim_path.unlink()
++            except FileNotFoundError:
++                pass
++            total -= victim_size
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        self.entries.move_to_end(identity)
++        path, _ = entry
++        try:
++            return path.read_bytes()
++        except FileNotFoundError:
++            self.entries.pop(identity, None)
++            return None
+diff --git a/test_cache.py b/test_cache.py
+new file mode 100644
+index 0000000..74d1b9c
+--- /dev/null
++++ b/test_cache.py
+@@ -0,0 +1,109 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def make_cache(self, limit):
++        return Cache(self.root / 'cache', limit)
++
++    def test_put_get_roundtrip(self):
++        cache = self.make_cache(100)
++        self.assertTrue(cache.put('modelA', 'key1', b'hello'))
++        self.assertEqual(cache.get('modelA', 'key1'), b'hello')
++
++    def test_get_miss_returns_none(self):
++        cache = self.make_cache(100)
++        self.assertIsNone(cache.get('modelA', 'missing'))
++
++    def test_oversized_put_rejected_without_changes(self):
++        cache = self.make_cache(10)
++        self.assertTrue(cache.put('modelA', 'key1', b'abc'))
++        self.assertFalse(cache.put('modelA', 'key2', b'x' * 11))
++        self.assertEqual(cache.get('modelA', 'key1'), b'abc')
++        self.assertIsNone(cache.get('modelA', 'key2'))
++        self.assertFalse((self.root / 'cache' / 'modelA-key2').exists())
++
++    def test_replace_counts_only_new_bytes(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'x' * 8)
++        cache.put('modelA', 'key1', b'y' * 3)
++        self.assertEqual(cache.get('modelA', 'key1'), b'y' * 3)
++        # total bytes should be 3, so another 7-byte block fits
++        self.assertTrue(cache.put('modelA', 'key2', b'z' * 7))
++        self.assertEqual(cache.get('modelA', 'key2'), b'z' * 7)
++
++    def test_global_eviction_across_models(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 6)
++        cache.put('modelB', 'key2', b'b' * 6)
++        # global total 12 > 10, evict the least recently used (modelA key1)
++        self.assertIsNone(cache.get('modelA', 'key1'))
++        self.assertEqual(cache.get('modelB', 'key2'), b'b' * 6)
++
++    def test_eviction_removes_files_from_disk(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 6)
++        cache.put('modelB', 'key2', b'b' * 6)
++        self.assertFalse((self.root / 'cache' / 'modelA-key1').exists())
++        self.assertTrue((self.root / 'cache' / 'modelB-key2').exists())
++
++    def test_get_refreshes_recency(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 6)
++        cache.put('modelB', 'key2', b'b' * 4)
++        # touch key1 so it becomes most recently used
++        self.assertEqual(cache.get('modelA', 'key1'), b'a' * 6)
++        # now add a third block; key2 (least recently used) should be evicted
++        cache.put('modelC', 'key3', b'c' * 4)
++        self.assertEqual(cache.get('modelA', 'key1'), b'a' * 6)
++        self.assertIsNone(cache.get('modelB', 'key2'))
++        self.assertEqual(cache.get('modelC', 'key3'), b'c' * 4)
++
++    def test_lru_eviction_order_by_recency(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 4)
++        cache.put('modelA', 'key2', b'b' * 4)
++        cache.put('modelA', 'key3', b'c' * 4)
++        # total 12 > 10, evict key1 (least recently used)
++        self.assertIsNone(cache.get('modelA', 'key1'))
++        self.assertEqual(cache.get('modelA', 'key2'), b'b' * 4)
++        self.assertEqual(cache.get('modelA', 'key3'), b'c' * 4)
++
++    def test_replace_moves_recency_to_end(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 4)
++        cache.put('modelA', 'key2', b'b' * 4)
++        # replace key1 -> it becomes most recently used
++        cache.put('modelA', 'key1', b'a' * 4)
++        cache.put('modelA', 'key3', b'c' * 4)
++        # total 12 > 10; key2 (least recently used) evicted
++        self.assertIsNone(cache.get('modelA', 'key2'))
++        self.assertEqual(cache.get('modelA', 'key1'), b'a' * 4)
++        self.assertEqual(cache.get('modelA', 'key3'), b'c' * 4)
++
++    def test_get_missing_file_returns_none(self):
++        cache = self.make_cache(10)
++        cache.put('modelA', 'key1', b'a' * 4)
++        (self.root / 'cache' / 'modelA-key1').unlink()
++        self.assertIsNone(cache.get('modelA', 'key1'))
++
++    def test_distinct_identities_same_key_different_models(self):
++        cache = self.make_cache(100)
++        cache.put('modelA', 'key1', b'a')
++        cache.put('modelB', 'key1', b'b')
++        self.assertEqual(cache.get('modelA', 'key1'), b'a')
++        self.assertEqual(cache.get('modelB', 'key1'), b'b')
++
++
++if __name__ == '__main__':
++    unittest.main()

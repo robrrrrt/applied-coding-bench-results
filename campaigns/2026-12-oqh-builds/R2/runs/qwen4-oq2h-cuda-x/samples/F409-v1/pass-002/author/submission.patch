@@ -1,0 +1,156 @@
+diff --git a/solution.py b/solution.py
+index d80c8dd..84fa81e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,25 @@
+-def unix_time(low,high):
+-    value=(high<<32)|low
+-    seconds=value/10_000_000-11_644_473_600
+-    whole=int(seconds)
+-    return whole,int((seconds-whole)*1_000_000_000)
++# Number of 100-nanosecond intervals between 1601-01-01 UTC and 1970-01-01 UTC.
++_EPOCH_DIFF_100NS = 11_644_473_600 * 10_000_000
++# One 100-nanosecond interval expressed in nanoseconds.
++_HUNDRED_NS_IN_NS = 100
++
++
++def unix_time(low, high):
++    """Convert the two unsigned 32-bit halves of a Windows FILETIME to
++    (Unix seconds, nanoseconds).
++
++    FILETIME counts 100-nanosecond intervals since 1601-01-01 UTC. The
++    conversion uses exact integer arithmetic only (no floating point), so
++    subsecond values are preserved precisely. For instants before the Unix
++    epoch the seconds are floored and nanoseconds stay in
++    [0, 1_000_000_000). No local timezone conversion is applied.
++    """
++    value = (high << 32) | low
++    # Shift the 100ns count to the Unix epoch. `shifted` may be negative for
++    # pre-epoch instants; Python's // and % use floor semantics, so the
++    # seconds floor correctly and the remainder stays in [0, 10_000_000).
++    shifted = value - _EPOCH_DIFF_100NS
++    seconds = shifted // 10_000_000
++    # Leftover 100ns intervals become nanoseconds (x100), in [0, 1_000_000_000).
++    nanoseconds = (shifted % 10_000_000) * _HUNDRED_NS_IN_NS
++    return seconds, nanoseconds
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3252809
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,113 @@
++"""Regression tests for unix_time (Windows FILETIME -> Unix seconds/nanoseconds).
++
++Run with:  python3 -m unittest test_solution -v
++"""
++
++import unittest
++
++from solution import unix_time
++
++# 100ns intervals between 1601-01-01 UTC and 1970-01-01 UTC.
++EPOCH_DIFF_100NS = 11_644_473_600 * 10_000_000
++UINT32_MAX = (1 << 32) - 1
++UINT64_MAX = (1 << 64) - 1
++
++
++def split(value):
++    """Split a 64-bit FILETIME value into (low, high) unsigned 32-bit halves."""
++    return value & UINT32_MAX, value >> 32
++
++
++class UnixTimeTests(unittest.TestCase):
++    def assert_time(self, value, expected_seconds, expected_ns):
++        low, high = split(value)
++        self.assertEqual(unix_time(low, high), (expected_seconds, expected_ns))
++
++    # --- Exact epoch boundaries -------------------------------------------------
++
++    def test_unix_epoch_is_zero(self):
++        # 1970-01-01 00:00:00 UTC
++        self.assert_time(EPOCH_DIFF_100NS, 0, 0)
++
++    def test_filetime_zero_is_1601(self):
++        # FILETIME 0 == 1601-01-01 00:00:00 UTC, far before the Unix epoch.
++        self.assert_time(0, -11_644_473_600, 0)
++
++    def test_one_hundred_nanoseconds_after_epoch(self):
++        self.assert_time(EPOCH_DIFF_100NS + 1, 0, 100)
++
++    # --- Known real-world timestamps -------------------------------------------
++
++    def test_2020_01_01(self):
++        # 2020-01-01 00:00:00 UTC == Unix 1577836800
++        unix_seconds = 1_577_836_800
++        self.assert_time(
++            (unix_seconds + 11_644_473_600) * 10_000_000,
++            unix_seconds,
++            0,
++        )
++
++    def test_subsecond_precision_preserved(self):
++        # 1.5 seconds after the epoch: exact 500000000 ns, no float rounding.
++        self.assert_time(EPOCH_DIFF_100NS + 15_000_000, 1, 500_000_000)
++
++    def test_max_subsecond_value(self):
++        # Largest sub-second remainder: 9_999_999 * 100ns == 999999900 ns.
++        self.assert_time(EPOCH_DIFF_100NS + 9_999_999, 0, 999_999_900)
++
++    # --- Pre-epoch flooring ----------------------------------------------------
++
++    def test_half_second_before_epoch_floors(self):
++        # 1969-12-31 23:59:59.5 UTC -> floor seconds -1, +500000000 ns.
++        self.assert_time(EPOCH_DIFF_100NS - 5_000_000, -1, 500_000_000)
++
++    def test_one_hundred_ns_before_epoch(self):
++        self.assert_time(EPOCH_DIFF_100NS - 1, -1, 999_999_900)
++
++    def test_nanoseconds_always_non_negative_before_epoch(self):
++        # Sweep values straddling the epoch; ns must stay in [0, 1e9).
++        for delta in range(-10_000_000, 10_000_000, 997):
++            value = EPOCH_DIFF_100NS + delta
++            low, high = split(value)
++            seconds, ns = unix_time(low, high)
++            self.assertGreaterEqual(ns, 0)
++            self.assertLess(ns, 1_000_000_000)
++            # seconds must equal floor(value / 1e7) - epoch offset
++            self.assertEqual(seconds, value // 10_000_000 - 11_644_473_600)
++
++    # --- Float-precision regressions -------------------------------------------
++
++    def test_large_value_no_float_precision_loss(self):
++        # Regression: the old float division lost exactness above 2^53.
++        # Near-max FILETIME must yield the exact integer result.
++        self.assert_time(UINT64_MAX, 1_833_029_933_770, 955_161_500)
++
++    def test_value_above_2_pow_53_exact(self):
++        # A value well above 2^53 where float arithmetic would round.
++        value = (1 << 53) + 123_456
++        low, high = split(value)
++        seconds, ns = unix_time(low, high)
++        self.assertEqual(seconds, value // 10_000_000 - 11_644_473_600)
++        self.assertEqual(ns, (value % 10_000_000) * 100)
++
++    # --- Half-splitting / API surface ------------------------------------------
++
++    def test_halves_recombine_correctly(self):
++        # high and low must be OR-ed / shifted back into a 64-bit value.
++        value = 0x0000_0001_0000_0002
++        low, high = split(value)
++        self.assertEqual((high << 32) | low, value)
++        seconds, ns = unix_time(low, high)
++        self.assertEqual(seconds, value // 10_000_000 - 11_644_473_600)
++        self.assertEqual(ns, (value % 10_000_000) * 100)
++
++    def test_returns_tuple_of_two_ints(self):
++        result = unix_time(0, 0)
++        self.assertIsInstance(result, tuple)
++        self.assertEqual(len(result), 2)
++        self.assertIsInstance(result[0], int)
++        self.assertIsInstance(result[1], int)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,195 @@
+diff --git a/solution.py b/solution.py
+index 6556a99..5ff3fb8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,11 +1,41 @@
+ import json
+ from pathlib import Path
++
++
+ def save_patch(path, model, patch):
+-    p=Path(path); data=json.loads(p.read_text()) if p.exists() else {'models':{}}
+-    saved=data['models'].setdefault(model,{})
+-    for key,value in patch.items():
+-        if value is not None: saved[key]=value
++    """Apply ``patch`` to the saved settings for ``model`` in the file at ``path``.
++
++    Fields in ``patch`` whose value is not null are saved (``False``, ``0`` and
++    ``""`` are valid saved values). A field whose value is explicitly null
++    removes any saved override for that field, so ``effective`` falls back to
++    that field's default. Fields absent from ``patch`` keep their existing
++    saved values, and other models in the file are left untouched. The
++    persisted file has shape ``{"models": {id: {field: value}}}``.
++    """
++    p = Path(path)
++    data = json.loads(p.read_text()) if p.exists() else {"models": {}}
++    models = data.setdefault("models", {})
++    saved = models.setdefault(model, {})
++    for key, value in patch.items():
++        if value is None:
++            saved.pop(key, None)
++        else:
++            saved[key] = value
+     p.write_text(json.dumps(data))
++
++
+ def effective(path, model, defaults):
+-    data=json.loads(Path(path).read_text())
+-    return dict(defaults,**data['models'].get(model,{}))
++    """Return a fresh dict of ``defaults`` overridden by the model's saved settings.
++
++    The ``defaults`` mapping is not modified, and each call returns a new
++    dictionary. If the file or the model has no saved settings, ``defaults`` is
++    returned as a copy.
++    """
++    p = Path(path)
++    saved = {}
++    if p.exists():
++        data = json.loads(p.read_text())
++        saved = data.get("models", {}).get(model, {})
++    result = dict(defaults)
++    result.update(saved)
++    return result
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..5b11e3a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,135 @@
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import save_patch, effective
++
++
++class SavePatchTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.path = str(Path(tmp.name) / "settings.json")
++
++    def read_file(self):
++        return json.loads(Path(self.path).read_text())
++
++    # --- basic saving / merging -------------------------------------------
++
++    def test_save_patch_creates_file_and_saves_values(self):
++        save_patch(self.path, "m1", {"alias": "fast", "temperature": 0.2})
++        self.assertEqual(
++            self.read_file(),
++            {"models": {"m1": {"alias": "fast", "temperature": 0.2}}},
++        )
++        result = effective(self.path, "m1", {"alias": "base", "temperature": 0.7})
++        self.assertEqual(result, {"alias": "fast", "temperature": 0.2})
++
++    def test_absent_fields_preserve_existing_values(self):
++        save_patch(self.path, "m1", {"alias": "a", "type": "chat"})
++        save_patch(self.path, "m1", {"alias": "b"})
++        result = effective(self.path, "m1", {"alias": "x", "type": "y"})
++        self.assertEqual(result, {"alias": "b", "type": "chat"})
++        self.assertEqual(self.read_file()["models"]["m1"], {"alias": "b", "type": "chat"})
++
++    def test_falsy_values_are_valid_saved_values(self):
++        defaults = {"verbose": True, "retries": 3, "suffix": "old"}
++        save_patch(self.path, "m1", {"verbose": False, "retries": 0, "suffix": ""})
++        result = effective(self.path, "m1", defaults)
++        self.assertEqual(result, {"verbose": False, "retries": 0, "suffix": ""})
++        self.assertEqual(
++            self.read_file()["models"]["m1"],
++            {"verbose": False, "retries": 0, "suffix": ""},
++        )
++
++    def test_complex_values_are_saved_as_is(self):
++        save_patch(self.path, "m1", {"tags": ["a", "b"], "meta": {"k": 1}})
++        result = effective(self.path, "m1", {"tags": [], "meta": {}, "other": 2})
++        self.assertEqual(result, {"tags": ["a", "b"], "meta": {"k": 1}, "other": 2})
++
++    # --- clearing overrides (the repaired behavior) ------------------------
++
++    def test_explicit_null_removes_saved_override(self):
++        save_patch(self.path, "m1", {"alias": "a", "type": "chat"})
++        save_patch(self.path, "m1", {"alias": None})
++        # The override is gone from the persisted file...
++        self.assertEqual(self.read_file()["models"]["m1"], {"type": "chat"})
++        # ...so effective falls back to the default for that field only.
++        result = effective(self.path, "m1", {"alias": "default-alias", "type": "default-type"})
++        self.assertEqual(result, {"alias": "default-alias", "type": "chat"})
++
++    def test_null_for_field_never_saved_is_a_noop(self):
++        save_patch(self.path, "m1", {"alias": None})
++        self.assertEqual(self.read_file(), {"models": {"m1": {}}})
++        defaults = {"alias": "base"}
++        self.assertEqual(effective(self.path, "m1", defaults), defaults)
++
++    def test_clear_then_set_again(self):
++        save_patch(self.path, "m1", {"alias": "a"})
++        save_patch(self.path, "m1", {"alias": None})
++        save_patch(self.path, "m1", {"alias": "c"})
++        self.assertEqual(effective(self.path, "m1", {"alias": "d"})["alias"], "c")
++
++    def test_clearing_is_idempotent(self):
++        save_patch(self.path, "m1", {"alias": "a"})
++        save_patch(self.path, "m1", {"alias": None})
++        save_patch(self.path, "m1", {"alias": None})
++        self.assertEqual(self.read_file()["models"]["m1"], {})
++        self.assertEqual(effective(self.path, "m1", {"alias": "d"}), {"alias": "d"})
++
++    def test_clear_all_fields_returns_defaults(self):
++        save_patch(self.path, "m1", {"alias": "a", "type": "chat"})
++        save_patch(self.path, "m1", {"alias": None, "type": None})
++        defaults = {"alias": "base", "type": "text"}
++        self.assertEqual(effective(self.path, "m1", defaults), defaults)
++
++    # --- isolation between models ------------------------------------------
++
++    def test_other_models_are_preserved(self):
++        save_patch(self.path, "m1", {"alias": "a1", "type": "chat"})
++        save_patch(self.path, "m2", {"alias": "a2"})
++        save_patch(self.path, "m1", {"alias": None})
++        data = self.read_file()
++        self.assertEqual(data["models"]["m2"], {"alias": "a2"})
++        self.assertEqual(data["models"]["m1"], {"type": "chat"})
++        self.assertEqual(
++            effective(self.path, "m2", {"alias": "x", "type": "y"}),
++            {"alias": "a2", "type": "y"},
++        )
++        self.assertEqual(
++            effective(self.path, "m1", {"alias": "x", "type": "y"}),
++            {"alias": "x", "type": "chat"},
++        )
++
++    def test_unknown_model_has_no_saved_settings(self):
++        save_patch(self.path, "m1", {"alias": "a"})
++        defaults = {"alias": "base"}
++        self.assertEqual(effective(self.path, "other", defaults), defaults)
++
++    # --- effective() guarantees --------------------------------------------
++
++    def test_effective_does_not_mutate_defaults(self):
++        save_patch(self.path, "m1", {"alias": "a"})
++        defaults = {"alias": "base", "type": "text"}
++        snapshot = dict(defaults)
++        effective(self.path, "m1", defaults)
++        self.assertEqual(defaults, snapshot)
++
++    def test_effective_returns_fresh_dict_each_call(self):
++        save_patch(self.path, "m1", {"alias": "a"})
++        defaults = {"alias": "base"}
++        first = effective(self.path, "m1", defaults)
++        second = effective(self.path, "m1", defaults)
++        self.assertEqual(first, second)
++        self.assertIsNot(first, second)
++        first["alias"] = "mutated"
++        self.assertEqual(effective(self.path, "m1", defaults)["alias"], "a")
++
++    def test_effective_missing_file_returns_defaults(self):
++        defaults = {"alias": "base", "type": "text"}
++        self.assertEqual(effective(self.path, "m1", defaults), defaults)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,202 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..69e6899 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,40 @@
+-import asyncio,os,uuid
++import asyncio, os, uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self._latest = {}  # key -> sequence number of the most recent submission
++        self._counter = 0
++
++    def submit(self, key, data, gate):
++        self._counter += 1
++        seq = self._counter
++        self._latest[key] = seq
++
+         async def write():
+-            await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
++            tmp = None
++            try:
++                await gate.wait()
++                tmp = self.root / (key + '.' + uuid.uuid4().hex + '.tmp')
++                tmp.write_bytes(data)
++                # Publish only if this is still the latest submission for the key.
++                # No await happens between the check and the rename, so this is
++                # atomic with respect to other tasks on this event loop.
++                if self._latest.get(key) == seq:
++                    os.replace(tmp, self.root / key)
++                    tmp = None
++            finally:
++                if tmp is not None:
++                    try:
++                        tmp.unlink()
++                    except OSError:
++                        pass
++
+         return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
++
++    def read(self, key):
++        p = self.root / key
+         return p.read_bytes() if p.exists() else None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..890e0bb
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,143 @@
++import asyncio
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++        self.store = DiskStore(self.root)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def run_async(self, coro):
++        return asyncio.run(coro)
++
++    def test_read_missing_key_returns_none(self):
++        self.assertIsNone(self.store.read('nope'))
++
++    def test_single_write_publishes_bytes(self):
++        async def scenario():
++            gate = asyncio.Event()
++            task = self.store.submit('key', b'hello', gate)
++            gate.set()
++            await task
++            self.assertEqual(self.store.read('key'), b'hello')
++
++        self.run_async(scenario())
++
++    def test_gate_blocks_disk_work(self):
++        async def scenario():
++            gate = asyncio.Event()
++            task = self.store.submit('key', b'data', gate)
++            await asyncio.sleep(0.05)
++            self.assertIsNone(self.store.read('key'))
++            gate.set()
++            await task
++            self.assertEqual(self.store.read('key'), b'data')
++
++        self.run_async(scenario())
++
++    def test_later_submission_wins_even_if_older_write_completes_last(self):
++        async def scenario():
++            gate_old = asyncio.Event()
++            gate_new = asyncio.Event()
++            old_task = self.store.submit('key', b'old', gate_old)
++            new_task = self.store.submit('key', b'new', gate_new)
++
++            # New write completes first; old write completes last.
++            gate_new.set()
++            await new_task
++            self.assertEqual(self.store.read('key'), b'new')
++
++            gate_old.set()
++            await old_task
++            self.assertEqual(self.store.read('key'), b'new')
++
++        self.run_async(scenario())
++
++    def test_submission_order_not_completion_order(self):
++        async def scenario():
++            gate_a = asyncio.Event()
++            gate_b = asyncio.Event()
++            gate_c = asyncio.Event()
++            a = self.store.submit('key', b'a', gate_a)
++            b = self.store.submit('key', b'b', gate_b)
++            c = self.store.submit('key', b'c', gate_c)
++
++            # Complete in reverse submission order.
++            gate_c.set()
++            await c
++            gate_b.set()
++            await b
++            gate_a.set()
++            await a
++
++            self.assertEqual(self.store.read('key'), b'c')
++
++        self.run_async(scenario())
++
++    def test_different_keys_are_independent(self):
++        async def scenario():
++            gate_a = asyncio.Event()
++            gate_b = asyncio.Event()
++            task_a = self.store.submit('a', b'aaa', gate_a)
++            task_b = self.store.submit('b', b'bbb', gate_b)
++            gate_a.set()
++            await task_a
++            gate_b.set()
++            await task_b
++            self.assertEqual(self.store.read('a'), b'aaa')
++            self.assertEqual(self.store.read('b'), b'bbb')
++
++        self.run_async(scenario())
++
++    def test_temporary_files_removed_after_completion(self):
++        async def scenario():
++            gate = asyncio.Event()
++            task = self.store.submit('key', b'data', gate)
++            gate.set()
++            await task
++            tmp_files = [p for p in self.root.iterdir() if p.suffix == '.tmp']
++            self.assertEqual(tmp_files, [])
++
++        self.run_async(scenario())
++
++    def test_temporary_files_removed_for_superseded_write(self):
++        async def scenario():
++            gate_old = asyncio.Event()
++            gate_new = asyncio.Event()
++            old_task = self.store.submit('key', b'old', gate_old)
++            new_task = self.store.submit('key', b'new', gate_new)
++            gate_new.set()
++            await new_task
++            gate_old.set()
++            await old_task
++            tmp_files = [p for p in self.root.iterdir() if p.suffix == '.tmp']
++            self.assertEqual(tmp_files, [])
++
++        self.run_async(scenario())
++
++    def test_superseded_write_does_not_overwrite_newer_value(self):
++        async def scenario():
++            gate_old = asyncio.Event()
++            gate_new = asyncio.Event()
++            old_task = self.store.submit('key', b'old', gate_old)
++            new_task = self.store.submit('key', b'new', gate_new)
++            gate_new.set()
++            await new_task
++            gate_old.set()
++            await old_task
++            # Old write must not clobber the newer value.
++            self.assertEqual(self.store.read('key'), b'new')
++
++        self.run_async(scenario())
++
++
++if __name__ == '__main__':
++    unittest.main()

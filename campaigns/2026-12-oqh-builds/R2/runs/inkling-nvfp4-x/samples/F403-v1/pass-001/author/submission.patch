@@ -1,0 +1,198 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..6bcafc2 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,37 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    old = sock.gettimeout()
++    sock.setblocking(False)
++    out = []
+     try:
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(sock.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
++            eof_seen = False
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                # Drain whatever is buffered right now.
++                while True:
++                    try:
++                        data = sock.recv(4096)
++                    except BlockingIOError:
++                        break
++                    if not data:
++                        return b''.join(out)
++                    out.append(data)
++                if eof_seen:
++                    return b''.join(out)
++                remain = deadline - time.monotonic()
++                if remain <= 0:
++                    raise TimeoutError()
++                events = queue.control(None, 1, remain)
++                if not events:
++                    raise TimeoutError()
++                if events[0].flags & select.KQ_EV_EOF:
++                    eof_seen = True
++    finally:
++        sock.settimeout(old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7469309
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,135 @@
++import socket
++import sys
++import time
++import unittest
++
++sys.path.insert(0, __file__.rsplit('/', 1)[0])
++
++from solution import read_to_eof
++
++
++def make_pair():
++    return socket.socketpair()
++
++
++class FailingSocket:
++    """Wraps a real socket (for kqueue) but raises from recv."""
++
++    def __init__(self, real):
++        self._real = real
++        self._timeout = real.gettimeout()
++        self._block = real.getblocking()
++
++    def fileno(self):
++        return self._real.fileno()
++
++    def gettimeout(self):
++        return self._timeout
++
++    def setblocking(self, flag):
++        self._block = flag
++        self._real.setblocking(flag)
++
++    def settimeout(self, t):
++        self._timeout = t
++        self._real.settimeout(t)
++
++    def recv(self, n):
++        raise OSError('simulated recv failure')
++
++
++class ReadToEofTests(unittest.TestCase):
++    def test_reads_all_bytes_until_eof(self):
++        a, b = make_pair()
++        try:
++            b.sendall(b'hello ')
++            b.sendall(b'world')
++            b.shutdown(socket.SHUT_WR)
++            self.assertEqual(read_to_eof(a, timeout=2), b'hello world')
++        finally:
++            a.close()
++            b.close()
++
++    def test_eof_with_buffered_data_is_not_discarded(self):
++        # Regression: EV_EOF can arrive while data is still buffered; the
++        # buffered bytes must be returned, not dropped.
++        a, b = make_pair()
++        try:
++            payload = b'x' * 8192
++            b.sendall(payload)
++            b.shutdown(socket.SHUT_WR)
++            self.assertEqual(read_to_eof(a, timeout=2), payload)
++        finally:
++            a.close()
++            b.close()
++
++    def test_empty_stream_returns_empty_bytes(self):
++        a, b = make_pair()
++        try:
++            b.shutdown(socket.SHUT_WR)
++            self.assertEqual(read_to_eof(a, timeout=2), b'')
++        finally:
++            a.close()
++            b.close()
++
++    def test_timeout_raises(self):
++        a, b = make_pair()
++        try:
++            start = time.monotonic()
++            with self.assertRaises(TimeoutError):
++                read_to_eof(a, timeout=0.2)
++            self.assertLess(time.monotonic() - start, 2.0)
++        finally:
++            a.close()
++            b.close()
++
++    def test_socket_stays_open_and_timeout_restored(self):
++        a, b = make_pair()
++        try:
++            a.settimeout(5.0)
++            b.sendall(b'data')
++            b.shutdown(socket.SHUT_WR)
++            read_to_eof(a, timeout=2)
++            self.assertEqual(a.gettimeout(), 5.0)
++            self.assertGreaterEqual(a.fileno(), 0)  # not closed
++        finally:
++            a.close()
++            b.close()
++
++    def test_blocking_mode_restored_on_success(self):
++        a, b = make_pair()
++        try:
++            a.setblocking(True)
++            b.shutdown(socket.SHUT_WR)
++            read_to_eof(a, timeout=2)
++            self.assertTrue(a.getblocking())
++        finally:
++            a.close()
++            b.close()
++
++    def test_blocking_mode_restored_on_timeout(self):
++        a, b = make_pair()
++        try:
++            a.setblocking(True)
++            with self.assertRaises(TimeoutError):
++                read_to_eof(a, timeout=0.2)
++            self.assertTrue(a.getblocking())
++        finally:
++            a.close()
++            b.close()
++
++    def test_blocking_mode_restored_on_error(self):
++        a, b = make_pair()
++        try:
++            a.setblocking(True)
++            fake = FailingSocket(a)
++            with self.assertRaises(OSError):
++                read_to_eof(fake, timeout=2)
++            self.assertTrue(a.getblocking())
++        finally:
++            a.close()
++            b.close()
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,229 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..94b1b76 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ __pycache__/
+ *.pyc
++test_solution
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..4bd7290
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,15 @@
++CC ?= cc
++CFLAGS ?= -std=gnu11 -O2 -Wall -Wextra
++
++all: test_solution
++
++test_solution: solution.c test_solution.c
++	$(CC) $(CFLAGS) -o $@ solution.c test_solution.c
++
++test: test_solution
++	./test_solution
++
++clean:
++	rm -f test_solution
++
++.PHONY: all test clean
+\ No newline at end of file
+diff --git a/solution.c b/solution.c
+index 92685c6..200085a 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,52 @@
+ #include <stdint.h>
++
++/*
++ * ticks_to_ns(ticks, numer, denom) -> floor(ticks * numer / denom)
++ *
++ * The naive `ticks * numer / denom` overflows: ticks is 64-bit and numer is
++ * 32-bit, so the intermediate product can reach ~2^96 while the contract
++ * only guarantees the *final* quotient fits in uint64_t.
++ *
++ * This implementation splits ticks into 32-bit halves so every partial
++ * product fits in uint64_t, and carries the division through the halves.
++ * With ticks = hi*2^32 + lo:
++ *
++ *   P = ticks * numer = A*2^32 + B,   A = hi*numer,  B = lo*numer
++ *   q1 = A / denom,    r1 = A % denom            (r1 < denom < 2^32)
++ *   B = b_hi*2^32 + b_lo
++ *   m = r1 + b_hi                                   (< 2^33)
++ *   q2 = m / denom,    r2 = m % denom              (r2 < denom < 2^32)
++ *   result = (q1 + q2)*2^32 + (r2*2^32 + b_lo) / denom
++ *
++ * Algebra: P = denom*(q1 + q2)*2^32 + (r2*2^32 + b_lo). Since
++ * r2 <= denom-1 and b_lo < 2^32, the tail is <= denom*2^32 - 1, so the
++ * final division contributes the last quotient term and the exact floor.
++ * Bounds:
++ *   - A, B < 2^64                     (32-bit x 32-bit products)
++ *   - r2*2^32 + b_lo < 2^64          (r2 < 2^32, b_lo < 2^32)
++ *   - (q1+q2)*2^32 <= result < 2^64  (contract: result fits uint64_t, so
++ *                                     q1+q2 < 2^32 and the shift is safe)
++ * No floating point, no 128-bit types, no undefined behavior.
++ */
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
+-}
++    uint64_t hi = ticks >> 32;
++    uint64_t lo = ticks & 0xFFFFFFFFu;
++
++    uint64_t a = hi * (uint64_t)numer; /* < 2^64 */
++    uint64_t b = lo * (uint64_t)numer; /* < 2^64 */
++
++    uint64_t q1 = a / denom;
++    uint64_t r1 = a % denom; /* < 2^32 */
++
++    uint64_t b_hi = b >> 32;
++    uint64_t b_lo = b & 0xFFFFFFFFu;
++
++    uint64_t m = r1 + b_hi; /* < 2^33 */
++    uint64_t q2 = m / denom;
++    uint64_t r2 = m % denom; /* < 2^32 */
++
++    uint64_t tail = (r2 << 32) | b_lo; /* r2*2^32 + b_lo, < 2^64 */
++    uint64_t q3 = tail / denom;
++
++    return (q1 + q2) * (UINT64_C(1) << 32) + q3;
++}
+\ No newline at end of file
+diff --git a/test_solution.c b/test_solution.c
+new file mode 100644
+index 0000000..9a76e10
+--- /dev/null
++++ b/test_solution.c
+@@ -0,0 +1,132 @@
++/*
++ * Regression tests for ticks_to_ns().
++ *
++ * Build & run:  make test
++ *
++ * Expected values in the hardcoded table were computed with exact
++ * arbitrary-precision arithmetic (Python ints), independently of any
++ * C implementation. The randomized sweep cross-checks against a 128-bit
++ * reference when the compiler provides one, and otherwise against plain
++ * 64-bit arithmetic restricted to a range where that is exact.
++ */
++#include <stdint.h>
++#include <stdio.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++#if defined(__SIZEOF_INT128__)
++typedef unsigned __int128 u128;
++#define HAVE_U128 1
++#endif
++
++static int failures = 0;
++
++static void check(uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t expected, const char *note) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    if (got != expected) {
++        ++failures;
++        printf("FAIL: ticks_to_ns(%llu, %u, %u) = %llu, expected %llu  [%s]\n",
++               (unsigned long long)ticks, numer, denom,
++               (unsigned long long)got, (unsigned long long)expected, note);
++    }
++}
++
++/* Hardcoded regression vectors. Several of these make the original
++ * implementation return a wrong answer because ticks * numer wrapped
++ * modulo 2^64 before the division. */
++static void test_hardcoded(void) {
++    const uint64_t U64MAX = UINT64_MAX;
++
++    /* Identity / trivial cases */
++    check(0, 1, 1, 0, "zero ticks");
++    check(0, 4294967295u, 12345u, 0, "zero ticks, max numer");
++    check(1, 1, 1, 1, "unit timebase");
++    check(1, 4294967295u, 4294967295u, 1, "max numer == max denom");
++
++    /* Floor semantics (truncation toward zero for non-negative values) */
++    check(3, 5, 2, 7, "floor(15/2)");
++    check(5, 1, 3, 1, "floor(5/3)");
++    check(2, 1, 3, 0, "floor(2/3)");
++    check(10, 3, 7, 4, "floor(30/7)");
++    check(1, 2, 3, 0, "floor(2/3) small");
++
++    /* Exact results at the uint64 boundary (product overflows, result fits) */
++    check(U64MAX, 1, 1, U64MAX, "max ticks, unit timebase");
++    check(U64MAX, 3, 3, U64MAX, "max ticks, numer == denom");
++    check(U64MAX, 4294967295u, 4294967295u, U64MAX, "max ticks, max numer == max denom");
++    check(U64MAX, 2, 3, 12297829382473034410ULL, "max ticks * 2 / 3");
++    check(2147483648ULL, 2147483648u, 1, 4611686018427387904ULL, "2^31 * 2^31");
++    check(9223372036854775808ULL, 4294967295u, 4294967295u, 9223372036854775808ULL,
++          "2^63 ticks, max numer == max denom");
++    check(9223372036854775809ULL, 3, 2, 13835058055282163713ULL, "(2^64+1)*3/2");
++    check(4611686018427387904ULL, 4, 3, 6148914691236517205ULL, "2^62 * 4 / 3");
++    check(4611686018427387905ULL, 4, 3, 6148914691236517206ULL, "(2^62+1) * 4 / 3");
++    check(1099511627776ULL, 16777216u, 7, 2635249153387078802ULL, "2^40 * 2^24 / 7");
++
++    /* Products that straddle the 32-bit limb boundary (carry paths) */
++    check(4294967296ULL, 4294967295u, 1, 18446744069414584320ULL, "2^32 * (2^32-1)");
++    check(4294967297ULL, 4294967295u, 3, 6148914691236517205ULL, "(2^32+1)*(2^32-1)/3");
++    check(8589934592ULL, 2147483648u, 2, 9223372036854775808ULL, "2^33 * 2^31 / 2");
++    check(8589934592ULL, 2147483648u, 2147483648u, 8589934592ULL, "2^33 * 2^31 / 2^31");
++    check(4294967296ULL, 4294967295u, 4294967295u, 4294967296ULL, "2^32, max numer == max denom");
++    check(4294967297ULL, 4294967294u, 4294967295u, 4294967295ULL, "limb carry with near-max ratio");
++}
++
++/* Deterministic pseudo-random sweep. */
++static void test_sweep(void) {
++    /* Simple reproducible LCG. */
++    uint64_t s = 0x9E3779B97F4A7C15ULL;
++    int i;
++#ifdef HAVE_U128
++    const int rounds = 200000;
++#else
++    const int rounds = 50000;
++#endif
++    for (i = 0; i < rounds; ++i) {
++        uint64_t ticks, numer, denom;
++        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
++        ticks = s >> 11; /* full 64-bit range; 0 is a valid case */
++        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
++        numer = (uint32_t)(s >> 17);
++        if (numer == 0) {
++            numer = 1; /* contract: numer is positive */
++        }
++        s = s * 6364136223846793005ULL + 1442695040888963407ULL;
++        denom = (uint32_t)(s >> 17);
++        if (denom == 0) {
++            denom = 1; /* contract: denom is positive */
++        }
++#ifdef HAVE_U128
++        {
++            u128 product = (u128)ticks * numer;
++            u128 expected = product / denom;
++            if (expected > (u128)UINT64_MAX) {
++                continue; /* contract: result must fit uint64_t */
++            }
++            check(ticks, numer, denom, (uint64_t)expected, "sweep vs __int128");
++        }
++#else
++        /* Without a 128-bit type, keep the product inside uint64_t so the
++         * plain 64-bit computation is an exact reference. */
++        if (ticks > UINT64_MAX / numer) {
++            continue; /* keep ticks * numer inside uint64_t */
++        }
++        {
++            uint64_t expected = (ticks * numer) / denom;
++            check(ticks, numer, denom, expected, "sweep vs 64-bit");
++        }
++#endif
++    }
++}
++
++int main(void) {
++    test_hardcoded();
++    test_sweep();
++    if (failures == 0) {
++        printf("All ticks_to_ns tests passed.\n");
++        return 0;
++    }
++    printf("%d failure(s).\n", failures);
++    return 1;
++}
+\ No newline at end of file

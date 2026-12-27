@@ -1,0 +1,202 @@
+diff --git a/solution.py b/solution.py
+index ce4cd98..220f90e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,28 @@
+ import asyncio
++
++
+ class StoreQueue:
+-    def __init__(self):self.pending=[]
+-    def submit(self,work):
+-        task=asyncio.ensure_future(work);self.pending.append(task);return task
++    def __init__(self):
++        self.pending = []
++
++    def submit(self, work):
++        task = asyncio.ensure_future(work)
++        self.pending.append(task)
++        return task
++
+     async def drain(self):
+-        batch=self.pending;self.pending=[]
+-        await asyncio.gather(*batch,return_exceptions=True)
++        # Take the current queue as one batch. Rebinding (not clearing)
++        # self.pending means tasks submitted while this drain is in
++        # progress land in the next batch, and a drained batch is never
++        # replayed by a later drain.
++        batch = self.pending
++        self.pending = []
++        # Wait for every task in the snapshot, even after one fails, so
++        # successful later tasks finish before a failure reaches the
++        # caller.
++        results = await asyncio.gather(*batch, return_exceptions=True)
++        # Raise the first failure in submission order; a completed
++        # failure must not be silently discarded.
++        for result in results:
++            if isinstance(result, BaseException):
++                raise result
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..8969ca5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,156 @@
++import asyncio
++import unittest
++
++from solution import StoreQueue
++
++
++class StoreQueueTests(unittest.IsolatedAsyncioTestCase):
++    async def test_submit_returns_scheduled_task(self):
++        q = StoreQueue()
++
++        async def work():
++            return 42
++
++        task = q.submit(work())
++        self.assertIsInstance(task, asyncio.Task)
++        self.assertEqual(await task, 42)
++        self.assertIn(task, q.pending)
++
++    async def test_successful_drain_returns_none_and_runs_all_tasks(self):
++        q = StoreQueue()
++        results = []
++
++        async def work(v):
++            results.append(v)
++
++        q.submit(work(1))
++        q.submit(work(2))
++        q.submit(work(3))
++        self.assertIsNone(await q.drain())
++        self.assertEqual(results, [1, 2, 3])
++        self.assertEqual(q.pending, [])
++
++    async def test_empty_drain_returns_none(self):
++        q = StoreQueue()
++        self.assertIsNone(await q.drain())
++
++    async def test_failure_is_not_silently_discarded(self):
++        q = StoreQueue()
++
++        async def boom():
++            raise ValueError("boom")
++
++        q.submit(boom())
++        with self.assertRaises(ValueError):
++            await q.drain()
++
++    async def test_raises_first_failure_in_submission_order(self):
++        # The later-submitted task fails first in time; the earlier
++        # submission's failure must still be the one raised.
++        q = StoreQueue()
++
++        async def slow_fail():
++            await asyncio.sleep(0.05)
++            raise ValueError("first")
++
++        async def fast_fail():
++            raise ValueError("second")
++
++        q.submit(slow_fail())
++        q.submit(fast_fail())
++        with self.assertRaises(ValueError) as ctx:
++            await q.drain()
++        self.assertEqual(str(ctx.exception), "first")
++
++    async def test_later_successes_finish_before_failure_is_raised(self):
++        q = StoreQueue()
++        finished = False
++
++        async def fail_fast():
++            raise ValueError("boom")
++
++        async def slow_success():
++            await asyncio.sleep(0.05)
++            nonlocal finished
++            finished = True
++
++        q.submit(fail_fast())
++        q.submit(slow_success())
++        with self.assertRaises(ValueError):
++            await q.drain()
++        self.assertTrue(finished)
++
++    async def test_tasks_submitted_during_drain_belong_to_next_drain(self):
++        q = StoreQueue()
++        started = asyncio.Event()
++        release_first = asyncio.Event()
++        release_second = asyncio.Event()
++        order = []
++
++        async def slow():
++            started.set()
++            await release_first.wait()
++            order.append("slow")
++
++        async def quick():
++            await release_second.wait()
++            order.append("quick")
++
++        q.submit(slow())
++        drain_task = asyncio.ensure_future(q.drain())
++        await started.wait()
++        await asyncio.sleep(0)  # let drain() snapshot the batch
++        mid_task = q.submit(quick())  # submitted mid-drain -> next batch
++        release_first.set()
++        # First drain must complete without waiting for mid_task; if the
++        # mid-drain submission had joined the current batch this would
++        # time out waiting on release_second.
++        await asyncio.wait_for(drain_task, timeout=1)
++        self.assertFalse(mid_task.done())
++        release_second.set()
++        await q.drain()
++        self.assertTrue(mid_task.done())
++        self.assertEqual(order, ["slow", "quick"])
++
++    async def test_failure_in_next_drain_is_raised(self):
++        q = StoreQueue()
++
++        async def ok():
++            return None
++
++        async def boom():
++            raise RuntimeError("late")
++
++        q.submit(ok())
++        await q.drain()
++        q.submit(boom())
++        with self.assertRaises(RuntimeError):
++            await q.drain()
++
++    async def test_drained_batch_is_not_replayed(self):
++        q = StoreQueue()
++        calls = []
++
++        async def work():
++            calls.append(1)
++
++        q.submit(work())
++        await q.drain()
++        await q.drain()
++        self.assertEqual(len(calls), 1)
++
++    async def test_raised_exception_is_the_original_instance(self):
++        q = StoreQueue()
++        err = KeyError("missing")
++
++        async def boom():
++            raise err
++
++        q.submit(boom())
++        with self.assertRaises(KeyError) as ctx:
++            await q.drain()
++        self.assertIs(ctx.exception, err)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

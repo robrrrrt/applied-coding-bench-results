@@ -1,0 +1,176 @@
+diff --git a/solution.py b/solution.py
+index d80c8dd..5b02aa5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,19 @@
+-def unix_time(low,high):
+-    value=(high<<32)|low
+-    seconds=value/10_000_000-11_644_473_600
+-    whole=int(seconds)
+-    return whole,int((seconds-whole)*1_000_000_000)
++# A FILETIME counts 100-nanosecond intervals since 1601-01-01T00:00:00Z.
++TICKS_PER_SECOND = 10_000_000
++# Number of 100ns ticks between the FILETIME epoch (1601-01-01 UTC) and the
++# Unix epoch (1970-01-01 UTC): 134_774 days * 86_400 s/day * 10_000_000.
++EPOCH_OFFSET_TICKS = 11_644_473_600 * TICKS_PER_SECOND  # 116_444_736_000_000_000
++
++
++def unix_time(low, high):
++    """Convert the two unsigned 32-bit halves of a Windows FILETIME to
++    (Unix seconds, nanoseconds) using exact integer arithmetic.
++
++    ``low`` is the low-order 32-bit half and ``high`` the high-order half of
++    the 64-bit FILETIME value. For instants before the Unix epoch, seconds
++    are floored and nanoseconds remain in [0, 1_000_000_000). No local
++    timezone conversion is performed.
++    """
++    ticks = (high << 32) | low
++    seconds, remainder = divmod(ticks - EPOCH_OFFSET_TICKS, TICKS_PER_SECOND)
++    return seconds, remainder * 100
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..74808d9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,139 @@
++"""Regression tests for the Windows FILETIME conversion in solution.py.
++
++Run with:  python3 -m unittest test_solution -v
++"""
++
++import unittest
++from datetime import datetime, timezone
++
++from solution import EPOCH_OFFSET_TICKS, TICKS_PER_SECOND, unix_time
++
++NS_PER_SECOND = 1_000_000_000
++
++
++def halves(ticks):
++    """Split a 64-bit FILETIME value into its unsigned 32-bit halves."""
++    return ticks & 0xFFFFFFFF, ticks >> 32
++
++
++class TestKnownVectors(unittest.TestCase):
++    def test_filetime_epoch_is_1601(self):
++        # FILETIME 0 == 1601-01-01T00:00:00Z == -11_644_473_600 Unix seconds.
++        self.assertEqual(unix_time(*halves(0)), (-11_644_473_600, 0))
++
++    def test_unix_epoch(self):
++        self.assertEqual(unix_time(*halves(EPOCH_OFFSET_TICKS)), (0, 0))
++
++    def test_one_second_after_unix_epoch(self):
++        ticks = EPOCH_OFFSET_TICKS + TICKS_PER_SECOND
++        self.assertEqual(unix_time(*halves(ticks)), (1, 0))
++
++    def test_subsecond_precision_is_exact(self):
++        # 12_345_678 ticks == 1.2345678 s -> 1 s + 234_567_800 ns.
++        ticks = EPOCH_OFFSET_TICKS + 12_345_678
++        self.assertEqual(unix_time(*halves(ticks)), (1, 234_567_800))
++
++    def test_largest_possible_filetime(self):
++        # 0xFFFFFFFFFFFFFFFF: the full 64-bit range must not overflow or
++        # lose precision.
++        self.assertEqual(
++            unix_time(0xFFFFFFFF, 0xFFFFFFFF), (1_833_029_933_770, 955_161_500)
++        )
++
++    def test_high_low_split_at_2_pow_32_boundary(self):
++        # Exercises the (high << 32) | low reassembly across the boundary.
++        ticks = EPOCH_OFFSET_TICKS + 2**32
++        self.assertEqual(unix_time(*halves(ticks)), (429, 496_729_600))
++
++
++class TestPreEpochFlooring(unittest.TestCase):
++    """Before the Unix epoch, seconds floor and nanoseconds stay in [0, 1e9)."""
++
++    def test_one_tick_before_epoch(self):
++        self.assertEqual(unix_time(*halves(EPOCH_OFFSET_TICKS - 1)), (-1, 999_999_900))
++
++    def test_fractional_second_before_epoch(self):
++        # -12_345_678 ticks == -1.2345678 s -> floor to -2 s + 0.7654322 s.
++        ticks = EPOCH_OFFSET_TICKS - 12_345_678
++        self.assertEqual(unix_time(*halves(ticks)), (-2, 765_432_200))
++
++    def test_whole_second_before_epoch(self):
++        ticks = EPOCH_OFFSET_TICKS - 5 * TICKS_PER_SECOND
++        self.assertEqual(unix_time(*halves(ticks)), (-5, 0))
++
++
++class TestNoFloatingPointRegression(unittest.TestCase):
++    """The old implementation used float64 division, which cannot represent
++    100ns ticks of modern dates exactly (values exceed 2**53) and truncated
++    toward zero instead of flooring. These vectors fail the old code."""
++
++    def test_modern_datetime_keeps_exact_nanoseconds(self):
++        # 2026-12-20T00:00:01.2345678Z. FILETIME ~1.34e17 > 2**53, so float
++        # rounding corrupts the subsecond part (old code returned
++        # 234_567_642 instead of 234_567_800).
++        ticks = EPOCH_OFFSET_TICKS + 1_797_724_800 * TICKS_PER_SECOND + 12_345_678
++        self.assertEqual(unix_time(*halves(ticks)), (1_797_724_801, 234_567_800))
++
++    def test_pre_epoch_does_not_return_negative_nanoseconds(self):
++        # Old code: int() truncation toward zero yielded (0, 0) here.
++        self.assertEqual(unix_time(*halves(EPOCH_OFFSET_TICKS - 1)), (-1, 999_999_900))
++
++    def test_nanoseconds_are_multiples_of_100(self):
++        # FILETIME resolution is 100ns; nanoseconds must reflect that exactly.
++        for extra in range(0, 10_000_000, 999_983):  # deterministic sweep
++            ticks = EPOCH_OFFSET_TICKS + extra
++            _, ns = unix_time(*halves(ticks))
++            self.assertEqual(ns % 100, 0)
++
++
++class TestInvariants(unittest.TestCase):
++    def test_nanoseconds_in_range_and_types(self):
++        for ticks in (
++            0,
++            EPOCH_OFFSET_TICKS - 10**9,
++            EPOCH_OFFSET_TICKS,
++            EPOCH_OFFSET_TICKS + 10**9,
++            2**64 - 1,
++        ):
++            seconds, ns = unix_time(*halves(ticks))
++            self.assertIsInstance(seconds, int)
++            self.assertIsInstance(ns, int)
++            self.assertGreaterEqual(ns, 0)
++            self.assertLess(ns, NS_PER_SECOND)
++            # Exact reconstruction: seconds*1e9 + ns == (ticks - offset)*100.
++            self.assertEqual(
++                seconds * NS_PER_SECOND + ns, (ticks - EPOCH_OFFSET_TICKS) * 100
++            )
++
++    def test_matches_datetime_construction(self):
++        # Independent path: build FILETIMEs from datetime objects.
++        cases = [
++            datetime(1601, 1, 1, tzinfo=timezone.utc),
++            datetime(1969, 7, 20, 20, 17, 40, tzinfo=timezone.utc),
++            datetime(1970, 1, 1, tzinfo=timezone.utc),
++            datetime(2000, 1, 1, tzinfo=timezone.utc),
++            datetime(2026, 12, 20, 12, 34, 56, 123456, tzinfo=timezone.utc),
++        ]
++        for dt in cases:
++            with self.subTest(dt=dt.isoformat()):
++                unix_seconds = int(dt.timestamp())
++                ticks = (unix_seconds + 11_644_473_600) * TICKS_PER_SECOND
++                ticks += dt.microsecond * 10
++                self.assertEqual(
++                    unix_time(*halves(ticks)),
++                    (unix_seconds, dt.microsecond * 1000),
++                )
++
++    def test_monotonic_across_consecutive_ticks(self):
++        # Consecutive FILETIME values must map to non-decreasing
++        # (seconds, nanoseconds) pairs.
++        start = EPOCH_OFFSET_TICKS - 1_000_000
++        prev = unix_time(*halves(start))
++        for ticks in range(start + 1, start + 100_000):
++            cur = unix_time(*halves(ticks))
++            self.assertLessEqual(prev, cur)
++            prev = cur
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

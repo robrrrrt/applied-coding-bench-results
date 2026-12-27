@@ -1,0 +1,159 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..f0d25f8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,39 @@
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    """Compute effective CPU/memory limits for a cgroup v2 directory tree.
++
++    Walks from ``leaf`` up to and including ``mount``, applying every finite
++    ``cpu.max`` quota (as quota/period, kept fractional) and every finite
++    ``memory.max`` byte limit found along the way, together with the host
++    limits. Missing files impose no extra limit. Raises ``ValueError`` if
++    ``leaf`` is not inside ``mount``.
++    """
++    leaf_path = Path(leaf)
++    mount_path = Path(mount)
++    if not leaf_path.is_relative_to(mount_path):
++        raise ValueError(f"leaf {leaf!r} is outside mount {mount!r}")
++
++    cpu = host_cpus
++    memory = host_memory
++
++    path = leaf_path
++    while True:
++        cpu_max = path / "cpu.max"
++        if cpu_max.exists():
++            quota, period = cpu_max.read_text().split()
++            if quota != "max":
++                cpu = min(cpu, int(quota) / int(period))
++
++        memory_max = path / "memory.max"
++        if memory_max.exists():
++            value = memory_max.read_text().strip()
++            if value != "max":
++                memory = min(memory, int(value))
++
++        if path == mount_path:
++            break
++        path = path.parent
++
++    return cpu, memory
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..b6548cb
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,98 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.addCleanup(self._tmp.cleanup)
++
++    def make(self, rel, **files):
++        """Create a directory (and parents) under root; write given files."""
++        d = self.root / rel
++        d.mkdir(parents=True, exist_ok=True)
++        for name, content in files.items():
++            (d / name).write_text(content)
++        return d
++
++    def test_leaf_equals_mount(self):
++        mount = self.make("cg", **{"cpu.max": "50000 100000", "memory.max": "1000000"})
++        cpu, mem = effective_limits(mount, mount, 8, 2**31)
++        self.assertEqual(cpu, 0.5)
++        self.assertEqual(mem, 1000000)
++
++    def test_walks_from_leaf_up_to_mount(self):
++        mount = self.make("cg", **{"memory.max": "4000000"})
++        mid = self.make("cg/mid", **{"cpu.max": "200000 100000"})
++        leaf = self.make("cg/mid/leaf")
++        cpu, mem = effective_limits(leaf, mount, 8, 2**31)
++        # cpu.max only at mid, memory.max only at mount
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(mem, 4000000)
++
++    def test_minimum_wins_across_ancestors(self):
++        mount = self.make("cg", **{"cpu.max": "800000 100000", "memory.max": "8000000"})
++        mid = self.make("cg/mid", **{"cpu.max": "400000 100000", "memory.max": "2000000"})
++        leaf = self.make("cg/mid/leaf", **{"cpu.max": "150000 100000", "memory.max": "5000000"})
++        cpu, mem = effective_limits(leaf, mount, 8, 2**31)
++        self.assertEqual(cpu, 1.5)
++        self.assertEqual(mem, 2000000)
++
++    def test_host_limits_can_be_tighter(self):
++        mount = self.make("cg", **{"cpu.max": "400000 100000", "memory.max": "1000000"})
++        cpu, mem = effective_limits(mount, mount, 1, 500000)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(mem, 500000)
++
++    def test_max_means_unlimited_and_is_ignored(self):
++        mount = self.make("cg", **{"cpu.max": "max 100000", "memory.max": "max"})
++        leaf = self.make("cg/leaf", **{"cpu.max": "max 100000", "memory.max": "max"})
++        cpu, mem = effective_limits(leaf, mount, 4, 2**30)
++        self.assertEqual(cpu, 4.0)
++        self.assertEqual(mem, 2**30)
++
++    def test_missing_files_impose_no_limit(self):
++        mount = self.make("cg")
++        leaf = self.make("cg/leaf")
++        cpu, mem = effective_limits(leaf, mount, 2, 1024)
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(mem, 1024)
++
++    def test_fractional_cpu_preserved(self):
++        mount = self.make("cg", **{"cpu.max": "150000 100000"})
++        cpu, _ = effective_limits(mount, mount, 8, 2**31)
++        self.assertEqual(cpu, 1.5)
++        self.assertIsInstance(cpu, float)
++
++    def test_leaf_outside_mount_raises(self):
++        mount = self.make("cg")
++        outside = self.make("other/leaf")
++        with self.assertRaises(ValueError):
++            effective_limits(outside, mount, 8, 2**31)
++
++    def test_sibling_prefix_not_treated_as_inside(self):
++        # /root/cg-extra must not be considered inside /root/cg
++        mount = self.make("cg")
++        sibling = self.make("cg-extra", **{"cpu.max": "100000 100000"})
++        with self.assertRaises(ValueError):
++            effective_limits(sibling, mount, 8, 2**31)
++
++    def test_deep_chain_only_mount_level_files_apply(self):
++        mount = self.make("cg", **{"memory.max": "7000000"})
++        leaf = self.make("cg/a/b/c/d")
++        cpu, mem = effective_limits(leaf, mount, 16, 2**31)
++        self.assertEqual(cpu, 16.0)
++        self.assertEqual(mem, 7000000)
++
++    def test_memory_zero_is_finite_limit(self):
++        mount = self.make("cg", **{"memory.max": "0"})
++        cpu, mem = effective_limits(mount, mount, 4, 2**31)
++        self.assertEqual(mem, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

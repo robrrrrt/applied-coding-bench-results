@@ -1,0 +1,135 @@
+diff --git a/solution.py b/solution.py
+index 6019100..87743f5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,21 @@
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++# Environment variables that must not leak into the child: they force the
++# child interpreter onto the host's (different) bundled standard library.
++_STRIPPED_ENV_KEYS = ("PYTHONHOME", "PYTHONPATH")
++
++
++def run_child(interpreter, script, environment):
++    child_env = {
++        key: value
++        for key, value in environment.items()
++        if key not in _STRIPPED_ENV_KEYS
++    }
++    return subprocess.run(
++        [interpreter, script],
++        env=child_env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..706598b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,101 @@
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import unittest
++from pathlib import Path
++from unittest import mock
++
++import solution
++from solution import run_child
++
++
++def _write_script(directory, name, body):
++    script = Path(directory) / name
++    script.write_text(textwrap.dedent(body))
++    return script
++
++
++class RunChildTests(unittest.TestCase):
++    def test_returns_stdout_as_text(self):
++        with tempfile.TemporaryDirectory() as d:
++            script = _write_script(d, "hello.py", "print('hello world')")
++            out = run_child(sys.executable, str(script), {})
++            self.assertEqual(out, "hello world\n")
++
++    def test_strips_pythonhome_and_pythonpath_from_child_env(self):
++        # PYTHONHOME pointing at a nonexistent path would break the child if
++        # it leaked through; a successful run proves the override was removed.
++        with tempfile.TemporaryDirectory() as d:
++            script = _write_script(d, "show.py", "import sys; print(sys.executable)")
++            env = {
++                "PYTHONHOME": "/nonexistent-pythonhome",
++                "PYTHONPATH": "/nonexistent-pythonpath",
++            }
++            out = run_child(sys.executable, str(script), env)
++            self.assertEqual(out.strip(), sys.executable)
++
++    def test_pythonpath_does_not_shadow_stdlib(self):
++        with tempfile.TemporaryDirectory() as d:
++            fake_lib = Path(d) / "fake_lib"
++            fake_lib.mkdir()
++            (fake_lib / "json.py").write_text("VALUE = 'fake'\n")
++            script = _write_script(
++                d,
++                "use_json.py",
++                "import json\n"
++                "print('fake' if hasattr(json, 'VALUE') else 'stdlib')\n",
++            )
++            out = run_child(sys.executable, str(script), {"PYTHONPATH": str(fake_lib)})
++            self.assertEqual(out.strip(), "stdlib")
++
++    def test_preserves_unrelated_environment_entries(self):
++        with tempfile.TemporaryDirectory() as d:
++            script = _write_script(
++                d,
++                "env.py",
++                "import os\nprint(os.environ.get('MY_TEST_VAR'))\n",
++            )
++            out = run_child(sys.executable, str(script), {"MY_TEST_VAR": "some-value"})
++            self.assertEqual(out.strip(), "some-value")
++
++    def test_does_not_mutate_supplied_environment(self):
++        with tempfile.TemporaryDirectory() as d:
++            script = _write_script(d, "ok.py", "print('ok')")
++            env = {"PYTHONHOME": "/x", "PYTHONPATH": "/y", "KEEP": "1"}
++            snapshot = dict(env)
++            run_child(sys.executable, str(script), env)
++            self.assertEqual(env, snapshot)
++
++    def test_script_path_with_spaces(self):
++        with tempfile.TemporaryDirectory() as d:
++            sub = Path(d) / "dir with spaces"
++            sub.mkdir()
++            script = _write_script(sub, "spaced.py", "print('spaces ok')")
++            out = run_child(sys.executable, str(script), {})
++            self.assertEqual(out.strip(), "spaces ok")
++
++    def test_nonzero_exit_raises(self):
++        with tempfile.TemporaryDirectory() as d:
++            script = _write_script(d, "fail.py", "import sys; sys.exit(3)")
++            with self.assertRaises(subprocess.CalledProcessError):
++                run_child(sys.executable, str(script), {})
++
++    def test_passes_10_second_timeout_and_stripped_env(self):
++        with mock.patch.object(solution.subprocess, "run") as mock_run:
++            mock_run.return_value = mock.Mock(stdout="ok")
++            out = run_child(
++                "/bin/python",
++                "script.py",
++                {"PYTHONHOME": "/x", "PYTHONPATH": "/y", "KEEP": "1"},
++            )
++            self.assertEqual(out, "ok")
++            _, kwargs = mock_run.call_args
++            self.assertEqual(kwargs.get("timeout"), 10)
++            self.assertEqual(kwargs.get("env"), {"KEEP": "1"})
++            self.assertEqual(kwargs.get("check"), True)
++
++
++if __name__ == "__main__":
++    unittest.main()

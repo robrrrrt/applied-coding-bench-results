@@ -1,0 +1,162 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..ab0f28c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,28 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    # Exactly one alias lookup: the requested name resolves to an engine key.
++    resolved = aliases.get(requested, requested)
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++        actual = resolved
++    except Unavailable:
++        # Only Unavailable activates fallback; errors from the fallback
++        # call itself propagate.
++        text, tokens = engines[fallback].generate(prompt)
++        actual = fallback
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if actual != resolved:
++        # Fallback to a different actual engine: disclose what really served.
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': actual, 'tokens': tokens},
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..67463ad
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,116 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class FakeEngine:
++    """Engine stub: returns (text, tokens), or raises on demand."""
++
++    def __init__(self, text='hello', tokens=5, fail_times=0, exc=None):
++        self.text = text
++        self.tokens = tokens
++        self.fail_times = fail_times
++        self.exc = exc if exc is not None else Unavailable
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        if self.fail_times > 0:
++            self.fail_times -= 1
++            raise self.exc('engine unavailable')
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_hit(self):
++        eng = FakeEngine(text='hi', tokens=3)
++        result = complete('m1', {}, {'m1': eng}, 'fb', 'p')
++        self.assertEqual(result['body'], {'model': 'm1', 'text': 'hi', 'tokens': 3})
++        self.assertEqual(result['headers'], {})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['accounting'], {'engine': 'm1', 'tokens': 3})
++        self.assertEqual(eng.calls, ['p'])
++
++    def test_alias_resolution_keeps_requested_model_and_adds_no_markers(self):
++        eng = FakeEngine(text='hi', tokens=3)
++        result = complete('alias', {'alias': 'real'}, {'real': eng}, 'fb', 'p')
++        # Public model stays the requested name.
++        self.assertEqual(result['body']['model'], 'alias')
++        self.assertEqual(result['body']['text'], 'hi')
++        self.assertEqual(result['body']['tokens'], 3)
++        # Ordinary alias resolution must NOT add serving markers.
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        # Accounting records the actual engine.
++        self.assertEqual(result['accounting']['engine'], 'real')
++        self.assertEqual(result['accounting']['tokens'], 3)
++
++    def test_fallback_marks_serving_engine_everywhere(self):
++        primary = FakeEngine(fail_times=1)
++        backup = FakeEngine(text='backup text', tokens=7)
++        result = complete('m1', {}, {'m1': primary, 'fb': backup}, 'fb', 'p')
++        # Public model remains the requested name.
++        self.assertEqual(result['body']['model'], 'm1')
++        # Generated text and token counts are preserved from the actual engine.
++        self.assertEqual(result['body']['text'], 'backup text')
++        self.assertEqual(result['body']['tokens'], 7)
++        # Fallback to a different actual engine discloses it.
++        self.assertEqual(result['body']['serving_model_id'], 'fb')
++        self.assertEqual(result['headers']['x-serving-model'], 'fb')
++        # Accounting always records the actual engine.
++        self.assertEqual(result['accounting'], {'engine': 'fb', 'tokens': 7})
++        self.assertEqual(primary.calls, ['p'])
++        self.assertEqual(backup.calls, ['p'])
++
++    def test_fallback_after_alias_resolution(self):
++        primary = FakeEngine(fail_times=1)
++        backup = FakeEngine(text='t', tokens=1)
++        result = complete('alias', {'alias': 'real'},
++                          {'real': primary, 'fb': backup}, 'fb', 'p')
++        self.assertEqual(result['body']['model'], 'alias')
++        self.assertEqual(result['body']['serving_model_id'], 'fb')
++        self.assertEqual(result['headers']['x-serving-model'], 'fb')
++        self.assertEqual(result['accounting']['engine'], 'fb')
++
++    def test_only_unavailable_activates_fallback(self):
++        primary = FakeEngine(fail_times=1, exc=RuntimeError)
++        backup = FakeEngine()
++        with self.assertRaises(RuntimeError):
++            complete('m1', {}, {'m1': primary, 'fb': backup}, 'fb', 'p')
++        # The fallback engine was never consulted.
++        self.assertEqual(backup.calls, [])
++
++    def test_fallback_errors_propagate(self):
++        primary = FakeEngine(fail_times=1)
++        backup = FakeEngine(fail_times=1)  # raises Unavailable again
++        with self.assertRaises(Unavailable):
++            complete('m1', {}, {'m1': primary, 'fb': backup}, 'fb', 'p')
++
++    def test_fallback_to_same_engine_as_resolved_adds_no_markers(self):
++        # Resolved engine fails once, then succeeds on the fallback retry;
++        # the actual engine is the same, so no serving markers are added.
++        flaky = FakeEngine(text='ok', tokens=2, fail_times=1)
++        result = complete('m1', {}, {'m1': flaky}, 'm1', 'p')
++        self.assertEqual(result['body'], {'model': 'm1', 'text': 'ok', 'tokens': 2})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting'], {'engine': 'm1', 'tokens': 2})
++        self.assertEqual(flaky.calls, ['p', 'p'])
++
++    def test_preserves_empty_text_and_zero_tokens(self):
++        eng = FakeEngine(text='', tokens=0)
++        result = complete('m1', {}, {'m1': eng}, 'fb', 'p')
++        self.assertEqual(result['body']['text'], '')
++        self.assertEqual(result['body']['tokens'], 0)
++        self.assertEqual(result['accounting']['tokens'], 0)
++
++    def test_result_shape(self):
++        eng = FakeEngine()
++        result = complete('m1', {}, {'m1': eng}, 'fb', 'p')
++        self.assertEqual(set(result), {'body', 'headers', 'accounting'})
++        self.assertEqual(set(result['body']), {'model', 'text', 'tokens'})
++        self.assertEqual(set(result['accounting']), {'engine', 'tokens'})
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

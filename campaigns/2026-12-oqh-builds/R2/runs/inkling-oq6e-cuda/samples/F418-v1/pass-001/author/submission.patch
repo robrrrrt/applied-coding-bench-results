@@ -1,0 +1,171 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..230471e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,27 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++from urllib.parse import quote
++
++
++def backup_database(source_path, destination_path):
++    """Produce a consistent standalone snapshot of a WAL-mode database.
++
++    The source is read through a helper-owned read-only connection, so the
++    caller-owned source connection is never closed or checkpointed and the
++    source WAL is never removed or copied. Committed data still living in the
++    WAL is included; uncommitted changes are not visible to the backup and are
++    excluded. The destination is replaced in place (it may already exist) and
++    is left as a standalone database with no WAL/SHM sidecar files.
++    """
++    source_conn = sqlite3.connect(f"file:{quote(source_path)}?mode=ro", uri=True)
++    try:
++        dest_conn = sqlite3.connect(destination_path)
++        try:
++            source_conn.backup(dest_conn)
++            # The backup copies the source's journal mode into the destination
++            # (WAL). Switch the destination back to a rollback journal so it is
++            # a standalone database with no WAL/SHM sidecar files.
++            dest_conn.execute("PRAGMA journal_mode=DELETE")
++        finally:
++            dest_conn.close()
++    finally:
++        source_conn.close()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..b7c8016
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,130 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.source_path = os.path.join(self.tmp.name, "source.db")
++        self.destination_path = os.path.join(self.tmp.name, "destination.db")
++        # Caller-owned connection: the helper must not close or checkpoint it.
++        self.caller = sqlite3.connect(self.source_path)
++        self.caller.execute("PRAGMA journal_mode=WAL")
++        self.caller.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)")
++        self.caller.execute("INSERT INTO items (value) VALUES ('committed')")
++        self.caller.commit()
++
++    def tearDown(self):
++        self.caller.close()
++
++    def _dest_rows(self):
++        conn = sqlite3.connect(self.destination_path)
++        try:
++            return conn.execute("SELECT value FROM items").fetchall()
++        finally:
++            conn.close()
++
++    def test_includes_committed_data_still_in_wal(self):
++        # Committed data has not been checkpointed into the main database yet.
++        self.assertTrue(os.path.exists(self.source_path + "-wal"))
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._dest_rows(), [("committed",)])
++
++    def test_excludes_uncommitted_changes(self):
++        self.caller.execute("INSERT INTO items (value) VALUES ('uncommitted')")
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._dest_rows(), [("committed",)])
++
++    def test_leaves_source_wal_and_caller_connection_untouched(self):
++        self.caller.execute("INSERT INTO items (value) VALUES ('uncommitted')")
++
++        backup_database(self.source_path, self.destination_path)
++
++        # The source WAL must not be removed or checkpointed.
++        self.assertTrue(os.path.exists(self.source_path + "-wal"))
++        # The caller's uncommitted change must still be visible to the caller.
++        self.assertEqual(
++            self.caller.execute("SELECT value FROM items").fetchall(),
++            [("committed",), ("uncommitted",)],
++        )
++
++    def test_replaces_existing_destination(self):
++        # Pre-existing destination with stale content.
++        stale = sqlite3.connect(self.destination_path)
++        stale.execute("CREATE TABLE stale (value TEXT)")
++        stale.execute("INSERT INTO stale VALUES ('stale')")
++        stale.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)")
++        stale.execute("INSERT INTO items VALUES (1, 'stale')")
++        stale.commit()
++        stale.close()
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._dest_rows(), [("committed",)])
++        conn = sqlite3.connect(self.destination_path)
++        try:
++            self.assertEqual(
++                conn.execute("SELECT name FROM sqlite_master WHERE name='stale'").fetchall(),
++                [],
++            )
++        finally:
++            conn.close()
++
++    def test_destination_is_standalone(self):
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertFalse(os.path.exists(self.destination_path + "-wal"))
++        self.assertFalse(os.path.exists(self.destination_path + "-shm"))
++        conn = sqlite3.connect(self.destination_path)
++        try:
++            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
++            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++        finally:
++            conn.close()
++
++    def test_destination_created_when_missing(self):
++        self.assertFalse(os.path.exists(self.destination_path))
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertTrue(os.path.exists(self.destination_path))
++        self.assertEqual(self._dest_rows(), [("committed",)])
++
++    def test_paths_with_special_characters(self):
++        special_dir = os.path.join(self.tmp.name, "dir with spaces")
++        os.makedirs(special_dir)
++        source_path = os.path.join(special_dir, "src?.db")
++        destination_path = os.path.join(special_dir, "dst?.db")
++
++        caller = sqlite3.connect(source_path)
++        try:
++            caller.execute("PRAGMA journal_mode=WAL")
++            caller.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)")
++            caller.execute("INSERT INTO items (value) VALUES ('committed')")
++            caller.commit()
++
++            backup_database(source_path, destination_path)
++
++            conn = sqlite3.connect(destination_path)
++            try:
++                self.assertEqual(
++                    conn.execute("SELECT value FROM items").fetchall(),
++                    [("committed",)],
++                )
++            finally:
++                conn.close()
++        finally:
++            caller.close()
++
++
++if __name__ == "__main__":
++    unittest.main()

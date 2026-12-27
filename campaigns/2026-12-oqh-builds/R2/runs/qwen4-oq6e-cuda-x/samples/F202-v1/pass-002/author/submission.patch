@@ -1,0 +1,173 @@
+diff --git a/solution.py b/solution.py
+index 286f0aa..de38e68 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,33 @@
+-import re
+ class Parser:
+-    def __init__(self): self.parts = []
+-    def feed(self, chunk): self.parts.append(chunk)
++    """Split a streamed model output into (reasoning, answer).
++
++    Only a leading ``<think>...</think>`` block is metadata: it must start
++    at the very beginning of the stream and the first ``</think>`` closes
++    it. Everything after the closing tag belongs to the visible answer
++    verbatim -- including further literal ``<think>`` tags. A stream with
++    no leading block is entirely answer. An unterminated leading block is
++    entirely reasoning after its opening tag. Whitespace is preserved
++    exactly.
++    """
++
++    _OPEN = '<think>'
++    _CLOSE = '</think>'
++
++    def __init__(self):
++        self.parts = []
++
++    def feed(self, chunk):
++        self.parts.append(chunk)
++
+     def finish(self):
+         text = ''.join(self.parts)
+-        reasoning = ''.join(re.findall(r'<think>(.*?)</think>', text, re.S))
+-        return reasoning, re.sub(r'<think>.*?</think>', '', text, flags=re.S)
++        if not text.startswith(self._OPEN):
++            # No leading block: the whole stream is the visible answer.
++            return '', text
++        body = text[len(self._OPEN):]
++        end = body.find(self._CLOSE)
++        if end == -1:
++            # Unterminated leading block: everything after the opening
++            # tag is reasoning.
++            return body, ''
++        return body[:end], body[end + len(self._CLOSE):]
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+index 21dc0c8..a14da6b 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,121 @@
+ import unittest
+ import solution
+ 
++
++def parse(chunks):
++    p = solution.Parser()
++    for c in chunks:
++        p.feed(c)
++    return p.finish()
++
++
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+         self.assertEqual(solution.Parser().finish(), ('', ''))
+ 
+-if __name__ == "__main__":
+-    unittest.main()
++
++class LeadingBlock(unittest.TestCase):
++    def test_leading_block_is_metadata(self):
++        self.assertEqual(
++            parse(['<think>pondering</think>the answer']),
++            ('pondering', 'the answer'),
++        )
++
++    def test_empty_block(self):
++        self.assertEqual(parse(['<think></think>hi']), ('', 'hi'))
++
++    def test_unterminated_leading_block_is_all_reasoning(self):
++        self.assertEqual(parse(['<think>still thinking']), ('still thinking', ''))
++
++    def test_unterminated_block_with_only_open_tag(self):
++        self.assertEqual(parse(['<think>']), ('', ''))
++
++    def test_first_close_tag_closes_the_block(self):
++        # Nested open tags inside the block are literal reasoning content;
++        # the first </think> ends it, everything after is answer.
++        self.assertEqual(
++            parse(['<think>a<think>b</think>c</think>tail']),
++            ('a<think>b', 'c</think>tail'),
++        )
++
++    def test_leading_whitespace_means_no_leading_block(self):
++        # Whitespace is preserved exactly; a block not starting at the
++        # very beginning of the stream is not a leading block.
++        self.assertEqual(parse([' <think>hi</think>']), ('', ' <think>hi</think>'))
++
++
++class QuotedTagsInAnswer(unittest.TestCase):
++    def test_quoted_think_tags_after_block_are_literal(self):
++        self.assertEqual(
++            parse(['<think>ok</think>Use <think>...</think> tags literally.']),
++            ('ok', 'Use <think>...</think> tags literally.'),
++        )
++
++    def test_multiple_blocks_after_first_are_literal(self):
++        self.assertEqual(
++            parse(['<think>meta</think><think>second</think>visible']),
++            ('meta', '<think>second</think>visible'),
++        )
++
++    def test_only_leading_block_is_stripped(self):
++        # Old bug: every <think>...</think> pair was treated as metadata
++        # and removed from the answer.
++        reasoning, answer = parse(['<think>a</think>mid <think>b</think> end'])
++        self.assertEqual(reasoning, 'a')
++        self.assertEqual(answer, 'mid <think>b</think> end')
++
++
++class NoLeadingBlock(unittest.TestCase):
++    def test_plain_stream_is_all_answer(self):
++        self.assertEqual(parse(['hello world']), ('', 'hello world'))
++
++    def test_stream_with_tags_but_no_leading_block_is_all_answer(self):
++        self.assertEqual(
++            parse(['say <think>hi</think> now']),
++            ('', 'say <think>hi</think> now'),
++        )
++
++    def test_stray_close_tag_is_literal(self):
++        self.assertEqual(parse(['oops </think> here']), ('', 'oops </think> here'))
++
++
++class WhitespacePreservation(unittest.TestCase):
++    def test_whitespace_inside_block_preserved(self):
++        self.assertEqual(
++            parse(['<think>\n  line1\n  line2\n</think>body']),
++            ('\n  line1\n  line2\n', 'body'),
++        )
++
++    def test_whitespace_after_block_preserved(self):
++        self.assertEqual(
++            parse(['<think>t</think>\n\n  answer  ']),
++            ('t', '\n\n  answer  '),
++        )
++
++    def test_empty_answer_after_block(self):
++        self.assertEqual(parse(['<think>t</think>']), ('t', ''))
++
++
++class ChunkedFeeding(unittest.TestCase):
++    def test_tags_split_across_chunks(self):
++        self.assertEqual(
++            parse(['<th', 'ink>re', 'ason</th', 'ink>ans', 'wer']),
++            ('reason', 'answer'),
++        )
++
++    def test_quoted_tags_split_across_chunks(self):
++        self.assertEqual(
++            parse(['<think>m</think>a <thi', 'nk>q</thi', 'nk> b']),
++            ('m', 'a <think>q</think> b'),
++        )
++
++    def test_char_by_char_feed(self):
++        text = '<think>meta</think>out <think>literal</think> done'
++        self.assertEqual(parse(list(text)), ('meta', 'out <think>literal</think> done'))
++
++    def test_empty_chunks_are_harmless(self):
++        self.assertEqual(parse(['', '<think>', '', 'x', '', '</think>', 'y', '']), ('x', 'y'))
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

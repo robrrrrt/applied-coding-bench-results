@@ -1,0 +1,202 @@
+diff --git a/solution.py b/solution.py
+index f55509e..740c01f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,65 @@
+-import subprocess,tempfile
++"""Mount and eject updater disk images using the macOS diskutil interface.
++
++``mount_image(dmg)`` attaches a downloaded disk image read-only at a mount
++point named ``mount`` immediately beside the image, so the updater owns that
++directory and its cleanup.  ``eject_image(mountpoint)`` ejects the image and
++returns only after the mounted contents are gone.  Command failures
++propagate as ``subprocess.CalledProcessError``.
++"""
++
++import os
++import subprocess
++import time
+ from pathlib import Path
++
++DISKUTIL = "/usr/sbin/diskutil"
++MOUNT_DIR_NAME = "mount"
++EJECT_TIMEOUT_SECONDS = 30.0
++EJECT_POLL_SECONDS = 0.1
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
++    """Attach *dmg* read-only and return its mount path as a :class:`pathlib.Path`.
++
++    The mount point is the directory named ``mount`` immediately beside the
++    image.  It is created if missing and is never removed here: the updater
++    owns that directory and its cleanup.
++    """
++    dmg = Path(dmg)
++    mount = dmg.parent / MOUNT_DIR_NAME
++    # The directory must exist before attaching: diskutil only preserves a
++    # mount-point directory that already exists (one it creates itself is
++    # deleted on unmount, which would not be updater-owned cleanup).
++    mount.mkdir(exist_ok=True)
++    subprocess.run(
++        [DISKUTIL, "image", "attach", "--readOnly", "--nobrowse",
++         "--mountPoint", str(mount), str(dmg)],
++        check=True,
++        capture_output=True,
++    )
+     return mount
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    """Eject the disk image mounted at *mountpoint*.
++
++    Returns only once the mounted contents are gone; the updater-owned mount
++    directory itself is left in place.  Raises ``subprocess.CalledProcessError``
++    if the eject command fails, or ``TimeoutError`` if the contents are still
++    present after ``EJECT_TIMEOUT_SECONDS``.
++    """
++    mountpoint = Path(mountpoint)
++    subprocess.run(
++        [DISKUTIL, "eject", "force", str(mountpoint)],
++        check=True,
++        capture_output=True,
++    )
++    deadline = time.monotonic() + EJECT_TIMEOUT_SECONDS
++    while time.monotonic() < deadline:
++        if not os.path.ismount(str(mountpoint)):
++            return
++        time.sleep(EJECT_POLL_SECONDS)
++    raise TimeoutError(
++        f"disk image at {mountpoint} was still mounted "
++        f"{EJECT_TIMEOUT_SECONDS:g} seconds after eject"
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..cc3e84d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,120 @@
++"""Regression tests for disk-image mount ownership (see solution.py).
++
++Each test creates a real, tiny disk image inside its own temporary directory
++and never operates on any image outside it.  Standard library only; macOS
++required (diskutil / hdiutil).
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import mount_image, eject_image
++
++MARKER_NAME = "marker.txt"
++MARKER_TEXT = "updater-marker-42"
++
++
++@unittest.skipUnless(sys.platform == "darwin", "requires macOS diskutil")
++class DiskImageMountOwnershipTest(unittest.TestCase):
++    def setUp(self):
++        self.base = Path(tempfile.mkdtemp(prefix="updater-test-"))
++        # Registered first so it runs last (cleanups run LIFO): any attached
++        # image is ejected before the temp directory is removed.
++        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
++
++        src = self.base / "src"
++        src.mkdir()
++        (src / MARKER_NAME).write_text(MARKER_TEXT)
++        self.dmg = self.base / "update.dmg"
++        subprocess.run(
++            ["hdiutil", "create", "-srcfolder", str(src), "-o", str(self.dmg)],
++            check=True,
++            capture_output=True,
++        )
++
++    def mount_tracked(self, dmg=None):
++        """Mount the test image and guarantee it is ejected at cleanup."""
++        mount = mount_image(self.dmg if dmg is None else dmg)
++        self.addCleanup(self._eject_quietly, mount)
++        return mount
++
++    @staticmethod
++    def _eject_quietly(mount):
++        try:
++            eject_image(mount)
++        except Exception:
++            pass
++
++    def test_mount_returns_mount_dir_beside_dmg(self):
++        mount = self.mount_tracked()
++        self.assertIsInstance(mount, Path)
++        self.assertEqual(mount, self.dmg.parent / "mount")
++        self.assertTrue(mount.is_dir())
++        self.assertTrue(os.path.ismount(str(mount)))
++        self.assertEqual((mount / MARKER_NAME).read_text(), MARKER_TEXT)
++
++    def test_mount_point_is_created_and_survives_eject(self):
++        mount_dir = self.dmg.parent / "mount"
++        self.assertFalse(mount_dir.exists())
++        mount = self.mount_tracked()
++        self.assertEqual(mount, mount_dir)
++        eject_image(mount)
++        # The updater owns cleanup: the directory persists, empty and unmounted.
++        self.assertTrue(mount.is_dir())
++        self.assertEqual(list(mount.iterdir()), [])
++        self.assertFalse(os.path.ismount(str(mount)))
++
++    def test_eject_returns_only_after_contents_gone(self):
++        mount = self.mount_tracked()
++        eject_image(mount)
++        self.assertFalse(os.path.ismount(str(mount)))
++        with self.assertRaises(FileNotFoundError):
++            (mount / MARKER_NAME).read_text()
++
++    def test_paths_with_spaces(self):
++        spaced_dir = self.base / "app updates"
++        spaced_dir.mkdir()
++        dmg = spaced_dir / "My Update 1.0.dmg"
++        shutil.copyfile(self.dmg, dmg)
++        mount = self.mount_tracked(str(dmg))
++        self.assertEqual(mount, dmg.parent / "mount")
++        self.assertEqual((mount / MARKER_NAME).read_text(), MARKER_TEXT)
++        eject_image(mount)
++        self.assertFalse(os.path.ismount(str(mount)))
++
++    def test_mount_is_read_only(self):
++        mount = self.mount_tracked()
++        with self.assertRaises(OSError):
++            (mount / "should-fail.txt").write_text("x")
++
++    def test_preexisting_mount_dir_is_updater_owned(self):
++        mount_dir = self.dmg.parent / "mount"
++        mount_dir.mkdir()
++        (mount_dir / "sentinel.txt").write_text("updater-owned")
++        mount = self.mount_tracked()
++        self.assertEqual(mount, mount_dir)
++        # Image contents shadow the directory while mounted...
++        self.assertEqual((mount / MARKER_NAME).read_text(), MARKER_TEXT)
++        self.assertFalse((mount / "sentinel.txt").exists())
++        eject_image(mount)
++        # ...and the updater's directory and its contents survive the eject.
++        self.assertEqual((mount_dir / "sentinel.txt").read_text(), "updater-owned")
++
++    def test_mount_failure_propagates(self):
++        with self.assertRaises(subprocess.CalledProcessError):
++            mount_image(self.base / "missing.dmg")
++
++    def test_eject_failure_propagates(self):
++        plain = self.base / "plain-dir"
++        plain.mkdir()
++        with self.assertRaises(subprocess.CalledProcessError):
++            eject_image(plain)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

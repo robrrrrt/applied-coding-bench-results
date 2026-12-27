@@ -1,0 +1,242 @@
+diff --git a/solution.py b/solution.py
+index 16501bd..b42522e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,43 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    """Compile the C sources into a relocatable bundle at ``destination``.
++
++    Produces ``destination/bin/demo`` and ``destination/lib/libanswer.dylib``.
++    The executable locates the dylib through ``@executable_path`` rather than a
++    build-time absolute path, so the bundle keeps working after the whole
++    directory is relocated and the original is removed, from any working
++    directory, and even when its path contains spaces. Library lookup stays
++    inside the relocated bundle; nothing is copied to system library
++    directories and no DYLD environment variables are relied upon.
++    """
++    root = Path(destination).resolve()
++    (root / "bin").mkdir(parents=True, exist_ok=True)
++    (root / "lib").mkdir(parents=True, exist_ok=True)
++    source = Path(__file__).parent
++    lib = root / "lib" / "libanswer.dylib"
++    exe = root / "bin" / "demo"
++
++    # Build the dylib with a relocatable install name anchored at the
++    # executable's own directory (bin/), so dyld resolves ../lib/libanswer.dylib
++    # wherever the bundle is moved.
++    subprocess.run(
++        [
++            "xcrun", "clang", "-dynamiclib", str(source / "answer.c"),
++            "-install_name", "@executable_path/../lib/libanswer.dylib",
++            "-o", str(lib),
++        ],
++        check=True,
++    )
++    # Link the executable against the dylib; the linker records the dylib's
++    # install name (@executable_path/...) as the dependency, so no rpath or
++    # absolute build path is baked in.
++    subprocess.run(
++        [
++            "xcrun", "clang", str(source / "main.c"), str(lib),
++            "-o", str(exe),
++        ],
++        check=True,
++    )
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..837a45f
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,182 @@
++"""Regression tests for the relocatable executable/dylib bundle.
++
++These tests exercise the requirement from ISSUE.md: after ``build(destination)``
++produces ``bin/demo`` and ``lib/libanswer.dylib``, the bundle must keep working
++once the whole directory is relocated and the original is removed, from any
++working directory, and even when its path contains spaces. Library lookup must
++stay inside the relocated bundle (no system library directories, no DYLD env
++vars).
++
++Run with either::
++
++    python3 -m unittest test_solution
++    python3 test_solution.py
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++# Make ``solution`` importable no matter the current working directory.
++sys.path.insert(0, str(Path(__file__).parent))
++import solution  # noqa: E402
++
++
++def run_demo(exe, cwd=None, env=None):
++    """Run the built executable and return the CompletedProcess."""
++    return subprocess.run(
++        [str(exe)],
++        cwd=str(cwd) if cwd is not None else None,
++        env=env,
++        capture_output=True,
++        text=True,
++    )
++
++
++def otool_dependencies(path):
++    """Return ``otool -L`` output for a Mach-O file."""
++    return subprocess.run(
++        ["otool", "-L", str(path)],
++        capture_output=True,
++        text=True,
++        check=True,
++    ).stdout
++
++
++def libanswer_dependency(exe):
++    """Return the libanswer dependency line recorded in the executable."""
++    for line in otool_dependencies(exe).splitlines():
++        if "libanswer.dylib" in line:
++            return line.strip()
++    return None
++
++
++class BuildTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.tmp = Path(self._tmp.name)
++
++    def test_build_creates_expected_files(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        self.assertTrue((dest / "bin" / "demo").is_file())
++        self.assertTrue((dest / "lib" / "libanswer.dylib").is_file())
++        # The executable must be runnable.
++        self.assertTrue(os.access(dest / "bin" / "demo", os.X_OK))
++
++    def test_executable_prints_42_in_place(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        result = run_demo(dest / "bin" / "demo")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_install_name_is_relocatable(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        exe = dest / "bin" / "demo"
++        dep = libanswer_dependency(exe)
++        self.assertIsNotNone(dep, "no libanswer dependency recorded in exe")
++        # The dependency must be anchored at @executable_path, not an absolute
++        # build-time path, so it resolves inside the relocated bundle.
++        self.assertTrue(
++            dep.startswith("@executable_path"),
++            f"libanswer dependency is not relocatable: {dep!r}",
++        )
++        # No absolute build path should be baked into the dependency.
++        self.assertNotIn(str(dest), dep)
++
++    def test_build_is_idempotent(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        # Building again into the same destination must not fail.
++        solution.build(dest)
++        result = run_demo(dest / "bin" / "demo")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++
++class RelocationTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.tmp = Path(self._tmp.name)
++
++    def _relocate(self, src, dst):
++        """Copy the whole bundle directory and remove the original."""
++        shutil.copytree(src, dst)
++        shutil.rmtree(src)
++        return dst
++
++    def test_relocation_with_original_removed(self):
++        original = self.tmp / "original"
++        solution.build(original)
++        relocated = self._relocate(original, self.tmp / "relocated")
++        # The original directory is gone; the relocated bundle must still work.
++        self.assertFalse(original.exists())
++        result = run_demo(relocated / "bin" / "demo")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_relocation_with_spaces_in_path(self):
++        original = self.tmp / "original bundle"
++        solution.build(original)
++        relocated = self._relocate(original, self.tmp / "relocated bundle")
++        result = run_demo(relocated / "bin" / "demo")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_spaces_in_path_in_place(self):
++        dest = self.tmp / "a bundle with spaces"
++        solution.build(dest)
++        result = run_demo(dest / "bin" / "demo")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_runs_from_different_working_directory(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        exe = dest / "bin" / "demo"
++        other = self.tmp / "elsewhere"
++        other.mkdir()
++        # Run from an unrelated cwd; lookup must not depend on it.
++        result = run_demo(exe, cwd=other)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++        # Also run from the filesystem root.
++        result = run_demo(exe, cwd="/")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_does_not_require_dyld_env_vars(self):
++        dest = self.tmp / "bundle"
++        solution.build(dest)
++        # Strip every DYLD_* variable; the bundle must still resolve its dylib.
++        env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD")}
++        result = run_demo(dest / "bin" / "demo", env=env)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++    def test_full_requirements_combined(self):
++        # Relocate to a path with spaces, remove the original, run from an
++        # unrelated working directory with no DYLD_* variables: everything at
++        # once must still print 42.
++        original = self.tmp / "original bundle"
++        solution.build(original)
++        relocated = self._relocate(original, self.tmp / "relocated bundle")
++        self.assertFalse(original.exists())
++        other = self.tmp / "elsewhere"
++        other.mkdir()
++        env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD")}
++        result = run_demo(relocated / "bin" / "demo", cwd=other, env=env)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), "42")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

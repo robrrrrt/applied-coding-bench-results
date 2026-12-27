@@ -1,0 +1,158 @@
+diff --git a/solution.py b/solution.py
+index f9ddb8e..11f0e5c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,7 @@
+-from dataclasses import dataclass,field
++import copy
++from dataclasses import dataclass, field, fields
++
++
+ @dataclass
+ class Output:
+     request: str
+@@ -12,5 +15,35 @@ class Output:
+     benchmark_trace: list=field(default_factory=list)
+     benchmark_width: int=0
+     finish_reason: str=''
+-def merge(old,new):
+-    return Output(new.request,old.delta_text+new.delta_text,old.delta_ids+new.delta_ids,new.text,new.tokens,new.finished,new.cached)
++
++
++# Fields combined across records instead of carried over from the newer one.
++_CONCATENATED_FIELDS = ('delta_text', 'delta_ids')
++
++
++def _carry(value):
++    """Keep a carried-over field independent of the record it came from."""
++    if isinstance(value, (list, dict, set)):
++        return copy.deepcopy(value)
++    return value
++
++
++def merge(old, new):
++    """Combine queued output records from one request.
++
++    ``delta_text`` and ``delta_ids`` are concatenated, and every other field
++    is carried over from ``new``: cumulative text/tokens, finish data, cache
++    counters, first-token time and benchmark trace metadata all survive.
++    Neither input is altered, and fields added to the record later are carried
++    over automatically.
++    """
++    values = {}
++    for f in fields(new):
++        name = f.name
++        value = getattr(new, name)
++        if name in _CONCATENATED_FIELDS:
++            value = getattr(old, name) + value
++        else:
++            value = _carry(value)
++        values[name] = value
++    return type(new)(**values)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+index 9414c67..4408598 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,98 @@
+ import unittest
++from dataclasses import dataclass
++
+ import solution
+ 
+-class Smoke(unittest.TestCase):
++
++class MergeConcatenation(unittest.TestCase):
++    """delta_text and delta_ids are combined across records."""
++
+     def test_existing_behavior(self):
+         self.assertEqual(solution.merge(solution.Output('r',delta_text='a'), solution.Output('r',delta_text='b')).delta_text, 'ab')
+ 
++    def test_delta_ids_concatenated(self):
++        old = solution.Output('r', delta_ids=[1, 2])
++        new = solution.Output('r', delta_ids=[3])
++        self.assertEqual(solution.merge(old, new).delta_ids, [1, 2, 3])
++
++    def test_empty_records(self):
++        merged = solution.merge(solution.Output('r'), solution.Output('r'))
++        self.assertEqual(merged.delta_text, '')
++        self.assertEqual(merged.delta_ids, [])
++
++
++class MergeTracePreservation(unittest.TestCase):
++    """Every other field is carried over from the newer record."""
++
++    def test_cumulative_and_finish_fields_survive(self):
++        old = solution.Output('r', text='old', tokens=1, finished=True, cached=5,
++                              first_token_at=1.5, finish_reason='stop')
++        new = solution.Output('r', text='new', tokens=2, finished=False, cached=9,
++                              first_token_at=3.25, finish_reason='length')
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.text, 'new')
++        self.assertEqual(merged.tokens, 2)
++        self.assertFalse(merged.finished)
++        self.assertEqual(merged.cached, 9)
++        self.assertEqual(merged.first_token_at, 3.25)
++        self.assertEqual(merged.finish_reason, 'length')
++
++    def test_benchmark_trace_survives(self):
++        old = solution.Output('r', benchmark_trace=[{'step': 1}], benchmark_width=4)
++        new = solution.Output('r', benchmark_trace=[{'step': 2}], benchmark_width=7)
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.benchmark_trace, [{'step': 2}])
++        self.assertEqual(merged.benchmark_width, 7)
++
++    def test_request_taken_from_newer_record(self):
++        old = solution.Output('old-request')
++        new = solution.Output('new-request')
++        self.assertEqual(solution.merge(old, new).request, 'new-request')
++
++
++class MergeInputSafety(unittest.TestCase):
++    """Neither input is altered by a merge."""
++
++    def test_inputs_unchanged(self):
++        old = solution.Output('r', delta_text='a', delta_ids=[1],
++                             benchmark_trace=[{'a': 1}], finish_reason='stop')
++        new = solution.Output('r', delta_text='b', delta_ids=[2],
++                             benchmark_trace=[{'b': 2}], finish_reason='length')
++        solution.merge(old, new)
++        self.assertEqual(old.delta_text, 'a')
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(old.benchmark_trace, [{'a': 1}])
++        self.assertEqual(old.finish_reason, 'stop')
++        self.assertEqual(new.delta_text, 'b')
++        self.assertEqual(new.delta_ids, [2])
++        self.assertEqual(new.benchmark_trace, [{'b': 2}])
++        self.assertEqual(new.finish_reason, 'length')
++
++    def test_merged_record_does_not_share_state(self):
++        old = solution.Output('r', delta_ids=[1])
++        new = solution.Output('r', delta_ids=[2], benchmark_trace=[{'a': 1}])
++        merged = solution.merge(old, new)
++        merged.delta_ids.append(3)
++        merged.benchmark_trace.append({'b': 2})
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_ids, [2])
++        self.assertEqual(new.benchmark_trace, [{'a': 1}])
++
++
++class MergeFutureFields(unittest.TestCase):
++    """Fields added to the record later survive a merge automatically."""
++
++    def test_added_field_survives(self):
++        @dataclass
++        class Extended(solution.Output):
++            extra_metadata: str = 'kept'
++
++        old = Extended('r', delta_text='a', extra_metadata='old')
++        new = Extended('r', delta_text='b', extra_metadata='new')
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.delta_text, 'ab')
++        self.assertEqual(merged.extra_metadata, 'new')
++
++
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

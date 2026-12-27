@@ -1,0 +1,138 @@
+diff --git a/solution.c b/solution.c
+index afc8d8e..fdd4d7b 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,5 +1,8 @@
+ #include <stdint.h>
+ uint64_t gather_offset(uint32_t row, uint32_t stride, uint32_t column) {
+-    uint32_t base = row * stride;
++    /* Widen to 64-bit before multiplying so row * stride cannot wrap
++     * modulo 2^32; the product of two uint32_t values always fits in
++     * uint64_t, and adding column (< stride) cannot overflow it either. */
++    uint64_t base = (uint64_t)row * (uint64_t)stride;
+     return base + column;
+ }
+diff --git a/test_gather_offset.py b/test_gather_offset.py
+new file mode 100644
+index 0000000..c713a5d
+--- /dev/null
++++ b/test_gather_offset.py
+@@ -0,0 +1,117 @@
++"""Regression tests for gather_offset (wide gather offsets).
++
++Compiles solution.c into a shared object and exercises the helper through
++ctypes, so the arithmetic is checked without allocating any giant tensor.
++Run standalone:  python3 test_gather_offset.py
++Or via discovery: python3 -m unittest discover
++"""
++
++import ctypes
++import random
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++SOURCE = ROOT / "solution.c"
++
++UINT32_MAX = 0xFFFFFFFF
++TWO_POW_32 = 1 << 32
++
++
++def build_library():
++    """Compile solution.c as a shared object; returns a ctypes CDLL."""
++    with tempfile.TemporaryDirectory() as tmp:
++        lib_path = Path(tmp) / "libsolution.so"
++        subprocess.check_call(
++            ["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra",
++             "-Werror", str(SOURCE), "-o", str(lib_path)]
++        )
++        lib = ctypes.CDLL(str(lib_path))
++    lib.gather_offset.argtypes = [ctypes.c_uint32] * 3
++    lib.gather_offset.restype = ctypes.c_uint64
++    return lib
++
++
++class TestGatherOffset(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.lib = build_library()
++
++    def offset(self, row, stride, column):
++        return self.lib.gather_offset(row, stride, column)
++
++    # --- existing supported behavior must be preserved -------------------
++
++    def test_small_values(self):
++        self.assertEqual(self.offset(0, 1, 0), 0)
++        self.assertEqual(self.offset(0, 8, 7), 7)
++        self.assertEqual(self.offset(1, 4, 0), 4)
++        self.assertEqual(self.offset(2, 5, 3), 13)
++        self.assertEqual(self.offset(10, 10, 9), 109)
++
++    def test_row_zero(self):
++        # row == 0 must yield exactly the column for any stride.
++        self.assertEqual(self.offset(0, 1, 0), 0)
++        self.assertEqual(self.offset(0, UINT32_MAX, UINT32_MAX - 1), UINT32_MAX - 1)
++
++    def test_last_element_of_first_row(self):
++        self.assertEqual(self.offset(0, UINT32_MAX, UINT32_MAX - 1), UINT32_MAX - 1)
++
++    # --- the regression: products that overflow a 32-bit intermediate ----
++
++    def test_product_exactly_two_to_the_32(self):
++        # 65536 * 65536 == 2^32. The buggy uint32_t intermediate wrapped
++        # this to 0, returning `column` instead of 2^32 + column.
++        self.assertEqual(self.offset(0x10000, 0x10000, 0), TWO_POW_32)
++        self.assertEqual(self.offset(0x10000, 0x10000, 7), TWO_POW_32 + 7)
++
++    def test_product_just_below_and_just_above_two_to_the_32(self):
++        # 65535 * 65536 == 2^32 - 65536; with the largest legal column the
++        # sum reaches 2^32 - 1, the top of the 32-bit range.
++        self.assertEqual(self.offset(0xFFFF, 0x10000, 0xFFFF), TWO_POW_32 - 1)
++        # One row past that: 65537 * 65536 == 2^32 + 65536. The buggy
++        # uint32_t intermediate truncated this to 65536.
++        self.assertEqual(self.offset(0x10001, 0x10000, 0), TWO_POW_32 + 0x10000)
++
++    def test_large_row_times_large_stride(self):
++        # (2^32 - 1)^2 == 2^64 - 2^33 + 1, the largest uint32 x uint32
++        # product; it must survive without truncation.
++        largest = (UINT32_MAX * UINT32_MAX)
++        self.assertEqual(self.offset(UINT32_MAX, UINT32_MAX, 0), largest)
++        self.assertEqual(self.offset(UINT32_MAX, UINT32_MAX, UINT32_MAX - 1),
++                         largest + UINT32_MAX - 1)
++
++    def test_max_row_with_max_stride(self):
++        self.assertEqual(self.offset(UINT32_MAX, UINT32_MAX, 1),
++                         UINT32_MAX * UINT32_MAX + 1)
++
++    def test_sum_crosses_two_to_the_32_with_fitting_base(self):
++        # base = 1 * (2^32 - 1) fits in uint32, but base + column crosses
++        # 2^32; the old code wrapped the 32-bit sum instead of the product.
++        self.assertEqual(self.offset(1, UINT32_MAX, UINT32_MAX - 1),
++                         UINT32_MAX + (UINT32_MAX - 1))
++
++    # --- property check against exact Python arithmetic ------------------
++
++    def test_random_vectors_match_exact_arithmetic(self):
++        rng = random.Random(20261221)
++        for _ in range(2000):
++            stride = rng.randint(1, UINT32_MAX)
++            row = rng.randint(0, UINT32_MAX)
++            column = rng.randint(0, stride - 1)  # column < stride, per contract
++            expected = row * stride + column
++            self.assertEqual(self.offset(row, stride, column), expected,
++                             f"row={row} stride={stride} column={column}")
++
++    def test_exhaustive_small_grid(self):
++        for stride in range(1, 17):
++            for row in range(0, 17):
++                for column in range(0, stride):
++                    self.assertEqual(self.offset(row, stride, column),
++                                     row * stride + column)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

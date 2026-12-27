@@ -1,0 +1,191 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..91b02d7 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,81 @@
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++_FIELDS = ('implementation', 'cache_tag', 'version', 'extension_suffix')
++
++
++def _version_pair(version):
++    """Normalize a version into a pair of integer components (major, minor)."""
++    if isinstance(version, str):
++        parts = version.split('.')
++        if len(parts) != 2 or not all(part.isdigit() for part in parts):
++            raise ValueError('version must have exactly two integer components')
++        return (int(parts[0]), int(parts[1]))
++    if isinstance(version, (tuple, list)) and len(version) == 2:
++        major, minor = version
++        if not isinstance(major, int) or not isinstance(minor, int):
++            raise ValueError('version must have exactly two integer components')
++        return (major, minor)
++    raise ValueError('version must have exactly two integer components')
++
++
++def _descriptor(descriptor, label):
++    if not isinstance(descriptor, dict):
++        raise ValueError(f'{label} descriptor must be a mapping')
++    values = {}
++    for field in _FIELDS:
++        value = descriptor.get(field)
++        if value is None or value == '' or (isinstance(value, str) and not value.strip()):
++            raise ValueError(f'{label} descriptor field {field} must be present and non-empty')
++        values[field] = value
++    if str(values['implementation']).lower() not in ('cpython', 'cpython3'):
++        raise ValueError(f'{label} descriptor must be a CPython descriptor')
++    return values
++
++
++def _extension_stem(suffix):
++    stem = str(suffix)
++    if stem.endswith('.so'):
++        stem = stem[:-len('.so')]
++    return stem
++
++
++def _file_stem(name):
++    stem = name
++    if stem.startswith('_ext'):
++        stem = stem[len('_ext'):]
++    if stem.endswith('.so'):
++        stem = stem[:-len('.so')]
++    return stem
++
++
++def validate(build, donor, directory):
++    build_values = _descriptor(build, 'build')
++    donor_values = _descriptor(donor, 'donor')
++
++    if build_values['implementation'] != donor_values['implementation']:
++        raise ValueError('different implementation')
++    if build_values['cache_tag'] != donor_values['cache_tag']:
++        raise ValueError('different cache_tag')
++
++    build_version = _version_pair(build_values['version'])
++    donor_version = _version_pair(donor_values['version'])
++    if build_version != donor_version:
++        raise ValueError('different version')
++
++    if build_values['extension_suffix'] != donor_values['extension_suffix']:
++        raise ValueError('different extension_suffix')
++
++    directory_path = Path(directory)
++    if not directory_path.is_dir():
++        raise ValueError('missing staged directory')
++
++    extensions = list(directory_path.rglob('_ext*.so'))
++    if not extensions:
++        raise ValueError('missing extensions')
++
++    expected_stem = _extension_stem(donor_values['extension_suffix'])
++    for path in extensions:
++        if _file_stem(path.name) != expected_stem:
++            raise ValueError('stale mismatched extension file')
++
++    return None
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..78b96d9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,94 @@
++import unittest
++import tempfile
++from pathlib import Path
++
++from solution import validate
++
++DESCRIPTOR = {
++    'implementation': 'cpython',
++    'cache_tag': 'cpython-311',
++    'version': '3.11',
++    'extension_suffix': '.cpython-311-x86_64-linux-gnu.so',
++}
++EXPECTED_NAME = '_ext' + DESCRIPTOR['extension_suffix']
++
++
++class ValidateTests(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmpdir.cleanup)
++        self.staged = Path(self.tmpdir.name)
++
++    def stage(self, *names):
++        for name in names:
++            (self.staged / name).write_bytes(b'')
++
++    def run_validate(self, build, donor, names=()):
++        self.stage(*names)
++        return validate(build, donor, str(self.staged))
++
++    def test_success(self):
++        self.assertIsNone(self.run_validate(dict(DESCRIPTOR), dict(DESCRIPTOR), [EXPECTED_NAME]))
++
++    def test_different_implementation(self):
++        donor = dict(DESCRIPTOR, implementation='pypy')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_different_cache_tag(self):
++        donor = dict(DESCRIPTOR, cache_tag='other-cache')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_different_version(self):
++        donor = dict(DESCRIPTOR, version='3.12')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_different_extension_suffix(self):
++        donor = dict(DESCRIPTOR, extension_suffix='.cpython-312-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_missing_descriptor_field(self):
++        donor = {key: value for key, value in DESCRIPTOR.items() if key != 'cache_tag'}
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_empty_descriptor_field(self):
++        donor = dict(DESCRIPTOR, version='')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_non_cpython_descriptor(self):
++        donor = dict(DESCRIPTOR, implementation='pypy')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_missing_staged_directory(self):
++        with self.assertRaises(ValueError):
++            validate(dict(DESCRIPTOR), dict(DESCRIPTOR), str(self.staged / 'does-not-exist'))
++
++    def test_no_extensions(self):
++        (self.staged / 'README.txt').write_bytes(b'')
++        with self.assertRaises(ValueError):
++            validate(dict(DESCRIPTOR), dict(DESCRIPTOR), str(self.staged))
++
++    def test_stale_mismatched_extension_fails(self):
++        self.stage(EXPECTED_NAME, '_ext.cpython-312-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(dict(DESCRIPTOR), dict(DESCRIPTOR), str(self.staged))
++
++    def test_unrelated_files_ignored(self):
++        self.stage(EXPECTED_NAME, 'README.txt')
++        self.assertIsNone(validate(dict(DESCRIPTOR), dict(DESCRIPTOR), str(self.staged)))
++
++    def test_invalid_version(self):
++        donor = dict(DESCRIPTOR, version='311')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
++
++    def test_version_with_extra_component(self):
++        donor = dict(DESCRIPTOR, version='3.11.1')
++        with self.assertRaises(ValueError):
++            self.run_validate(dict(DESCRIPTOR), donor, [EXPECTED_NAME])
+\ No newline at end of file

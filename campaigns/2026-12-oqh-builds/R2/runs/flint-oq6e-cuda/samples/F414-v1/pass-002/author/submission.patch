@@ -1,0 +1,188 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..95e9adf 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,62 @@
++"""Subprocess output capture helper."""
++
++import os
++import signal
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++
++
++def _kill_process_tree(process):
++    """Kill the child process and any of its descendants.
++
++    The child is started in its own session so that it (and everything it
++    spawns) can be addressed as a process group.  Killing the group ensures no
++    orphaned descendants are left behind.
++    """
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
++    except OSError:
++        # Process group may already be gone; fall back to killing the child.
++        try:
++            process.kill()
++        except OSError:
++            pass
++
++
++def capture(command, timeout):
++    """Run ``command`` with stdout/stderr piped and wait up to ``timeout`` seconds.
++
++    Args:
++        command: argument list (or path) of the program to run.
++        timeout: maximum seconds to wait for the child; ``None`` waits forever.
++
++    Returns:
++        dict with keys:
++            stdout:     bytes written by the child to stdout
++            stderr:     bytes written by the child to stderr
++            returncode: exit status of the child (negative if killed by signal)
++            timed_out:  True if the child was terminated after ``timeout``
++    """
++    process = subprocess.Popen(
++        command,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        start_new_session=True,
++    )
++
++    timed_out = False
++    try:
++        stdout, stderr = process.communicate(timeout=timeout)
++        returncode = process.returncode
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        _kill_process_tree(process)
++        # Reap the child and drain whatever it managed to write before dying.
++        stdout, stderr = process.communicate()
++        returncode = process.returncode
++
++    return {
++        'stdout': stdout,
++        'stderr': stderr,
++        'returncode': returncode,
++        'timed_out': timed_out,
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a0ab3f5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,107 @@
++import os
++import sys
++import tempfile
++import time
++import unittest
++
++from solution import capture
++
++
++class CaptureTestCase(unittest.TestCase):
++    def run_command(self, code, timeout=20):
++        return capture([sys.executable, "-c", code], timeout=timeout)
++
++    def test_captures_stdout_and_stderr(self):
++        result = self.run_command(
++            "import sys\n"
++            "print('out')\n"
++            "print('err', file=sys.stderr)\n"
++        )
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['returncode'], 0)
++        self.assertEqual(result['stdout'], b'out\n')
++        self.assertEqual(result['stderr'], b'err\n')
++
++    def test_preserves_nonzero_exit_status(self):
++        result = self.run_command("import sys\nsys.exit(3)")
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['returncode'], 3)
++
++    def test_captures_large_output_without_deadlock(self):
++        code = "import sys\nsys.stdout.write('x' * 300000)\nsys.stdout.flush()"
++        result = self.run_command(code, timeout=20)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(len(result['stdout']), 300000)
++
++    def test_captures_large_output_on_both_streams(self):
++        code = (
++            "import sys\n"
++            "sys.stdout.write('x' * 200000)\n"
++            "sys.stderr.write('y' * 200000)\n"
++            "sys.stdout.flush()\n"
++            "sys.stderr.flush()"
++        )
++        result = self.run_command(code, timeout=20)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(len(result['stdout']), 200000)
++        self.assertEqual(len(result['stderr']), 200000)
++
++    def test_returns_drained_output_on_timeout(self):
++        code = (
++            "import sys, time\n"
++            "sys.stdout.write('partial')\n"
++            "sys.stdout.flush()\n"
++            "time.sleep(30)\n"
++        )
++        started = time.monotonic()
++        result = self.run_command(code, timeout=5)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'partial')
++        self.assertEqual(result['stderr'], b'')
++        self.assertLess(time.monotonic() - started, 20)
++
++    def test_timeout_kills_child_and_reaps_it(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            pid_file = os.path.join(tmp, 'pid')
++            code = (
++                "import os, time\n"
++                f"open({pid_file!r}, 'w').write(str(os.getpid()))\n"
++                "time.sleep(30)\n"
++            )
++            result = self.run_command(code, timeout=5)
++            self.assertTrue(result['timed_out'])
++            with open(pid_file) as fh:
++                pid = int(fh.read().strip())
++            # Process must be fully gone (not running and not a zombie).
++            self.assertTrue(self.wait_for_exit(pid))
++
++    def wait_for_exit(self, pid, timeout=10):
++        """Poll until ``pid`` is fully gone (reaped, not just a zombie)."""
++        deadline = time.monotonic() + timeout
++        while time.monotonic() < deadline:
++            try:
++                os.kill(pid, 0)
++            except ProcessLookupError:
++                # Process is fully gone (no longer running, not a zombie).
++                return True
++            time.sleep(0.05)
++        return False
++
++    def test_timeout_kills_descendants(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            pid_file = os.path.join(tmp, 'pid')
++            code = (
++                "import subprocess, time\n"
++                f"p = subprocess.Popen(['sleep', '60'])\n"
++                f"open({pid_file!r}, 'w').write(str(p.pid))\n"
++                "time.sleep(30)\n"
++            )
++            result = self.run_command(code, timeout=5)
++            self.assertTrue(result['timed_out'])
++            with open(pid_file) as fh:
++                pid = int(fh.read().strip())
++            self.assertTrue(self.wait_for_exit(pid))
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

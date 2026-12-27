@@ -1,0 +1,250 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..57dfeed 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,40 @@
+-import asyncio,json
++import asyncio
++import json
++
++
++def _find_handler(handlers, exc):
++    for cls in type(exc).__mro__:
++        handler = handlers.get(cls)
++        if handler is not None:
++            return handler
++    return None
++
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _ = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield ' '
++        try:
++            result = task.result()
++        except Exception as exc:
++            handler = _find_handler(handlers, exc)
++            if handler is None:
++                raise
++            yield json.dumps(handler(exc))
++            return
++        yield json.dumps(result)
+     finally:
+-        if not task.done():task.cancel()
++        if task.done():
++            try:
++                task.result()
++            except BaseException:
++                pass
++        else:
++            task.cancel()
++            try:
++                await task
++            except BaseException:
++                pass
+diff --git a/test_stream_json.py b/test_stream_json.py
+new file mode 100644
+index 0000000..e913eb5
+--- /dev/null
++++ b/test_stream_json.py
+@@ -0,0 +1,193 @@
++import asyncio
++import json
++import unittest
++
++from solution import stream_json
++
++
++def docs_of(chunks):
++    return [c for c in chunks if c.strip()]
++
++
++class StreamJsonTests(unittest.IsolatedAsyncioTestCase):
++    async def test_success_emits_whitespace_then_single_json_document(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            return {"ok": True}
++
++        chunks = []
++        async for chunk in stream_json(work(), {}, interval=0.01):
++            chunks.append(chunk)
++
++        self.assertTrue(docs_of(chunks))
++        self.assertEqual(len(docs_of(chunks)), 1)
++        self.assertEqual(json.loads(docs_of(chunks)[0]), {"ok": True})
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk.strip(), "")
++
++    async def test_whitespace_keepalives_are_emitted_while_waiting(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            return {"ok": True}
++
++        chunks = []
++        async for chunk in stream_json(work(), {}, interval=0.01):
++            chunks.append(chunk)
++
++        self.assertGreaterEqual(len(chunks) - 1, 1)
++
++    async def test_error_emits_handler_body_after_keepalives(self):
++        class Boom(Exception):
++            pass
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Boom("boom")
++
++        def handler(exc):
++            return {"error": str(exc)}
++
++        chunks = []
++        async for chunk in stream_json(work(), {Boom: handler}, interval=0.01):
++            chunks.append(chunk)
++
++        docs = docs_of(chunks)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"error": "boom"})
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk.strip(), "")
++
++    async def test_never_emits_success_after_error(self):
++        class Boom(Exception):
++            pass
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Boom("boom")
++
++        chunks = []
++        async for chunk in stream_json(
++            work(), {Boom: lambda exc: {"error": "boom"}}, interval=0.01
++        ):
++            chunks.append(chunk)
++
++        docs = docs_of(chunks)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"error": "boom"})
++
++    async def test_unknown_exception_propagates(self):
++        class Boom(Exception):
++            pass
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Boom("boom")
++
++        with self.assertRaises(Boom):
++            async for chunk in stream_json(work(), {}, interval=0.01):
++                pass
++
++    async def test_handler_is_found_via_mro(self):
++        class Base(Exception):
++            pass
++
++        class Child(Base):
++            pass
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Child("x")
++
++        chunks = []
++        async for chunk in stream_json(
++            work(), {Base: lambda exc: {"handler": "base"}}, interval=0.01
++        ):
++            chunks.append(chunk)
++
++        self.assertEqual(json.loads(docs_of(chunks)[0]), {"handler": "base"})
++
++    async def test_most_specific_handler_wins(self):
++        class Base(Exception):
++            pass
++
++        class Child(Base):
++            pass
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Child("x")
++
++        chunks = []
++        async for chunk in stream_json(
++            work(),
++            {
++                Base: lambda exc: {"handler": "base"},
++                Child: lambda exc: {"handler": "child"},
++            },
++            interval=0.01,
++        ):
++            chunks.append(chunk)
++
++        self.assertEqual(json.loads(docs_of(chunks)[0]), {"handler": "child"})
++
++    async def test_cancellation_cancels_and_awaits_pending_work(self):
++        cancelled = asyncio.Event()
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++            except asyncio.CancelledError:
++                cancelled.set()
++                raise
++
++        async def consume():
++            async for chunk in stream_json(work(), {}, interval=0.01):
++                pass
++
++        task = asyncio.ensure_future(consume())
++        await asyncio.sleep(0.05)
++        task.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await task
++        self.assertTrue(cancelled.is_set())
++
++    async def test_early_close_cancels_and_awaits_pending_work(self):
++        cancelled = asyncio.Event()
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++            except asyncio.CancelledError:
++                cancelled.set()
++                raise
++
++        async for chunk in stream_json(work(), {}, interval=0.01):
++            break
++
++        self.assertTrue(cancelled.is_set())
++
++    async def test_handler_receives_exception_instance(self):
++        class Boom(Exception):
++            pass
++
++        seen = []
++
++        async def work():
++            await asyncio.sleep(0.05)
++            raise Boom("boom")
++
++        def handler(exc):
++            seen.append(exc)
++            return {"error": "boom"}
++
++        chunks = []
++        async for chunk in stream_json(work(), {Boom: handler}, interval=0.01):
++            chunks.append(chunk)
++
++        self.assertEqual(len(seen), 1)
++        self.assertIsInstance(seen[0], Boom)
++        self.assertEqual(str(seen[0]), "boom")
++
++
++if __name__ == "__main__":
++    unittest.main()

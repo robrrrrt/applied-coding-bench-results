@@ -1,0 +1,163 @@
+diff --git a/solution.py b/solution.py
+index 0e4e573..785038a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,33 @@
+ import struct
++
++
+ def decode_notifications(buffer):
+-    out=[];pos=0
+-    while pos<len(buffer):
+-        offset,action,length=struct.unpack_from('<III',buffer,pos)
+-        name=buffer[pos+12:pos+12+length*2].decode('utf-16-le')
+-        out.append((action,name));pos+=12+length*2
+-        if offset==0:break
++    out = []
++    pos = 0
++    n = len(buffer)
++    while pos < n:
++        if n - pos < 12:
++            raise ValueError('truncated header')
++        offset, action, length = struct.unpack_from('<III', buffer, pos)
++        name_start = pos + 12
++        name_end = name_start + length
++        if length % 2 != 0:
++            raise ValueError('odd byte length')
++        if name_end > n:
++            raise ValueError('truncated name')
++        try:
++            name = buffer[name_start:name_end].decode('utf-16-le')
++        except UnicodeDecodeError as e:
++            raise ValueError('invalid UTF-16') from e
++        out.append((action, name))
++        if offset == 0:
++            # Final record: ignore any trailing padding after the name.
++            return out
++        if offset % 4 != 0:
++            raise ValueError('unaligned next offset')
++        if offset < 12 + length:
++            raise ValueError('overlapping next offset')
++        if pos + offset >= n:
++            raise ValueError('out-of-bounds next offset')
++        pos += offset
+     return out
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..241c44b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,113 @@
++import struct
++import unittest
++
++from solution import decode_notifications
++
++
++def pack_record(offset, action, name, pad=0):
++    name_bytes = name.encode('utf-16-le')
++    rec = struct.pack('<III', offset, action, len(name_bytes)) + name_bytes
++    return rec + b'\x00' * pad
++
++
++def build_buffer(records, trailing_pad=0):
++    # records: list of (action, name); last record is final (offset 0)
++    out = b''
++    for i, (action, name) in enumerate(records):
++        name_bytes = name.encode('utf-16-le')
++        rec_len = 12 + len(name_bytes)
++        if i == len(records) - 1:
++            offset = 0
++            out += struct.pack('<III', offset, action, len(name_bytes)) + name_bytes
++        else:
++            padded = (rec_len + 3) & ~3
++            offset = padded
++            out += struct.pack('<III', offset, action, len(name_bytes)) + name_bytes
++            out += b'\x00' * (padded - rec_len)
++    return out + b'\x00' * trailing_pad
++
++
++class DecodeNotificationsTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_notifications(b''), [])
++
++    def test_single_final_record(self):
++        buf = pack_record(0, 1, 'hello')
++        self.assertEqual(decode_notifications(buf), [(1, 'hello')])
++
++    def test_final_record_with_trailing_padding(self):
++        buf = pack_record(0, 1, 'hello') + b'\x00' * 7
++        self.assertEqual(decode_notifications(buf), [(1, 'hello')])
++
++    def test_multiple_records_with_padding(self):
++        buf = build_buffer([(1, 'a'), (2, 'bb'), (3, 'ccc')])
++        self.assertEqual(
++            decode_notifications(buf),
++            [(1, 'a'), (2, 'bb'), (3, 'ccc')],
++        )
++
++    def test_non_final_record_with_extra_padding(self):
++        # NextEntryOffset points past the apparent string length (padding).
++        name1 = 'a'
++        name2 = 'b'
++        rec1 = struct.pack('<III', 24, 1, len(name1.encode('utf-16-le'))) + name1.encode('utf-16-le')
++        rec1 += b'\x00' * (24 - len(rec1))
++        rec2 = struct.pack('<III', 0, 2, len(name2.encode('utf-16-le'))) + name2.encode('utf-16-le')
++        self.assertEqual(
++            decode_notifications(rec1 + rec2),
++            [(1, 'a'), (2, 'b')],
++        )
++
++    def test_zero_length_name(self):
++        buf = pack_record(0, 7, '')
++        self.assertEqual(decode_notifications(buf), [(7, '')])
++
++    def test_unicode_name(self):
++        buf = pack_record(0, 1, 'héllo 世界')
++        self.assertEqual(decode_notifications(buf), [(1, 'héllo 世界')])
++
++    def test_odd_byte_length_rejected(self):
++        buf = struct.pack('<III', 0, 1, 3) + b'\x00' * 3
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_truncated_header_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_notifications(b'\x00' * 5)
++
++    def test_truncated_name_rejected(self):
++        buf = struct.pack('<III', 0, 1, 100) + b'\x00' * 4
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_invalid_utf16_rejected(self):
++        # Lone high surrogate: 0xD800 in UTF-16LE.
++        buf = struct.pack('<III', 0, 1, 2) + b'\x00\xD8'
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_overlapping_next_offset_rejected(self):
++        # offset (12) < 12 + length (16): next record starts inside the name.
++        buf = struct.pack('<III', 12, 1, 4) + 'ab'.encode('utf-16-le') + b'\x00' * 4
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_unaligned_next_offset_rejected(self):
++        buf = struct.pack('<III', 14, 1, 0) + b'\x00' * 4
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_out_of_bounds_next_offset_rejected(self):
++        buf = struct.pack('<III', 100, 1, 0) + b'\x00' * 4
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    def test_next_offset_pointing_at_end_rejected(self):
++        # Next record starts exactly at the end of the buffer: no header.
++        buf = struct.pack('<III', 16, 1, 0) + b'\x00' * 4
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++
++if __name__ == '__main__':
++    unittest.main()

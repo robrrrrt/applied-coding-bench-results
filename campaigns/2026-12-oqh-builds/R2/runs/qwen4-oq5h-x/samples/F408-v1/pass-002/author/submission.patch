@@ -1,0 +1,396 @@
+diff --git a/solution.py b/solution.py
+index 0e4e573..b1d90cd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,80 @@
++"""Decoder for completed Windows FILE_NOTIFY_INFORMATION buffers.
++
++Each record is laid out as three little-endian DWORDs followed by a name:
++
++    DWORD NextEntryOffset   byte distance to the next record; 0 marks the last
++    DWORD Action            change action code
++    DWORD FileNameLength    size of the name in *bytes* (UTF-16LE, no terminator)
++    BYTE  FileName[FileNameLength]
++
++Non-final records may be followed by padding, so record chaining must follow
++NextEntryOffset rather than the apparent string length.  Trailing padding after
++the final record's name is ignored.  Malformed input (truncated headers or
++names, odd name lengths, invalid UTF-16, overlapping/unaligned/out-of-bounds
++next offsets) is rejected with ValueError.
++"""
++
+ import struct
++
++_HEADER = struct.Struct('<III')
++_HEADER_SIZE = _HEADER.size  # 12 bytes
++
++
+ def decode_notifications(buffer):
+-    out=[];pos=0
+-    while pos<len(buffer):
+-        offset,action,length=struct.unpack_from('<III',buffer,pos)
+-        name=buffer[pos+12:pos+12+length*2].decode('utf-16-le')
+-        out.append((action,name));pos+=12+length*2
+-        if offset==0:break
+-    return out
++    """Decode a FILE_NOTIFY_INFORMATION buffer into (action, name) tuples.
++
++    ``buffer`` is the raw bytes of a completed notification buffer.  Returns a
++    list of ``(action, name)`` tuples in buffer order.  An empty buffer yields
++    an empty list.  Raises ValueError for malformed buffers.
++    """
++    out = []
++    pos = 0
++    size = len(buffer)
++    while pos < size:
++        # Truncated header: fewer than 12 bytes left for the record header.
++        if size - pos < _HEADER_SIZE:
++            raise ValueError(
++                'truncated record header at offset %d: %d bytes available'
++                % (pos, size - pos))
++        offset, action, length = _HEADER.unpack_from(buffer, pos)
++        # FileNameLength counts bytes of UTF-16LE text; it must be even.
++        if length % 2:
++            raise ValueError(
++                'odd FileNameLength %d at offset %d' % (length, pos))
++        name_start = pos + _HEADER_SIZE
++        name_end = name_start + length
++        # Truncated name: the declared name runs past the end of the buffer.
++        if name_end > size:
++            raise ValueError(
++                'truncated file name at offset %d: %d bytes declared, %d available'
++                % (pos, length, size - name_start))
++        # Invalid UTF-16 raises UnicodeDecodeError, which is a ValueError.
++        name = buffer[name_start:name_end].decode('utf-16-le')
++        out.append((action, name))
++        if offset == 0:
++            # Final record; any trailing padding after its name is ignored.
++            break
++        # The next record must start after this one ends (12 + name bytes).
++        # A smaller offset overlaps the current record's header or name.
++        if offset < _HEADER_SIZE + length:
++            raise ValueError(
++                'overlapping NextEntryOffset %d at offset %d: record needs %d bytes'
++                % (offset, pos, _HEADER_SIZE + length))
++        next_pos = pos + offset
++        # Out of bounds: the offset must land inside the buffer.
++        if next_pos > size:
++            raise ValueError(
++                'out-of-bounds NextEntryOffset %d at offset %d: buffer is %d bytes'
++                % (offset, pos, size))
++        # A non-final offset must leave room for the next record's header.
++        if size - next_pos < _HEADER_SIZE:
++            raise ValueError(
++                'truncated record at offset %d: NextEntryOffset %d leaves %d bytes'
++                % (next_pos, offset, size - next_pos))
++        # Unaligned: record starts follow even-sized records (12 + even name),
++        # so a next offset must be even.
++        if offset % 2:
++            raise ValueError(
++                'unaligned NextEntryOffset %d at offset %d' % (offset, pos))
++        pos = next_pos
++    return out
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..31a9b66
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,296 @@
++"""Regression tests for decode_notifications (Windows FILE_NOTIFY_INFORMATION).
++
++Run with:  python3 -m unittest test_solution -v
++(Also collectable by pytest.)
++"""
++
++import struct
++import unittest
++
++from solution import decode_notifications
++
++# Windows change-action codes used in the fixtures.
++ADDED = 1
++REMOVED = 2
++MODIFIED = 3
++RENAMED_FROM = 4
++RENAMED_TO = 5
++
++
++def utf16(text):
++    return text.encode('utf-16-le')
++
++
++def record(action, name, next_offset=0):
++    """Build one FILE_NOTIFY_INFORMATION record; name is raw name bytes."""
++    return struct.pack('<III', next_offset, action, len(name)) + name
++
++
++def record_size(name):
++    """Byte size of a record with the given raw name bytes."""
++    return 12 + len(name)
++
++
++def padded(record_bytes, pad):
++    return record_bytes + bytes(pad)
++
++
++class TestValidBuffers(unittest.TestCase):
++    def test_empty_buffer(self):
++        self.assertEqual(decode_notifications(b''), [])
++
++    def test_single_record(self):
++        buf = record(ADDED, utf16('file.txt'))
++        self.assertEqual(decode_notifications(buf), [(ADDED, 'file.txt')])
++
++    def test_single_record_one_char_name(self):
++        # Record size 14 (odd multiple of 2) must still parse fine.
++        buf = record(MODIFIED, utf16('a'))
++        self.assertEqual(decode_notifications(buf), [(MODIFIED, 'a')])
++
++    def test_single_record_zero_length_name(self):
++        buf = record(ADDED, b'')
++        self.assertEqual(decode_notifications(buf), [(ADDED, '')])
++
++    def test_all_zero_header_is_valid_empty_name(self):
++        # 12 zero bytes: offset 0, action 0, length 0.
++        self.assertEqual(decode_notifications(bytes(12)), [(0, '')])
++
++    def test_two_records_packed(self):
++        r1 = record(ADDED, utf16('one.txt'), next_offset=12 + 14)
++        r2 = record(REMOVED, utf16('two.txt'), next_offset=0)
++        buf = r1 + r2
++        self.assertEqual(
++            decode_notifications(buf),
++            [(ADDED, 'one.txt'), (REMOVED, 'two.txt')])
++
++    def test_records_follow_next_entry_offset_not_string_length(self):
++        # First record is followed by 4 bytes of padding before the next one.
++        pad = b'\x00\x00\x00\x00'
++        r1 = record(ADDED, utf16('a.txt'),
++                    next_offset=record_size(utf16('a.txt')) + len(pad))
++        r2 = record(MODIFIED, utf16('b.txt'), next_offset=0)
++        buf = r1 + pad + r2
++        self.assertEqual(
++            decode_notifications(buf),
++            [(ADDED, 'a.txt'), (MODIFIED, 'b.txt')])
++
++    def test_padding_between_records_various_sizes(self):
++        r1 = record(ADDED, utf16('x'), next_offset=14 + 2)   # 2 bytes pad
++        r2 = record(REMOVED, utf16('yy'), next_offset=16 + 6)  # 6 bytes pad
++        r3 = record(MODIFIED, utf16('zzz'), next_offset=0)
++        buf = r1 + b'\xaa' * 2 + r2 + b'\xbb' * 6 + r3
++        self.assertEqual(
++            decode_notifications(buf),
++            [(ADDED, 'x'), (REMOVED, 'yy'), (MODIFIED, 'zzz')])
++
++    def test_trailing_padding_after_last_name_is_ignored(self):
++        r = record(ADDED, utf16('last.txt'), next_offset=0)
++        buf = r + b'\xff\xff\xff\xff\xff\xff\xff\xff'
++        self.assertEqual(decode_notifications(buf), [(ADDED, 'last.txt')])
++
++    def test_trailing_zero_padding_after_last_name(self):
++        r = record(RENAMED_TO, utf16('out.txt'), next_offset=0)
++        buf = r + bytes(8)
++        self.assertEqual(decode_notifications(buf), [(RENAMED_TO, 'out.txt')])
++
++    def test_unicode_names(self):
++        r1 = record(ADDED, utf16('café.txt'), next_offset=0)
++        self.assertEqual(decode_notifications(r1), [(ADDED, 'café.txt')])
++        r2 = record(MODIFIED, utf16('日本語ファイル.txt'))
++        self.assertEqual(
++            decode_notifications(r2),
++            [(MODIFIED, '日本語ファイル.txt')])
++
++    def test_astral_character_via_surrogate_pair(self):
++        # U+1F600 encodes as a valid UTF-16 surrogate pair.
++        name = '\U0001F600.txt'.encode('utf-16-le', 'surrogatepass')
++        buf = record(ADDED, name)
++        self.assertEqual(decode_notifications(buf), [(ADDED, '\U0001F600.txt')])
++
++    def test_backslash_and_space_in_name(self):
++        buf = record(RENAMED_FROM, utf16('Program Files\\app.exe'))
++        self.assertEqual(
++            decode_notifications(buf),
++            [(RENAMED_FROM, 'Program Files\\app.exe')])
++
++    def test_many_records_mixed(self):
++        actions = [ADDED, REMOVED, MODIFIED, RENAMED_FROM, RENAMED_TO]
++        names = ['file%d.dat' % i for i in range(len(actions))]
++        parts = []
++        expected = []
++        for i, (action, name) in enumerate(zip(actions, names)):
++            size = 12 + len(utf16(name))
++            is_last = i == len(actions) - 1
++            pad = 0 if is_last else (i % 3) * 2  # 0, 2, or 4 bytes of padding
++            nxt = 0 if is_last else size + pad
++            parts.append(record(action, utf16(name), next_offset=nxt))
++            if pad:
++                parts.append(bytes(pad))
++            expected.append((action, name))
++        self.assertEqual(decode_notifications(b''.join(parts)), expected)
++
++    def test_accepts_bytearray(self):
++        buf = bytearray(record(ADDED, utf16('ba.dat')))
++        self.assertEqual(decode_notifications(buf), [(ADDED, 'ba.dat')])
++
++    def test_returns_list_of_tuples(self):
++        result = decode_notifications(record(ADDED, utf16('t.txt')))
++        self.assertIsInstance(result, list)
++        self.assertIsInstance(result[0], tuple)
++        self.assertEqual(len(result[0]), 2)
++
++
++class TestInvalidBuffers(unittest.TestCase):
++    def assertValueError(self, buf):
++        with self.assertRaises(ValueError):
++            decode_notifications(buf)
++
++    # -- truncated headers -------------------------------------------------
++    def test_truncated_header_5_bytes(self):
++        self.assertValueError(b'\x01\x00\x00\x00\x02')
++
++    def test_truncated_header_11_bytes(self):
++        self.assertValueError(bytes(11))
++
++    def test_truncated_header_between_records(self):
++        # First record fine; second record's header is cut off mid-DWORD.
++        r1 = record(ADDED, utf16('a.txt'), next_offset=24)
++        self.assertValueError(r1 + b'\x00\x00\x00')
++
++    def test_truncated_header_after_padding(self):
++        # Record is 24 bytes; 4 bytes of padding; then only 6 stray bytes.
++        r1 = record(ADDED, utf16('a.txt'), next_offset=28)
++        self.assertValueError(r1 + b'\x00\x00\x00\x00' + bytes(6))
++
++    # -- truncated names ---------------------------------------------------
++    def test_truncated_name_declared_too_long(self):
++        buf = struct.pack('<III', 0, ADDED, 100) + utf16('short')
++        self.assertValueError(buf)
++
++    def test_truncated_name_one_byte_short(self):
++        name = utf16('abc')  # 6 bytes
++        buf = struct.pack('<III', 0, ADDED, len(name)) + name[:-1]
++        self.assertValueError(buf)
++
++    def test_name_exactly_fits_is_valid(self):
++        name = utf16('abc')
++        buf = struct.pack('<III', 0, ADDED, len(name)) + name
++        self.assertEqual(decode_notifications(buf), [(ADDED, 'abc')])
++
++    def test_truncated_name_between_records(self):
++        r1 = record(ADDED, utf16('a.txt'), next_offset=24)
++        r2 = struct.pack('<III', 0, REMOVED, 20) + utf16('b')  # wants 20, has 2
++        self.assertValueError(r1 + r2)
++
++    # -- odd byte lengths ---------------------------------------------------
++    def test_odd_name_length(self):
++        buf = struct.pack('<III', 0, ADDED, 3) + b'\x61\x00\x62'
++        self.assertValueError(buf)
++
++    def test_odd_name_length_one(self):
++        buf = struct.pack('<III', 0, ADDED, 1) + b'\x61'
++        self.assertValueError(buf)
++
++    def test_odd_name_length_with_padding_after(self):
++        # Even though enough bytes exist overall, the odd length is invalid.
++        buf = struct.pack('<III', 0, ADDED, 5) + b'\x61\x00\x62\x00\x63\x00\x00'
++        self.assertValueError(buf)
++
++    # -- invalid UTF-16 -----------------------------------------------------
++    def test_lone_high_surrogate(self):
++        buf = struct.pack('<III', 0, ADDED, 2) + b'\x00\xd8'
++        self.assertValueError(buf)
++
++    def test_lone_low_surrogate(self):
++        buf = struct.pack('<III', 0, ADDED, 2) + b'\x00\xdc'
++        self.assertValueError(buf)
++
++    def test_mismatched_surrogate_pair(self):
++        # High surrogate followed by a non-low-surrogate code unit.
++        buf = struct.pack('<III', 0, ADDED, 4) + b'\x00\xd8\x00\x41'
++        self.assertValueError(buf)
++
++    def test_unicode_decode_error_is_value_error(self):
++        # Documents the contract: invalid UTF-16 surfaces as ValueError.
++        buf = struct.pack('<III', 0, ADDED, 2) + b'\x00\xd8'
++        with self.assertRaises(UnicodeDecodeError):
++            decode_notifications(buf)
++        self.assertTrue(issubclass(UnicodeDecodeError, ValueError))
++
++    # -- overlapping next offsets -------------------------------------------
++    def test_overlapping_offset_points_into_header(self):
++        # offset 4 < 12 + name length: next record would overlap this header.
++        buf = struct.pack('<III', 4, ADDED, 4) + utf16('ab') + bytes(20)
++        self.assertValueError(buf)
++
++    def test_overlapping_offset_points_into_name(self):
++        # Record is 12 + 8 = 20 bytes; offset 16 lands inside the name.
++        buf = struct.pack('<III', 16, ADDED, 8) + utf16('abcd') + bytes(20)
++        self.assertValueError(buf)
++
++    def test_overlapping_offset_zero_length_name(self):
++        # offset 4 < 12: next record would overlap the header itself.
++        buf = struct.pack('<III', 4, ADDED, 0) + bytes(20)
++        self.assertValueError(buf)
++
++    def test_offset_exactly_record_size_is_valid(self):
++        r1 = record(ADDED, utf16('abcd'), next_offset=20)
++        r2 = record(REMOVED, utf16('ef'), next_offset=0)
++        self.assertEqual(
++            decode_notifications(r1 + r2),
++            [(ADDED, 'abcd'), (REMOVED, 'ef')])
++
++    # -- out-of-bounds next offsets ------------------------------------------
++    def test_out_of_bounds_offset_max_dword(self):
++        buf = struct.pack('<III', 0xFFFFFFFF, ADDED, 4) + utf16('ab')
++        self.assertValueError(buf)
++
++    def test_out_of_bounds_offset_beyond_buffer(self):
++        r = record(ADDED, utf16('a.txt'))
++        corrupt = struct.pack('<III', len(r) + 50, ADDED, 12) + utf16('a.txt')
++        self.assertValueError(corrupt)
++
++    def test_offset_points_into_trailing_padding_region(self):
++        # Record is 24 bytes; offset 28 leaves only 2 stray bytes — a non-final
++        # record must be followed by a full header, so this is malformed.
++        r1 = record(ADDED, utf16('a.txt'), next_offset=28)
++        self.assertValueError(r1 + b'\x00\x00')
++
++    def test_nonfinal_offset_exactly_at_end_rejected(self):
++        # A non-final record whose offset lands exactly at the buffer end
++        # claims a next record that cannot exist.
++        name = utf16('a.txt')
++        r1 = record(ADDED, name, next_offset=record_size(name))
++        self.assertValueError(r1)
++
++    def test_offset_leaving_fewer_than_header_bytes(self):
++        r1 = record(ADDED, utf16('a.txt'), next_offset=28)
++        self.assertValueError(r1 + b'\x00' * 10)
++
++    # -- unaligned next offsets ----------------------------------------------
++    def test_unaligned_odd_offset(self):
++        # Record size 14; offset 15 is odd (lands mid-DWORD of the next
++        # record's header region) and must be rejected.
++        r1 = record(ADDED, utf16('x'), next_offset=15)
++        r2 = record(REMOVED, utf16('y'), next_offset=0)
++        self.assertValueError(r1 + r2)
++
++    def test_unaligned_offset_after_zero_length_name(self):
++        # Record size 12; offset 13 is odd.
++        r1 = record(ADDED, b'', next_offset=13)
++        r2 = record(REMOVED, utf16('y'), next_offset=0)
++        self.assertValueError(r1 + r2)
++
++    def test_even_offset_not_multiple_of_4_is_valid(self):
++        # Padding need not be DWORD-aligned; only even offsets are required.
++        # Record size 14 + 2 bytes of padding -> next record at offset 16.
++        r1 = record(ADDED, utf16('x'), next_offset=16)
++        r2 = record(REMOVED, utf16('yy'), next_offset=0)
++        self.assertEqual(
++            decode_notifications(r1 + b'\x00\x00' + r2),
++            [(ADDED, 'x'), (REMOVED, 'yy')])
++
++
++if __name__ == '__main__':
++    unittest.main(verbosity=2)
+\ No newline at end of file

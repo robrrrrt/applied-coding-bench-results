@@ -1,0 +1,172 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..d8fba75 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,39 @@
+ import zlib
++
++_GZIP_MAGIC = b"\x1f\x8b"
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    """Decode arbitrary chunks that together hold one or more concatenated
++    gzip members (RFC 1952).
++
++    Returns all uncompressed bytes in order.  Chunks may split any header,
++    payload or footer.  Zero padding after the last member is permitted;
++    corrupt checksums, truncated members and nonzero trailing garbage raise
++    ValueError.  Empty input decodes to empty bytes.
++    """
++    data = b"".join(chunks)
++    out = []
++    pos = 0
++    n = len(data)
++
++    while pos < n:
++        rest = data[pos:]
++        # Only zero padding may remain after the last member.
++        if not rest.strip(b"\x00"):
++            break
++        if not rest.startswith(_GZIP_MAGIC):
++            raise ValueError("nonzero trailing garbage after gzip member")
++
++        d = zlib.decompressobj(zlib.MAX_WBITS | 16)
++        try:
++            out.append(d.decompress(rest))
++        except zlib.error as e:
++            raise ValueError(f"corrupt gzip member: {e}") from e
++        if not d.eof:
++            raise ValueError("truncated gzip member")
++
++        unused = d.unused_data
++        pos = n if not unused else pos + len(rest) - len(unused)
++
++    return b"".join(out)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..cce53fe
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,118 @@
++import gzip
++import os
++import unittest
++
++from solution import decode_gzip
++
++
++def member(payload, mtime=0):
++    """A single gzip member with a deterministic header."""
++    return gzip.compress(payload, mtime=mtime)
++
++
++def split_all_ways(data, sizes):
++    """Yield chunkings of data: whole, 1-byte, and given sizes."""
++    yield [data]
++    yield [data[i:i + 1] for i in range(len(data))]
++    for size in sizes:
++        yield [data[i:i + size] for i in range(0, len(data), size)]
++
++
++class TestDecodeGzip(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b"")
++        self.assertEqual(decode_gzip([b""]), b"")
++        self.assertEqual(decode_gzip(iter([])), b"")
++
++    def test_single_member_whole_and_split(self):
++        payload = b"hello gzip world" * 10
++        data = member(payload)
++        for chunks in split_all_ways(data, [2, 3, 7, 13]):
++            self.assertEqual(decode_gzip(chunks), payload)
++
++    def test_two_concatenated_members(self):
++        data = member(b"first") + member(b"second")
++        for chunks in split_all_ways(data, [1, 4, 9]):
++            self.assertEqual(decode_gzip(chunks), b"firstsecond")
++
++    def test_empty_member_between_members(self):
++        data = member(b"a") + member(b"") + member(b"") + member(b"b")
++        for chunks in split_all_ways(data, [3, 5]):
++            self.assertEqual(decode_gzip(chunks), b"ab")
++
++    def test_many_members_random_splits(self):
++        payloads = [os.urandom(0), b"x", os.urandom(1000), b"", os.urandom(5000)]
++        data = b"".join(member(p) for p in payloads)
++        expected = b"".join(payloads)
++        rng = __import__("random").Random(1234)
++        for _ in range(20):
++            chunks, i = [], 0
++            while i < len(data):
++                step = rng.randint(1, 17)
++                chunks.append(data[i:i + step])
++                i += step
++            self.assertEqual(decode_gzip(chunks), expected)
++
++    def test_generator_input(self):
++        data = member(b"gen") + member(b"input")
++        self.assertEqual(decode_gzip(iter([data[:5], data[5:]])), b"geninput")
++
++    def test_zero_padding_at_end_accepted(self):
++        data = member(b"padded")
++        for pad in (b"\x00", b"\x00" * 100):
++            for chunks in split_all_ways(data + pad, [3]):
++                self.assertEqual(decode_gzip(chunks), b"padded")
++
++    def test_corrupt_checksum_rejected(self):
++        data = bytearray(member(b"checksum test"))
++        # CRC32 is the last 8 bytes before ISIZE; flip a bit in it.
++        data[-5] ^= 0x01
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(data)])
++
++    def test_corrupt_payload_rejected(self):
++        data = bytearray(member(b"payload" * 50))
++        data[20] ^= 0xFF  # corrupt deflate stream
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(data)])
++
++    def test_truncated_member_rejected(self):
++        data = member(b"truncation" * 20)
++        for cut in (1, 2, 4, 8, len(data) // 2):
++            with self.assertRaises(ValueError):
++                decode_gzip([data[:-cut]])
++
++    def test_truncated_header_rejected(self):
++        for cut in (1, 2):
++            with self.assertRaises(ValueError):
++                decode_gzip([member(b"x")[:-cut]])
++
++    def test_truncated_second_member_rejected(self):
++        data = member(b"ok") + member(b"second member data here")
++        with self.assertRaises(ValueError):
++            decode_gzip([data[:-6]])
++
++    def test_nonzero_trailing_garbage_rejected(self):
++        data = member(b"clean")
++        for garbage in (b"\x01", b"junk", b"\x00\x01", b"\x1f\x8b"):
++            with self.assertRaises(ValueError):
++                decode_gzip([data + garbage])
++
++    def test_not_gzip_at_all_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"plain text, not gzip"])
++
++    def test_invalid_compression_method_rejected(self):
++        data = bytearray(member(b"method"))
++        data[2] = 9  # CM must be 8 (deflate)
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(data)])
++
++    def test_large_payload(self):
++        payload = (b"0123456789abcdef" * 4096)
++        data = member(payload) + member(payload[::-1])
++        self.assertEqual(decode_gzip([data[:10], data[10:]]), payload + payload[::-1])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

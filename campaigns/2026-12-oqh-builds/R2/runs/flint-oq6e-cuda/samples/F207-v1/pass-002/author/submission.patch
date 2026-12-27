@@ -1,0 +1,185 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..dd0db57 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,44 @@
+-import asyncio,json
++import asyncio
++import json
++import sys
++
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _pending = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield ' '
++        try:
++            result = task.result()
++        except Exception as exc:
++            error_body = _error_body(handlers, exc)
++            if error_body is None:
++                raise
++            yield json.dumps(error_body)
++            return
++        yield json.dumps(result)
+     finally:
+-        if not task.done():task.cancel()
++        propagating = sys.exc_info()[1]
++        if not task.done():
++            task.cancel()
++            try:
++                await task
++            except asyncio.CancelledError:
++                if not isinstance(propagating, GeneratorExit):
++                    raise
++            except Exception:
++                pass
++
++
++def _error_body(handlers, exc):
++    handler = None
++    for cls in type(exc).__mro__:
++        candidate = handlers.get(cls) if handlers is not None else None
++        if candidate is not None:
++            handler = candidate
++            break
++    if handler is None:
++        return None
++    return handler(exc)
+\ No newline at end of file
+diff --git a/tests/test_stream_json.py b/tests/test_stream_json.py
+new file mode 100644
+index 0000000..55adc9d
+--- /dev/null
++++ b/tests/test_stream_json.py
+@@ -0,0 +1,122 @@
++import asyncio
++import json
++import unittest
++
++from solution import stream_json
++
++
++async def _sleep_then_return(seconds, value=None):
++    await asyncio.sleep(seconds)
++    return value
++
++
++class StreamJsonTests(unittest.IsolatedAsyncioTestCase):
++    async def _collect(self, agen):
++        chunks = []
++        async for chunk in agen:
++            chunks.append(chunk)
++        return chunks
++
++    async def test_success_is_whitespace_then_single_json_document(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            return {"ok": True}
++
++        chunks = await self._collect(stream_json(work(), {}))
++        self.assertGreater(len(chunks), 1)
++        self.assertEqual(chunks[-1], json.dumps({"ok": True}))
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk, " ")
++        self.assertEqual(json.loads(chunks[-1]), {"ok": True})
++
++    async def test_fast_success_is_a_single_json_document(self):
++        async def work():
++            return {"ok": True}
++
++        chunks = await self._collect(stream_json(work(), {}))
++        self.assertEqual(chunks, [json.dumps({"ok": True})])
++
++    async def test_late_error_after_keepalives_yields_error_json(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            raise ValueError("boom")
++
++        chunks = await self._collect(
++            stream_json(work(), {ValueError: lambda exc: {"error": str(exc)}})
++        )
++        self.assertGreater(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[-1]), {"error": "boom"})
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk, " ")
++
++    async def test_error_body_is_a_single_json_document(self):
++        async def work():
++            raise KeyError("missing")
++
++        chunks = await self._collect(
++            stream_json(work(), {KeyError: lambda exc: {"error": "missing"}})
++        )
++        self.assertEqual(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[0]), {"error": "missing"})
++
++    async def test_most_specific_handler_along_mro_wins(self):
++        class ChildError(ValueError):
++            pass
++
++        async def work():
++            raise ChildError("child")
++
++        seen = []
++
++        def parent_handler(exc):
++            seen.append("parent")
++            return {"error": "parent"}
++
++        def child_handler(exc):
++            seen.append("child")
++            return {"error": "child"}
++
++        chunks = await self._collect(
++            stream_json(work(), {ValueError: parent_handler, ChildError: child_handler})
++        )
++        self.assertEqual(json.loads(chunks[0]), {"error": "child"})
++        self.assertEqual(seen, ["child"])
++
++    async def test_unknown_exception_propagates(self):
++        async def work():
++            raise RuntimeError("no handler for me")
++
++        with self.assertRaises(RuntimeError):
++            async for _chunk in stream_json(work(), {}):
++                pass
++
++    async def test_no_success_emitted_after_error(self):
++        async def work():
++            raise ValueError("boom")
++
++        chunks = await self._collect(
++            stream_json(work(), {ValueError: lambda exc: {"error": "boom"}})
++        )
++        self.assertEqual(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[0]), {"error": "boom"})
++
++    async def test_generator_close_while_pending_is_clean(self):
++        agen = stream_json(_sleep_then_return(5), {})
++        it = agen.__aiter__()
++        chunk = await it.__anext__()
++        self.assertEqual(chunk, " ")
++        await agen.aclose()
++
++    async def test_cancellation_propagates_and_cancels_pending_work(self):
++        work_task = asyncio.create_task(_sleep_then_return(10))
++        consumer = asyncio.create_task(self._collect(stream_json(work_task, {})))
++        await asyncio.sleep(0.05)
++        self.assertFalse(work_task.done())
++        consumer.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await consumer
++        self.assertTrue(work_task.cancelled())
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

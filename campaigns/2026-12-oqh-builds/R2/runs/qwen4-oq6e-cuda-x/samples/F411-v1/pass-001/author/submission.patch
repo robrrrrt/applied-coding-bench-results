@@ -1,0 +1,266 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..7f9dedf 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,54 @@
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    """Compute effective CPU and memory limits for a cgroup v2 leaf.
++
++    Walks the cgroup v2 directory tree from ``leaf`` up to and including
++    ``mount``.  Each optional ``cpu.max`` file holds ``quota period`` or
++    ``max period``; each optional ``memory.max`` holds a nonnegative
++    integer byte limit or ``max``.  The effective CPU quota is the minimum
++    finite ``quota/period`` among the walked directories and ``host_cpus``
++    (fractional CPUs are preserved).  Memory is the minimum finite ancestor
++    byte limit and ``host_memory``.  Missing files impose no extra limit.
++
++    Raises:
++        ValueError: If ``leaf`` is not inside ``mount``.
++    """
++    p = Path(leaf).resolve()
++    m = Path(mount).resolve()
++
++    # Reject a leaf outside the mount (component-wise, so "/x/cg2" is not
++    # treated as inside "/x/cg").  leaf == mount is allowed.
++    try:
++        p.relative_to(m)
++    except ValueError:
++        raise ValueError(
++            f"leaf {str(leaf)!r} is not inside mount {str(mount)!r}"
++        ) from None
++
++    cpu = host_cpus
++    memory = host_memory
++
++    current = p
++    while True:
++        cpu_max = current / "cpu.max"
++        if cpu_max.exists():
++            quota, period = cpu_max.read_text(encoding="utf-8").split()
++            if quota != "max":
++                cpu = min(cpu, int(quota) / int(period))
++
++        mem_max = current / "memory.max"
++        if mem_max.exists():
++            value = mem_max.read_text(encoding="utf-8").strip()
++            if value != "max":
++                memory = min(memory, int(value))
++
++        if current == m:
++            break
++        parent = current.parent
++        if parent == current:  # filesystem root; containment check passed,
++            break              # so this is unreachable in practice
++        current = parent
++
++    return cpu, memory
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..552e9a0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,190 @@
++"""Regression tests for solution.effective_limits (cgroup v2 accounting).
++
++Uses only the standard library (unittest + tempfile); no third-party
++packages are required.  Run with:  python3 -m unittest test_solution -v
++"""
++
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        # Resolve so fixture paths are canonical on any platform.
++        self.root = Path(self._tmp.name).resolve()
++        self.mount = self.root / "cg"
++        self.mount.mkdir()
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def mkcg(self, *parts):
++        """Create a cgroup directory under the mount and return its path."""
++        d = self.mount.joinpath(*parts)
++        d.mkdir(parents=True, exist_ok=True)
++        return d
++
++    def write(self, d, name, content):
++        (d / name).write_text(content, encoding="utf-8")
++
++    # --- basic behaviour -------------------------------------------------
++
++    def test_leaf_only_limits(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "150000 100000\n")
++        self.write(leaf, "memory.max", "1048576\n")
++        cpu, mem = effective_limits(leaf, self.mount, 8, 2**30)
++        self.assertEqual(cpu, 1.5)
++        self.assertEqual(mem, 1048576)
++
++    def test_missing_files_impose_no_extra_limit(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "200000 100000\n")
++        # no memory.max anywhere
++        cpu, mem = effective_limits(leaf, self.mount, 4, 2**30)
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(mem, 2**30)
++
++    def test_no_files_at_all_returns_host_limits(self):
++        leaf = self.mkcg("a", "b")
++        cpu, mem = effective_limits(leaf, self.mount, 16, 2**33)
++        self.assertEqual(cpu, 16)
++        self.assertEqual(mem, 2**33)
++
++    def test_fractional_cpus_preserved(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "1 2\n")  # 0.5 CPUs
++        cpu, _ = effective_limits(leaf, self.mount, 4, 2**30)
++        self.assertEqual(cpu, 0.5)
++
++        leaf2 = self.mkcg("b")
++        self.write(leaf2, "cpu.max", "150000 100000\n")  # 1.5 CPUs
++        cpu, _ = effective_limits(leaf2, self.mount, 4, 2**30)
++        self.assertEqual(cpu, 1.5)
++
++    # --- ancestor walk ---------------------------------------------------
++
++    def test_ancestor_limits_are_included(self):
++        # Binding limits sit on ancestors, not on the leaf: a leaf-only
++        # implementation would return (3.0, 2 GiB) here.
++        mid = self.mkcg("mid")
++        leaf = self.mkcg("mid", "leaf")
++        self.write(mid, "cpu.max", "200000 100000\n")    # 2 CPUs
++        self.write(mid, "memory.max", "1073741824\n")    # 1 GiB
++        self.write(leaf, "cpu.max", "300000 100000\n")   # 3 CPUs
++        self.write(leaf, "memory.max", "2147483648\n")   # 2 GiB
++        cpu, mem = effective_limits(leaf, self.mount, 8, 2**32)
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(mem, 1073741824)
++
++    def test_mount_level_limits_are_included(self):
++        # The walk is inclusive of the mount directory itself.
++        leaf = self.mkcg("a", "b", "c")
++        self.write(self.mount, "cpu.max", "400000 100000\n")   # 4 CPUs
++        self.write(self.mount, "memory.max", "2147483648\n")   # 2 GiB
++        self.write(leaf, "memory.max", "8589934592\n")         # 8 GiB
++        cpu, mem = effective_limits(leaf, self.mount, 8, 2**32)  # host: 4 GiB
++        self.assertEqual(cpu, 4.0)
++        self.assertEqual(mem, 2147483648)
++
++    def test_minimum_across_deep_tree(self):
++        a = self.mkcg("a")
++        b = self.mkcg("a", "b")
++        leaf = self.mkcg("a", "b", "c")
++        self.write(self.mount, "cpu.max", "800000 100000\n")   # 8
++        self.write(a, "cpu.max", "500000 100000\n")            # 5
++        self.write(b, "cpu.max", "700000 100000\n")            # 7
++        self.write(leaf, "cpu.max", "600000 100000\n")         # 6
++        self.write(self.mount, "memory.max", "8589934592\n")   # 8 GiB
++        self.write(a, "memory.max", "1073741824\n")            # 1 GiB
++        self.write(b, "memory.max", "4294967296\n")            # 4 GiB
++        # leaf has no memory.max -> minimum of ancestors + host
++        cpu, mem = effective_limits(leaf, self.mount, 16, 2**30)
++        self.assertEqual(cpu, 5.0)
++        self.assertEqual(mem, 1073741824)
++
++    def test_host_limits_win_when_tighter(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "800000 100000\n")      # 8 CPUs
++        self.write(leaf, "memory.max", "8589934592\n")      # 8 GiB
++        cpu, mem = effective_limits(leaf, self.mount, 2, 2**30)
++        self.assertEqual(cpu, 2)
++        self.assertEqual(mem, 2**30)
++
++    # --- "max" and zero values -------------------------------------------
++
++    def test_max_values_impose_no_limit(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "max 100000\n")
++        self.write(leaf, "memory.max", "max\n")
++        cpu, mem = effective_limits(leaf, self.mount, 4, 2**30)
++        self.assertEqual(cpu, 4)
++        self.assertEqual(mem, 2**30)
++
++    def test_max_ancestor_does_not_shadow_finite_leaf(self):
++        self.write(self.mount, "cpu.max", "max 100000\n")
++        self.write(self.mount, "memory.max", "max\n")
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "250000 100000\n")
++        self.write(leaf, "memory.max", "536870912\n")
++        cpu, mem = effective_limits(leaf, self.mount, 8, 2**30)
++        self.assertEqual(cpu, 2.5)
++        self.assertEqual(mem, 536870912)
++
++    def test_zero_memory_limit_is_respected(self):
++        leaf = self.mkcg("a")
++        self.write(leaf, "memory.max", "0\n")
++        _, mem = effective_limits(leaf, self.mount, 4, 2**30)
++        self.assertEqual(mem, 0)
++
++    # --- leaf == mount ----------------------------------------------------
++
++    def test_leaf_equal_to_mount(self):
++        self.write(self.mount, "cpu.max", "300000 100000\n")
++        self.write(self.mount, "memory.max", "268435456\n")
++        cpu, mem = effective_limits(self.mount, self.mount, 8, 2**30)
++        self.assertEqual(cpu, 3.0)
++        self.assertEqual(mem, 268435456)
++
++    # --- containment enforcement ------------------------------------------
++
++    def test_leaf_outside_mount_raises(self):
++        outside = self.root / "other"
++        outside.mkdir()
++        with self.assertRaises(ValueError):
++            effective_limits(outside, self.mount, 4, 2**30)
++
++    def test_leaf_with_shared_string_prefix_raises(self):
++        # "/.../cg2" is not inside "/.../cg" even though the strings share
++        # a prefix; the check must be component-wise.
++        sibling = self.root / (self.mount.name + "2")
++        sibling.mkdir()
++        with self.assertRaises(ValueError):
++            effective_limits(sibling, self.mount, 4, 2**30)
++
++    def test_parent_of_mount_raises(self):
++        with self.assertRaises(ValueError):
++            effective_limits(self.root, self.mount, 4, 2**30)
++
++    def test_unrelated_absolute_path_raises(self):
++        with self.assertRaises(ValueError):
++            effective_limits("/sys/fs/cgroup/system.slice", "/sys/fs/cgroup/user.slice", 4, 2**30)
++
++    def test_outside_leaf_files_are_ignored_not_read(self):
++        # A cpu.max outside the mount must not influence the result.
++        outside = self.root / "other"
++        outside.mkdir()
++        self.write(outside, "cpu.max", "100000 100000\n")
++        leaf = self.mkcg("a")
++        self.write(leaf, "cpu.max", "200000 100000\n")
++        cpu, mem = effective_limits(leaf, self.mount, 4, 2**30)
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(mem, 2**30)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

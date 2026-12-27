@@ -1,0 +1,150 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..e6418cf 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,36 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    """Stores immutable byte blocks for several models under one shared byte limit."""
++
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        # (model, key) -> (path, size), ordered least-recently-used first.
++        self.entries = OrderedDict()
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        path = self.root / (model + '-' + key)
++        # Replacing a key counts only its new bytes.
++        self.entries.pop(identity, None)
++        path.write_bytes(data)
++        self.entries[identity] = (path, len(data))
++        # Evict globally least-recently-used blocks until the total fits.
++        while sum(size for _, size in self.entries.values()) > self.limit:
++            victim = next(iter(self.entries))
++            victim_path, _ = self.entries.pop(victim)
++            victim_path.unlink()
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        return self.entries[identity][0].read_bytes()
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..298197d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,89 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def files(self):
++        return sorted(p.name for p in self.root.iterdir())
++
++    def total_bytes(self):
++        return sum(p.stat().st_size for p in self.root.iterdir())
++
++    def test_put_and_get_round_trip(self):
++        cache = Cache(self.root, 100)
++        self.assertTrue(cache.put('m1', 'k1', b'hello'))
++        self.assertEqual(cache.get('m1', 'k1'), b'hello')
++
++    def test_get_missing_key_returns_none(self):
++        cache = Cache(self.root, 100)
++        self.assertIsNone(cache.get('m1', 'k1'))
++
++    def test_oversized_block_is_rejected_without_changing_prior_entries(self):
++        cache = Cache(self.root, 10)
++        self.assertTrue(cache.put('m1', 'k1', b'aaaaaaaaaa'))
++        self.assertFalse(cache.put('m1', 'k2', b'aaaaaaaaaaa'))
++        self.assertEqual(cache.get('m1', 'k1'), b'aaaaaaaaaa')
++        self.assertIsNone(cache.get('m1', 'k2'))
++        self.assertEqual(self.files(), ['m1-k1'])
++
++    def test_limit_is_shared_across_models(self):
++        cache = Cache(self.root, 10)
++        cache.put('m1', 'k1', b'aaaa')
++        cache.put('m2', 'k2', b'bbbb')
++        cache.put('m1', 'k3', b'cccc')
++        self.assertIsNone(cache.get('m1', 'k1'))
++        self.assertEqual(cache.get('m2', 'k2'), b'bbbb')
++        self.assertEqual(cache.get('m1', 'k3'), b'cccc')
++        self.assertLessEqual(self.total_bytes(), 10)
++
++    def test_get_refreshes_recency_across_models(self):
++        cache = Cache(self.root, 10)
++        cache.put('m1', 'k1', b'aaaa')
++        cache.put('m2', 'k2', b'bbbb')
++        self.assertEqual(cache.get('m1', 'k1'), b'aaaa')
++        cache.put('m1', 'k3', b'cccc')
++        self.assertEqual(cache.get('m1', 'k1'), b'aaaa')
++        self.assertIsNone(cache.get('m2', 'k2'))
++
++    def test_replacing_a_key_counts_only_its_new_bytes(self):
++        cache = Cache(self.root, 10)
++        cache.put('m1', 'k1', b'aaaaaaaaaa')
++        cache.put('m1', 'k1', b'bb')
++        cache.put('m2', 'k2', b'cccccccccc')
++        self.assertIsNone(cache.get('m1', 'k1'))
++        self.assertEqual(cache.get('m2', 'k2'), b'cccccccccc')
++
++    def test_evicted_blocks_are_removed_from_disk(self):
++        cache = Cache(self.root, 10)
++        cache.put('m1', 'k1', b'aaaa')
++        cache.put('m2', 'k2', b'bbbb')
++        cache.put('m1', 'k3', b'cccc')
++        self.assertFalse((self.root / 'm1-k1').exists())
++        self.assertEqual(self.files(), ['m1-k3', 'm2-k2'])
++
++    def test_same_key_under_different_models_is_distinct(self):
++        cache = Cache(self.root, 100)
++        cache.put('m1', 'k', b'aaa')
++        cache.put('m2', 'k', b'bbb')
++        self.assertEqual(cache.get('m1', 'k'), b'aaa')
++        self.assertEqual(cache.get('m2', 'k'), b'bbb')
++
++    def test_total_bytes_never_exceed_limit(self):
++        cache = Cache(self.root, 10)
++        for i in range(5):
++            cache.put('m%d' % i, 'k', b'dddd')
++        self.assertLessEqual(self.total_bytes(), 10)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

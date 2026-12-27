@@ -1,0 +1,175 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..971af91 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,62 @@
+ from collections import OrderedDict
+ from pathlib import Path
++import os
++import tempfile
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()  # (model, key) -> (path, size), least-recent first
++        self._total = 0
++
++    def _path(self, model, key):
++        return self.root / (model + '-' + key)
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        p = self._path(model, key)
++        # Write to a temp file first so a failed write leaves no partial file.
++        fd, tmp = tempfile.mkstemp(prefix='.tmp-%s-%s-' % (model, key), dir=self.root)
++        try:
++            with os.fdopen(fd, 'wb') as f:
++                f.write(data)
++            os.replace(tmp, p)
++        except Exception:
++            try:
++                os.unlink(tmp)
++            except Exception:
++                pass
++            return False
++        old = self.entries.pop(identity, None)
++        if old is not None:
++            self._total -= old[1]
++        self.entries[identity] = (p, len(data))
++        self._total += len(data)
++        # Evict globally least-recently-used blocks until total bytes fit.
++        while self._total > self.limit:
++            victim_id, (vpath, vsize) = next(iter(self.entries.items()))
++            self.entries.pop(victim_id)
++            self._total -= vsize
++            try:
++                vpath.unlink()
++            except FileNotFoundError:
++                pass
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        self.entries.move_to_end(identity)
++        path, size = entry
++        try:
++            return path.read_bytes()
++        except FileNotFoundError:
++            self.entries.pop(identity)
++            self._total -= size
++            return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..21d61a6
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,90 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.addCleanup(self._tmp.cleanup)
++
++    def _files(self):
++        return sorted(p.name for p in self.root.iterdir())
++
++    def test_put_get_roundtrip(self):
++        c = Cache(self.root, 100)
++        self.assertTrue(c.put('m', 'k', b'hello'))
++        self.assertEqual(c.get('m', 'k'), b'hello')
++
++    def test_get_missing_returns_none(self):
++        c = Cache(self.root, 100)
++        self.assertIsNone(c.get('m', 'nope'))
++
++    def test_oversized_block_rejected_and_prior_entries_unchanged(self):
++        c = Cache(self.root, 5)
++        self.assertTrue(c.put('a', 'k1', b'x' * 5))
++        self.assertFalse(c.put('a', 'k2', b'y' * 6))
++        self.assertEqual(c.get('a', 'k1'), b'x' * 5)
++        self.assertIsNone(c.get('a', 'k2'))
++        self.assertEqual(self._files(), ['a-k1'])
++
++    def test_global_lru_eviction_across_models(self):
++        c = Cache(self.root, 10)
++        self.assertTrue(c.put('a', 'k1', b'x' * 5))
++        self.assertTrue(c.put('b', 'k2', b'y' * 5))
++        self.assertTrue(c.put('a', 'k3', b'z' * 5))
++        # Global LRU is k1 (oldest); k2 and k3 must survive.
++        self.assertIsNone(c.get('a', 'k1'))
++        self.assertEqual(c.get('b', 'k2'), b'y' * 5)
++        self.assertEqual(c.get('a', 'k3'), b'z' * 5)
++
++    def test_get_refreshes_recency(self):
++        c = Cache(self.root, 10)
++        self.assertTrue(c.put('a', 'k1', b'x' * 5))
++        self.assertTrue(c.put('b', 'k2', b'y' * 5))
++        self.assertEqual(c.get('a', 'k1'), b'x' * 5)  # refresh k1
++        self.assertTrue(c.put('a', 'k3', b'z' * 5))
++        # k2 is now the globally LRU and must be evicted.
++        self.assertIsNone(c.get('b', 'k2'))
++        self.assertEqual(c.get('a', 'k1'), b'x' * 5)
++        self.assertEqual(c.get('a', 'k3'), b'z' * 5)
++
++    def test_replace_counts_only_new_bytes(self):
++        c = Cache(self.root, 10)
++        self.assertTrue(c.put('a', 'k1', b'x' * 8))
++        self.assertTrue(c.put('a', 'k1', b'y' * 4))
++        self.assertEqual(c.get('a', 'k1'), b'y' * 4)
++        self.assertEqual(self._files(), ['a-k1'])
++        self.assertEqual((self.root / 'a-k1').read_bytes(), b'y' * 4)
++        # 4 bytes for k1 + 6 bytes for k2 fits under the limit.
++        self.assertTrue(c.put('b', 'k2', b'z' * 6))
++        self.assertEqual(c.get('b', 'k2'), b'z' * 6)
++
++    def test_evicted_files_removed_from_disk(self):
++        c = Cache(self.root, 6)
++        self.assertTrue(c.put('a', 'k1', b'x' * 4))
++        self.assertTrue(c.put('a', 'k2', b'y' * 4))
++        self.assertEqual(self._files(), ['a-k2'])
++        self.assertIsNone(c.get('a', 'k1'))
++
++    def test_no_temp_files_left_after_reject_or_evict(self):
++        c = Cache(self.root, 5)
++        self.assertTrue(c.put('a', 'k1', b'x' * 5))
++        self.assertFalse(c.put('a', 'k2', b'y' * 6))
++        self.assertTrue(c.put('a', 'k1', b'z' * 4))  # evicts nothing (4 <= 5)
++        self.assertEqual(self._files(), ['a-k1'])
++        self.assertEqual((self.root / 'a-k1').read_bytes(), b'z' * 4)
++
++    def test_each_model_key_is_distinct_identity(self):
++        c = Cache(self.root, 10)
++        self.assertTrue(c.put('a', 'k', b'1'))
++        self.assertTrue(c.put('b', 'k', b'2'))
++        self.assertEqual(c.get('a', 'k'), b'1')
++        self.assertEqual(c.get('b', 'k'), b'2')
++
++
++if __name__ == '__main__':
++    unittest.main()

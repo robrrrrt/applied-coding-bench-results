@@ -1,0 +1,205 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..121620f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,53 @@
++import os
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    """Compute effective CPU/memory limits for a cgroup v2 subtree.
++
++    Walks the directory tree from ``leaf`` up to and including ``mount``,
++    combining every present ``cpu.max`` / ``memory.max`` file with the host
++    limits.  A file whose value is ``max`` (or a file that is missing)
++    imposes no extra limit.  Fractional CPU quotas are preserved.
++
++    Raises ``ValueError`` if ``leaf`` is not inside ``mount``.
++    """
++    # Normalize lexically so containment and the upward walk agree even when
++    # callers pass paths with redundant components (".." or ".").
++    leaf_path = Path(os.path.abspath(leaf))
++    mount_path = Path(os.path.abspath(mount))
++
++    # Reject a leaf that is not inside (or equal to) the mount.
++    try:
++        leaf_path.relative_to(mount_path)
++    except ValueError:
++        raise ValueError(
++            f"leaf {str(leaf)!r} is not inside mount {str(mount)!r}"
++        ) from None
++
++    cpu = host_cpus
++    memory = host_memory
++
++    # Walk from leaf up to and including mount.
++    current = leaf_path
++    while True:
++        cpu_max_file = current / "cpu.max"
++        if cpu_max_file.exists():
++            quota, period = cpu_max_file.read_text().split()
++            if quota != "max":
++                cpu = min(cpu, int(quota) / int(period))
++
++        memory_max_file = current / "memory.max"
++        if memory_max_file.exists():
++            value = memory_max_file.read_text().strip()
++            if value != "max":
++                memory = min(memory, int(value))
++
++        if current == mount_path:
++            break
++        parent = current.parent
++        if parent == current:  # reached filesystem root; defensive stop
++            break
++        current = parent
++
++    return cpu, memory
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d5745fd
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,130 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.addCleanup(self._tmp.cleanup)
++
++    def _make_cgroup(self, *parts, cpu_max=None, memory_max=None):
++        """Create a cgroup directory and optionally populate its limit files."""
++        d = self.root.joinpath(*parts)
++        d.mkdir(parents=True, exist_ok=True)
++        if cpu_max is not None:
++            (d / "cpu.max").write_text(cpu_max + "\n")
++        if memory_max is not None:
++            (d / "memory.max").write_text(memory_max + "\n")
++        return d
++
++    # -- walking behaviour -------------------------------------------------
++
++    def test_leaf_equal_to_mount(self):
++        leaf = self._make_cgroup(
++            "mount", cpu_max="100000 100000", memory_max="1048576"
++        )
++        cpu, memory = effective_limits(leaf, leaf, 8, 8 * 1024**3)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 1048576)
++
++    def test_walks_up_to_mount_inclusive(self):
++        # The mount's tighter limit must win over the leaf's looser one.
++        mount = self._make_cgroup(
++            "mount", cpu_max="100000 100000", memory_max="2097152"
++        )
++        leaf = self._make_cgroup(
++            "mount", "child", cpu_max="500000 100000", memory_max="5242880"
++        )
++        cpu, memory = effective_limits(leaf, mount, 8, 8 * 1024**3)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 2097152)
++
++    def test_stops_at_mount_ignores_higher_dirs(self):
++        # Limits in directories above mount must not contribute.
++        self._make_cgroup("above", cpu_max="1 100000", memory_max="1")
++        mount = self._make_cgroup("above", "mount", cpu_max="400000 100000")
++        leaf = self._make_cgroup("above", "mount", "child")
++        cpu, memory = effective_limits(leaf, mount, 8, 1024)
++        self.assertEqual(cpu, 4.0)
++        self.assertEqual(memory, 1024)
++
++    def test_min_across_ancestors(self):
++        mount = self._make_cgroup("m", cpu_max="800000 100000")
++        mid = self._make_cgroup("m", "mid", cpu_max="300000 100000")
++        leaf = self._make_cgroup("m", "mid", "leaf", cpu_max="600000 100000")
++        cpu, _ = effective_limits(leaf, mount, 8, 1024)
++        self.assertEqual(cpu, 3.0)
++
++    def test_memory_min_across_ancestors(self):
++        mount = self._make_cgroup("mem", memory_max="4096")
++        leaf = self._make_cgroup("mem", "child", memory_max="1024")
++        _, memory = effective_limits(leaf, mount, 4, 8192)
++        self.assertEqual(memory, 1024)
++
++    def test_partial_files_combined(self):
++        # cpu.max only on the mount, memory.max only on the leaf.
++        mount = self._make_cgroup("p", cpu_max="250000 100000")
++        leaf = self._make_cgroup("p", "child", memory_max="777")
++        cpu, memory = effective_limits(leaf, mount, 4, 1024)
++        self.assertEqual(cpu, 2.5)
++        self.assertEqual(memory, 777)
++
++    # -- value handling ----------------------------------------------------
++
++    def test_fractional_cpu_preserved(self):
++        leaf = self._make_cgroup("f", cpu_max="50000 100000")
++        cpu, _ = effective_limits(leaf, leaf, 8, 1024)
++        self.assertEqual(cpu, 0.5)
++
++    def test_max_cpu_quota_uses_host(self):
++        leaf = self._make_cgroup("mc", cpu_max="max 100000", memory_max="1024")
++        cpu, memory = effective_limits(leaf, leaf, 4, 2048)
++        self.assertEqual(cpu, 4)
++        self.assertEqual(memory, 1024)
++
++    def test_max_memory_uses_host(self):
++        leaf = self._make_cgroup("mm", cpu_max="100000 100000", memory_max="max")
++        cpu, memory = effective_limits(leaf, leaf, 4, 2048)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 2048)
++
++    def test_missing_files_impose_no_limit(self):
++        leaf = self._make_cgroup("nf")
++        cpu, memory = effective_limits(leaf, leaf, 4, 2048)
++        self.assertEqual(cpu, 4)
++        self.assertEqual(memory, 2048)
++
++    def test_host_limits_used_when_no_files_anywhere(self):
++        mount = self._make_cgroup("hostwalk")
++        leaf = self._make_cgroup("hostwalk", "a", "b")
++        cpu, memory = effective_limits(leaf, mount, 6, 3000)
++        self.assertEqual(cpu, 6)
++        self.assertEqual(memory, 3000)
++
++    # -- validation --------------------------------------------------------
++
++    def test_leaf_outside_mount_raises(self):
++        mount = self._make_cgroup("a")
++        leaf = self._make_cgroup("b", "leaf")
++        with self.assertRaises(ValueError):
++            effective_limits(leaf, mount, 4, 2048)
++
++    def test_mount_deeper_than_leaf_raises(self):
++        leaf = self._make_cgroup("outer")
++        mount = self._make_cgroup("outer", "inner")
++        with self.assertRaises(ValueError):
++            effective_limits(leaf, mount, 4, 2048)
++
++    def test_unrelated_sibling_raises(self):
++        mount = self._make_cgroup("root", "mount")
++        leaf = self._make_cgroup("root", "other")
++        with self.assertRaises(ValueError):
++            effective_limits(leaf, mount, 4, 2048)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

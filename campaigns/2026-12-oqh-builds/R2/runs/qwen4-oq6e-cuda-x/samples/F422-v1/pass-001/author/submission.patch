@@ -1,0 +1,164 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..d9c97da 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,10 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    # Upsert: insert a new parent, or update the name of an existing one
++    # in place. INSERT OR REPLACE would delete the old row first, which
++    # cascades to child rows (ON DELETE CASCADE) and loses them; the
++    # ON CONFLICT update keeps the row identity and its children intact.
++    connection.execute(
++        'INSERT INTO parent(id, name) VALUES(?, ?) '
++        'ON CONFLICT(id) DO UPDATE SET name = excluded.name',
++        (id, name),
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2595b26
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,139 @@
++"""Regression tests for save_parent.
++
++Key regression: renaming an existing parent must preserve the parent's
++identity (same id) and its child rows. The old implementation used
++INSERT OR REPLACE, which deletes the old row first; with foreign keys
++enabled that delete cascaded (ON DELETE CASCADE) and wiped the children.
++"""
++
++import sqlite3
++import unittest
++
++from solution import save_parent
++
++SCHEMA = """
++CREATE TABLE parent(
++    id INTEGER PRIMARY KEY,
++    name TEXT
++);
++CREATE TABLE child(
++    id INTEGER PRIMARY KEY,
++    parent_id REFERENCES parent(id) ON DELETE CASCADE,
++    value TEXT
++);
++"""
++
++
++def make_connection():
++    connection = sqlite3.connect(':memory:')
++    connection.execute('PRAGMA foreign_keys = ON')
++    connection.executescript(SCHEMA)
++    return connection
++
++
++class SaveParentTests(unittest.TestCase):
++    def setUp(self):
++        self.connection = make_connection()
++        self.addCleanup(self.connection.close)
++
++    def fetch_parent(self, parent_id):
++        return self.connection.execute(
++            'SELECT id, name FROM parent WHERE id = ?', (parent_id,)
++        ).fetchone()
++
++    def fetch_children(self, parent_id):
++        return self.connection.execute(
++            'SELECT id, parent_id, value FROM child WHERE parent_id = ? '
++            'ORDER BY id',
++            (parent_id,),
++        ).fetchall()
++
++    def test_creates_new_parent(self):
++        result = save_parent(self.connection, 1, 'alpha')
++        self.assertIsNone(result)
++        self.assertEqual(self.fetch_parent(1), (1, 'alpha'))
++
++    def test_updates_existing_parent_name(self):
++        save_parent(self.connection, 1, 'alpha')
++        save_parent(self.connection, 1, 'beta')
++        self.assertEqual(self.fetch_parent(1), (1, 'beta'))
++
++    def test_rename_preserves_children(self):
++        # Regression: INSERT OR REPLACE deleted the parent row, and
++        # ON DELETE CASCADE removed its children.
++        save_parent(self.connection, 1, 'alpha')
++        self.connection.execute(
++            'INSERT INTO child(id, parent_id, value) VALUES (10, 1, ?)',
++            ('a',),
++        )
++        self.connection.execute(
++            'INSERT INTO child(id, parent_id, value) VALUES (11, 1, ?)',
++            ('b',),
++        )
++        self.connection.commit()
++
++        save_parent(self.connection, 1, 'beta')
++        self.connection.commit()
++
++        self.assertEqual(self.fetch_parent(1), (1, 'beta'))
++        self.assertEqual(
++            self.fetch_children(1),
++            [(10, 1, 'a'), (11, 1, 'b')],
++        )
++
++    def test_repeated_renames_preserve_children_and_identity(self):
++        save_parent(self.connection, 7, 'v0')
++        self.connection.execute(
++            'INSERT INTO child(id, parent_id, value) VALUES (1, 7, ?)',
++            ('keep',),
++        )
++        self.connection.commit()
++
++        for name in ('v1', 'v2', 'v3'):
++            save_parent(self.connection, 7, name)
++        self.connection.commit()
++
++        self.assertEqual(self.fetch_parent(7), (7, 'v3'))
++        self.assertEqual(self.fetch_children(7), [(1, 7, 'keep')])
++
++    def test_rename_does_not_affect_other_parents_children(self):
++        save_parent(self.connection, 1, 'alpha')
++        save_parent(self.connection, 2, 'other')
++        self.connection.execute(
++            'INSERT INTO child(id, parent_id, value) VALUES (1, 2, ?)',
++            ('untouched',),
++        )
++        self.connection.commit()
++
++        save_parent(self.connection, 1, 'renamed')
++        self.connection.commit()
++
++        self.assertEqual(self.fetch_children(2), [(1, 2, 'untouched')])
++
++    def test_helper_does_not_commit(self):
++        # The caller owns the transaction: a rollback after save_parent
++        # must discard the change.
++        save_parent(self.connection, 1, 'alpha')
++        self.connection.rollback()
++        self.assertIsNone(self.fetch_parent(1))
++
++    def test_helper_does_not_commit_update(self):
++        save_parent(self.connection, 1, 'alpha')
++        self.connection.commit()
++
++        save_parent(self.connection, 1, 'beta')
++        self.connection.rollback()
++        # Rename rolled back; original row and children intact.
++        self.assertEqual(self.fetch_parent(1), (1, 'alpha'))
++
++    def test_foreign_key_constraint_still_enforced(self):
++        # A child pointing at a missing parent must still be rejected.
++        with self.assertRaises(sqlite3.IntegrityError):
++            self.connection.execute(
++                'INSERT INTO child(id, parent_id, value) VALUES (1, 99, ?)',
++                ('orphan',),
++            )
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

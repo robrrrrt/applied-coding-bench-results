@@ -1,0 +1,179 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..3a8c51f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,32 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    """Route to the requested engine (resolved through one alias lookup).
++
++    Only ``Unavailable`` activates fallback. The public ``model`` stays the
++    requested name. When fallback serves a *different* actual engine, the
++    serving identity (``serving_model_id`` in the body and ``x-serving-model``
++    in headers) is added; ordinary alias resolution never adds it.
++    ``accounting.engine`` always records the engine that actually served.
++    """
++    resolved = aliases.get(requested, requested)
++    actual = resolved
++
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        actual = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++
++    # Serving identity only when fallback served a different actual engine.
++    if actual != resolved:
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++
++    accounting = {'engine': actual, 'tokens': tokens}
++    return {'body': body, 'headers': headers, 'accounting': accounting}
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a752074
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,129 @@
++import unittest
++
++from solution import complete, Unavailable
++
++
++class Engine:
++    """Minimal engine stub exposing generate(prompt)."""
++
++    def __init__(self, text=None, tokens=None, error=None):
++        self.text = text
++        self.tokens = tokens
++        self.error = error
++        self.calls = 0
++
++    def generate(self, prompt):
++        self.calls += 1
++        if self.error is not None:
++            raise self.error
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def test_return_structure(self):
++        engines = {'real': Engine(text='hello', tokens=5)}
++        result = complete('public', {'public': 'real'}, engines, 'backup', 'prompt')
++        self.assertEqual(set(result.keys()), {'body', 'headers', 'accounting'})
++
++    def test_ordinary_alias_resolution_has_no_serving_identity(self):
++        engines = {'real': Engine(text='hello', tokens=5)}
++        result = complete('public', {'public': 'real'}, engines, 'backup', 'prompt')
++
++        # Public model remains the requested name.
++        self.assertEqual(result['body']['model'], 'public')
++        # Generated text and token counts preserved.
++        self.assertEqual(result['body']['text'], 'hello')
++        self.assertEqual(result['body']['tokens'], 5)
++        # Ordinary alias resolution must NOT add serving identity.
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertNotIn('x-serving-model', result['headers'])
++        self.assertEqual(result['headers'], {})
++        # accounting.engine records the actual engine.
++        self.assertEqual(result['accounting']['engine'], 'real')
++        self.assertEqual(result['accounting']['tokens'], 5)
++
++    def test_no_alias_resolution_has_no_serving_identity(self):
++        engines = {'direct': Engine(text='world', tokens=3)}
++        result = complete('direct', {}, engines, 'backup', 'prompt')
++
++        self.assertEqual(result['body']['model'], 'direct')
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertNotIn('x-serving-model', result['headers'])
++        self.assertEqual(result['accounting']['engine'], 'direct')
++
++    def test_fallback_to_different_engine_adds_serving_identity(self):
++        primary = Engine(error=Unavailable())
++        backup = Engine(text='fallback-text', tokens=7)
++        engines = {'primary': primary, 'backup': backup}
++
++        result = complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++
++        # Public model remains the requested name even on fallback.
++        self.assertEqual(result['body']['model'], 'public')
++        # Generated text and token counts from the fallback engine preserved.
++        self.assertEqual(result['body']['text'], 'fallback-text')
++        self.assertEqual(result['body']['tokens'], 7)
++        # Serving identity added because fallback served a different engine.
++        self.assertEqual(result['body']['serving_model_id'], 'backup')
++        self.assertEqual(result['headers']['x-serving-model'], 'backup')
++        # accounting.engine records the actual engine (the fallback).
++        self.assertEqual(result['accounting']['engine'], 'backup')
++        self.assertEqual(result['accounting']['tokens'], 7)
++        # The resolved engine was tried once; fallback served once.
++        self.assertEqual(primary.calls, 1)
++        self.assertEqual(backup.calls, 1)
++
++    def test_fallback_preserves_requested_model_name(self):
++        engines = {'primary': Engine(error=Unavailable()),
++                   'backup': Engine(text='x', tokens=2)}
++        result = complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++        self.assertEqual(result['body']['model'], 'public')
++
++    def test_fallback_error_propagates(self):
++        # If the fallback engine raises Unavailable, it propagates.
++        engines = {'primary': Engine(error=Unavailable()),
++                   'backup': Engine(error=Unavailable())}
++        with self.assertRaises(Unavailable):
++            complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++
++    def test_fallback_non_unavailable_error_propagates(self):
++        # Non-Unavailable errors from the fallback engine also propagate.
++        engines = {'primary': Engine(error=Unavailable()),
++                   'backup': Engine(error=RuntimeError('fb-boom'))}
++        with self.assertRaises(RuntimeError):
++            complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++
++    def test_non_unavailable_error_does_not_trigger_fallback(self):
++        # Only Unavailable activates fallback; other errors propagate.
++        primary = Engine(error=ValueError('boom'))
++        backup = Engine(text='should-not-run', tokens=1)
++        engines = {'primary': primary, 'backup': backup}
++
++        with self.assertRaises(ValueError):
++            complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++
++        # Fallback was never invoked.
++        self.assertEqual(backup.calls, 0)
++        self.assertEqual(primary.calls, 1)
++
++    def test_fallback_same_engine_propagates(self):
++        # fallback == resolved: the same engine raises Unavailable again.
++        engines = {'same': Engine(error=Unavailable())}
++        with self.assertRaises(Unavailable):
++            complete('same', {}, engines, 'same', 'prompt')
++
++    def test_accounting_engine_records_actual_engine(self):
++        # Fallback case: actual engine is the fallback.
++        engines = {'primary': Engine(error=Unavailable()),
++                   'backup': Engine(text='x', tokens=4)}
++        result = complete('public', {'public': 'primary'}, engines, 'backup', 'prompt')
++        self.assertEqual(result['accounting']['engine'], 'backup')
++
++        # Non-fallback case: actual engine is the resolved engine.
++        engines2 = {'real': Engine(text='y', tokens=6)}
++        result2 = complete('public', {'public': 'real'}, engines2, 'backup', 'prompt')
++        self.assertEqual(result2['accounting']['engine'], 'real')
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

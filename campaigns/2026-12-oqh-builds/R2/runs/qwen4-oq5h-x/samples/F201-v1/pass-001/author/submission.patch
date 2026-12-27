@@ -1,0 +1,216 @@
+diff --git a/solution.py b/solution.py
+index f55509e..50b58c9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,74 @@
+-import subprocess,tempfile
++"""Mount and eject updater-downloaded disk images on macOS.
++
++A downloaded DMG is always mounted at the directory named ``mount``
++immediately beside the DMG file, so the updater — which owns the download
++directory — also owns the mount point's cleanup. Mounting and ejecting go
++through the macOS ``diskutil image`` interface.
++"""
++
++import os
++import subprocess
++import time
+ from pathlib import Path
++
++DISKUTIL = "/usr/sbin/diskutil"
++
++# How long eject_image() waits for the mounted contents to disappear after
++# diskutil reports success.
++EJECT_TIMEOUT_SECONDS = 10.0
++_EJECT_POLL_SECONDS = 0.05
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
++    """Mount the disk image at *dmg* read-only and return its mount path.
++
++    The image is mounted at ``<dmg directory>/mount``: an existing directory
++    named ``mount`` immediately beside the DMG (created here if it does not
++    yet exist), so the updater owns its cleanup. Pre-creating the directory
++    matters because ``diskutil image attach`` otherwise creates the mount
++    point itself and deletes it again on unmount.
++
++    Command failures propagate as ``subprocess.CalledProcessError``.
++    """
++    dmg = Path(dmg)
++    mount = dmg.parent / "mount"
++    mount.mkdir(parents=True, exist_ok=True)
++    subprocess.run(
++        [
++            DISKUTIL,
++            "image",
++            "attach",
++            "--readOnly",
++            "--nobrowse",
++            "--mountPoint",
++            str(mount),
++            str(dmg),
++        ],
++        check=True,
++        capture_output=True,
++    )
+     return mount
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    """Eject the image mounted at *mountpoint*.
++
++    Returns only after the mounted contents are gone. The mount point
++    directory itself is left in place for the updater to clean up. Command
++    failures propagate as ``subprocess.CalledProcessError``.
++    """
++    mountpoint = Path(mountpoint)
++    subprocess.run(
++        [DISKUTIL, "eject", "force", str(mountpoint)],
++        check=True,
++        capture_output=True,
++    )
++    deadline = time.monotonic() + EJECT_TIMEOUT_SECONDS
++    while time.monotonic() < deadline:
++        if not mountpoint.is_dir() or not os.path.ismount(mountpoint):
++            return
++        time.sleep(_EJECT_POLL_SECONDS)
++    raise RuntimeError(
++        f"contents at {mountpoint} did not disappear within "
++        f"{EJECT_TIMEOUT_SECONDS:g}s after eject"
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..72e9b6f
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,125 @@
++"""Regression tests for solution.mount_image / solution.eject_image.
++
++Every disk image used here is created fresh inside a per-test temporary
++directory; no image outside that directory is ever touched. Run with:
++
++    python3 -m unittest test_solution -v
++"""
++
++import os
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++import solution
++
++DISKUTIL = "/usr/sbin/diskutil"
++MARKER = "updater-marker-42"
++
++
++def make_tiny_image(directory, name="update.dmg"):
++    """Create a real, tiny DMG in *directory* holding a marker file."""
++    source = directory / "image-source"
++    source.mkdir()
++    (source / "marker.txt").write_text(MARKER + "\n")
++    dmg = directory / name
++    subprocess.run(
++        [DISKUTIL, "image", "create", "from", str(source), str(dmg)],
++        check=True,
++        capture_output=True,
++    )
++    return dmg
++
++
++class DiskImageMountTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory(prefix="disk-image-test-")
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++        self.dmg = make_tiny_image(self.root)
++        self._mounted = None
++        # Cleanups run LIFO, so this runs before tmp.cleanup: no test can
++        # leave an image mounted inside the directory being removed.
++        self.addCleanup(self._safety_eject)
++
++    def _safety_eject(self):
++        if self._mounted is not None and os.path.ismount(self._mounted):
++            subprocess.run(
++                [DISKUTIL, "eject", "force", str(self._mounted)],
++                capture_output=True,
++            )
++
++    def mount(self, dmg=None):
++        mount = solution.mount_image(self.dmg if dmg is None else dmg)
++        self._mounted = mount
++        return mount
++
++    # --- mount_image ---------------------------------------------------
++
++    def test_mount_point_is_existing_dir_named_mount_beside_dmg(self):
++        self.assertFalse((self.root / "mount").exists())
++        mount = self.mount()
++        self.assertIsInstance(mount, Path)
++        self.assertEqual(mount, self.root / "mount")
++        self.assertEqual(mount.name, "mount")
++        self.assertTrue(mount.is_dir())
++
++    def test_marker_inside_mounted_image_is_readable(self):
++        mount = self.mount()
++        self.assertEqual((mount / "marker.txt").read_text().strip(), MARKER)
++
++    def test_mount_is_read_only(self):
++        mount = self.mount()
++        with self.assertRaises(OSError):
++            (mount / "should-not-exist.txt").write_text("x")
++
++    def test_paths_with_spaces(self):
++        spaced = self.root / "downloads with spaces"
++        spaced.mkdir()
++        dmg = make_tiny_image(spaced, name="update with spaces.dmg")
++        mount = self.mount(dmg)
++        self.assertEqual(mount, spaced / "mount")
++        self.assertEqual((mount / "marker.txt").read_text().strip(), MARKER)
++        solution.eject_image(mount)
++        self.assertFalse(os.path.ismount(mount))
++
++    def test_mount_failure_propagates(self):
++        corrupt = self.root / "corrupt.dmg"
++        corrupt.write_bytes(b"this is not a disk image" * 64)
++        with self.assertRaises(subprocess.CalledProcessError):
++            solution.mount_image(corrupt)
++
++    def test_missing_image_failure_propagates(self):
++        with self.assertRaises(subprocess.CalledProcessError):
++            solution.mount_image(self.root / "no-such-image.dmg")
++
++    # --- eject_image ---------------------------------------------------
++
++    def test_eject_removes_contents_and_keeps_mount_dir(self):
++        mount = self.mount()
++        solution.eject_image(mount)
++        self.assertFalse(os.path.ismount(mount))
++        # The updater owns the mount directory: it survives, emptied.
++        self.assertTrue(mount.is_dir())
++        self.assertEqual(list(mount.iterdir()), [])
++        self.assertFalse((mount / "marker.txt").exists())
++
++    def test_remount_after_eject_reuses_mount_dir(self):
++        mount = self.mount()
++        solution.eject_image(mount)
++        again = self.mount()
++        self.assertEqual(again, mount)
++        self.assertEqual((again / "marker.txt").read_text().strip(), MARKER)
++
++    def test_eject_failure_propagates(self):
++        plain = self.root / "not-a-mount-point"
++        plain.mkdir()
++        with self.assertRaises(subprocess.CalledProcessError):
++            solution.eject_image(plain)
++        with self.assertRaises(subprocess.CalledProcessError):
++            solution.eject_image(self.root / "does-not-exist")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

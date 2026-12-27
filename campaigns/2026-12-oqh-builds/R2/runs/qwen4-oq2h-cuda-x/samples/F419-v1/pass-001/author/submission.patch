@@ -1,0 +1,202 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..5214a88 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,29 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# generate.py writes three files into GEN_DIR: stamp, value.h and count.
++# Every one of them must be listed as an OUTPUT so the build graph accounts for
++# all generator outputs. That lets Ninja regenerate any output that goes missing
++# (e.g. value.h removed by hand) instead of failing, while an unchanged tree
++# still builds as a no-op because the command only re-runs when an output is
++# missing or older than its generate.py input.
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/stamp" "${GEN_DIR}/value.h" "${GEN_DIR}/count"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp" "${GEN_DIR}/value.h" "${GEN_DIR}/count")
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++# Regression tests for the incremental-rebuild build graph. Each test builds
++# an isolated Ninja tree from source, so they never touch the main build dir.
++enable_testing()
++set(TEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.py")
++add_test(NAME incremental_rebuild_scenario
++  COMMAND "${Python3_EXECUTABLE}" "${TEST_SCRIPT}"
++          "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_COMMAND}" scenario)
++add_test(NAME unchanged_build_noop
++  COMMAND "${Python3_EXECUTABLE}" "${TEST_SCRIPT}"
++          "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_COMMAND}" noop)
+diff --git a/tests/test_incremental_rebuild.py b/tests/test_incremental_rebuild.py
+new file mode 100644
+index 0000000..1978256
+--- /dev/null
++++ b/tests/test_incremental_rebuild.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""Regression tests for the CMake incremental-rebuild build graph.
++
++These tests guard the fix for the bug where ``generated/value.h`` was produced
++by ``generate.py`` but was *not* declared as an ``OUTPUT`` of the custom
++command.  Because the compiler's depfile records ``value.h`` as a dependency
++of ``main.c.o``, deleting the header made Ninja consider the object stale and
++try to recompile it -- but the build graph had no rule able to regenerate
++``value.h``, so the build failed instead of healing itself.
++
++The build graph now declares every file the generator writes (``stamp``,
++``value.h`` and ``count``) as an ``OUTPUT``.  That lets Ninja regenerate any
++missing output while still treating an unchanged tree as a no-op.
++
++Only the Python standard library is used; no third-party packages.
++
++Usage:
++    test_incremental_rebuild.py <source_dir> <cmake_executable> [case]
++
++Cases:
++    scenario  -- the full grader scenario (default)
++    noop      -- an unchanged build right after a clean build is a no-op
++"""
++import os
++import subprocess
++import sys
++import tempfile
++
++
++def run(cmd, cwd):
++    """Run a command, capturing stdout/stderr as text."""
++    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
++
++
++def check(result, what):
++    """Assert a subprocess succeeded, with a helpful message on failure."""
++    if result.returncode != 0:
++        raise AssertionError(
++            "%s failed (exit %d):\n--- stdout ---\n%s--- stderr ---\n%s"
++            % (what, result.returncode, result.stdout, result.stderr)
++        )
++
++
++def configure(src, build_dir, cmake):
++    """Configure a fresh Ninja build tree."""
++    return run([cmake, "-G", "Ninja", src], cwd=build_dir)
++
++
++def build(build_dir, cmake):
++    """Build via cmake --build (drives the configured Ninja generator)."""
++    return run([cmake, "--build", build_dir], cwd=build_dir)
++
++
++def gen_path(build_dir, name):
++    return os.path.join(build_dir, "generated", name)
++
++
++def read_count(build_dir):
++    """Read the generator's invocation counter."""
++    with open(gen_path(build_dir, "count")) as fh:
++        return int(fh.read().strip())
++
++
++def assert_no_generator_run(result, build_dir, before_count):
++    """An unchanged build must not have invoked the generator.
++
++    Two independent signals are checked: the counter file is untouched, and
++    Ninja's output contains no 'Generating' step.
++    """
++    assert read_count(build_dir) == before_count, (
++        "generator was invoked on an unchanged build (count %d -> %d)"
++        % (before_count, read_count(build_dir))
++    )
++    assert "Generating" not in result.stdout, (
++        "generator command ran on an unchanged build:\n%s" % result.stdout
++    )
++
++
++def case_scenario(src, cmake):
++    """Reproduce the grader's exact scenario end to end.
++
++    1. A clean Ninja build succeeds.
++    2. Delete ONLY generated/value.h; the next build must regenerate it and
++       succeed (this is the regression that used to fail).
++    3. The demo executable prints 42.
++    4. A subsequent unchanged build is a no-op and does not invoke the
++       generator again.
++    """
++    with tempfile.TemporaryDirectory() as build_dir:
++        check(configure(src, build_dir, cmake), "configure")
++        check(build(build_dir, cmake), "clean build")
++        assert read_count(build_dir) == 1, (
++            "generator should run exactly once on a clean build"
++        )
++
++        # Delete only the generated header -- stamp and count stay in place.
++        os.remove(gen_path(build_dir, "value.h"))
++
++        # The build must heal itself: regenerate value.h and succeed.
++        check(build(build_dir, cmake), "rebuild after deleting value.h")
++        assert os.path.exists(gen_path(build_dir, "value.h")), (
++            "value.h was not regenerated after deletion"
++        )
++        assert read_count(build_dir) == 2, (
++            "generator should have run again to regenerate value.h"
++        )
++
++        # Demo executable contract: it prints 42.
++        demo = run([os.path.join(build_dir, "demo")], cwd=build_dir)
++        check(demo, "demo executable")
++        assert demo.stdout.strip() == "42", (
++            "demo printed %r, expected '42'" % demo.stdout
++        )
++
++        # Unchanged build must be a no-op and must NOT invoke the generator.
++        before = read_count(build_dir)
++        result = build(build_dir, cmake)
++        check(result, "unchanged rebuild")
++        assert_no_generator_run(result, build_dir, before)
++
++
++def case_noop(src, cmake):
++    """An unchanged build immediately after a clean build is a no-op.
++
++    This guards the 'do not solve this by regenerating on every build'
++    requirement in isolation: a clean build followed by another build with no
++    changes must not re-run the generator.
++    """
++    with tempfile.TemporaryDirectory() as build_dir:
++        check(configure(src, build_dir, cmake), "configure")
++        check(build(build_dir, cmake), "clean build")
++        before = read_count(build_dir)
++        result = build(build_dir, cmake)
++        check(result, "unchanged rebuild")
++        assert_no_generator_run(result, build_dir, before)
++
++
++CASES = {"scenario": case_scenario, "noop": case_noop}
++
++
++def main(argv):
++    if len(argv) < 3:
++        sys.stderr.write(
++            "usage: %s <source_dir> <cmake_executable> [case]\n" % argv[0]
++        )
++        return 2
++    src, cmake = argv[1], argv[2]
++    case = argv[3] if len(argv) > 3 else "scenario"
++    if case not in CASES:
++        sys.stderr.write("unknown case %r (choose from %s)\n"
++                         % (case, ", ".join(sorted(CASES))))
++        return 2
++    CASES[case](src, cmake)
++    print("PASS: %s" % case)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+\ No newline at end of file

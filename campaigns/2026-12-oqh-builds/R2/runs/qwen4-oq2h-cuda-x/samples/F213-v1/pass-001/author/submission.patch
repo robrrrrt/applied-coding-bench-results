@@ -1,0 +1,226 @@
+diff --git a/solution.py b/solution.py
+index ce4cd98..11ea828 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,26 @@
+ import asyncio
++
++
+ class StoreQueue:
+-    def __init__(self):self.pending=[]
+-    def submit(self,work):
+-        task=asyncio.ensure_future(work);self.pending.append(task);return task
++    def __init__(self):
++        self.pending = []
++
++    def submit(self, work):
++        task = asyncio.ensure_future(work)
++        self.pending.append(task)
++        return task
++
+     async def drain(self):
+-        batch=self.pending;self.pending=[]
+-        await asyncio.gather(*batch,return_exceptions=True)
++        # Snapshot the current queue as one batch. Rebinding self.pending to a
++        # fresh list ensures tasks submitted while this drain is in flight are
++        # collected by the next drain instead of joining this batch.
++        batch = self.pending
++        self.pending = []
++        # Wait for every task in the snapshot. return_exceptions=True lets
++        # later successful tasks finish before an earlier failure is surfaced.
++        results = await asyncio.gather(*batch, return_exceptions=True)
++        # Raise the first failure in submission order (gather preserves the
++        # argument order). A completed failure is never silently discarded.
++        for result in results:
++            if isinstance(result, BaseException):
++                raise result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..fb41356
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,183 @@
++"""Regression tests for StoreQueue (see ISSUE.md).
++
++Each test maps to a clause of the contract. Tests marked REGRESSION fail
++against the original buggy implementation (drain() never raised failures)
++and pass against the repaired one.
++"""
++
++import asyncio
++import unittest
++
++from solution import StoreQueue
++
++
++class StoreQueueTests(unittest.IsolatedAsyncioTestCase):
++    # --- supported behavior (kept intact by the repair) -------------------
++
++    async def test_submit_returns_scheduled_task(self):
++        q = StoreQueue()
++
++        async def work():
++            return 1
++
++        task = q.submit(work())
++        self.assertIsInstance(task, asyncio.Task)
++        await q.drain()
++
++    async def test_drain_waits_for_all_successful_tasks(self):
++        q = StoreQueue()
++        finished = []
++
++        async def work(n, delay):
++            await asyncio.sleep(delay)
++            finished.append(n)
++
++        q.submit(work(1, 0.05))
++        q.submit(work(2, 0.01))
++        q.submit(work(3, 0.03))
++
++        result = await q.drain()
++
++        self.assertIsNone(result)
++        self.assertEqual(sorted(finished), [1, 2, 3])
++
++    async def test_drain_on_empty_queue(self):
++        q = StoreQueue()
++        self.assertIsNone(await q.drain())
++
++    async def test_drained_batch_is_not_replayed(self):
++        q = StoreQueue()
++        runs = 0
++
++        async def work():
++            nonlocal runs
++            runs += 1
++            await asyncio.sleep(0.01)
++
++        q.submit(work())
++        await q.drain()
++        self.assertEqual(runs, 1)
++
++        # A second drain must not re-run the already-drained task.
++        await q.drain()
++        self.assertEqual(runs, 1)
++
++    # --- regression: failures must be raised, never discarded -------------
++
++    async def test_drain_raises_when_a_task_fails(self):
++        # REGRESSION: buggy drain() returned None and swallowed the failure.
++        q = StoreQueue()
++
++        async def boom():
++            raise ValueError("store failure")
++
++        q.submit(boom())
++        with self.assertRaises(ValueError):
++            await q.drain()
++
++    async def test_completed_failure_is_not_silently_discarded(self):
++        # REGRESSION: the failure must reach the caller, not be dropped.
++        q = StoreQueue()
++
++        async def boom():
++            raise RuntimeError("boom")
++
++        q.submit(boom())
++        with self.assertRaises(RuntimeError):
++            await q.drain()
++
++    async def test_drain_raises_first_failure_in_submission_order(self):
++        # REGRESSION: buggy drain() raised nothing at all. Also checks that
++        # submission order wins over completion order.
++        q = StoreQueue()
++
++        async def first_submitted():
++            # Fails later, but was submitted first.
++            await asyncio.sleep(0.05)
++            raise ValueError("first-submitted")
++
++        async def second_submitted():
++            # Fails immediately, but was submitted second.
++            raise ValueError("second-submitted")
++
++        q.submit(first_submitted())
++        q.submit(second_submitted())
++
++        with self.assertRaises(ValueError) as ctx:
++            await q.drain()
++
++        self.assertEqual(str(ctx.exception), "first-submitted")
++
++    async def test_later_task_completes_before_failure_reaches_caller(self):
++        # REGRESSION: buggy drain() raised nothing, so this could not pass.
++        # The contract requires the later successful task to finish before
++        # the earlier failure is surfaced.
++        q = StoreQueue()
++        completed = []
++
++        async def fail_early():
++            await asyncio.sleep(0.02)
++            raise ValueError("early failure")
++
++        async def succeed_late():
++            await asyncio.sleep(0.1)
++            completed.append("late")
++
++        q.submit(fail_early())
++        q.submit(succeed_late())
++
++        with self.assertRaises(ValueError):
++            await q.drain()
++
++        # The later successful task finished before the failure was raised.
++        self.assertEqual(completed, ["late"])
++
++    async def test_submit_during_drain_belongs_to_next_drain(self):
++        # REGRESSION: buggy drain() never raised, so the next drain could not
++        # surface the failure submitted mid-flight.
++        q = StoreQueue()
++
++        async def slow_ok():
++            await asyncio.sleep(0.05)
++
++        async def bad():
++            raise ValueError("submitted during drain")
++
++        q.submit(slow_ok())
++        drain1 = asyncio.create_task(q.drain())
++        await asyncio.sleep(0)  # let drain1 snapshot pending=[slow_ok]
++        q.submit(bad())  # belongs to the NEXT drain
++
++        # drain1 must not see `bad`; it completes without raising.
++        await drain1
++
++        # The next drain processes `bad` and raises its failure.
++        with self.assertRaises(ValueError):
++            await q.drain()
++
++    async def test_only_first_failure_is_raised_when_several_fail(self):
++        # REGRESSION: buggy drain() raised nothing. The contract says to raise
++        # the FIRST failure in submission order.
++        q = StoreQueue()
++
++        async def fail_a():
++            raise ValueError("A")
++
++        async def fail_b():
++            raise ValueError("B")
++
++        async def fail_c():
++            raise ValueError("C")
++
++        q.submit(fail_a())
++        q.submit(fail_b())
++        q.submit(fail_c())
++
++        with self.assertRaises(ValueError) as ctx:
++            await q.drain()
++
++        self.assertEqual(str(ctx.exception), "A")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,235 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..07a3e8f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,69 @@
+-import asyncio,os,uuid
++import asyncio
++import os
++import uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    """Disk-backed key/value store whose writes supersede by submission order.
++
++    ``submit(key, data, gate)`` queues a background write and returns its
++    ``asyncio.Task``. The task awaits the supplied ``asyncio.Event`` gate
++    before doing any disk work. A later submission for the same key
++    supersedes every earlier write, even if the older write completes last:
++    submission order, not completion order, defines which value is current.
++
++    Writes go to a unique temporary file under the store root and are
++    published atomically with ``os.replace``. ``read(key)`` returns the
++    latest successfully published bytes, or ``None`` if the key has no
++    published value. Temporary files are removed after completion.
++    """
++
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        # key -> sequence number of the most recent submission for that key.
++        self._latest = {}
++        # Monotonic counter; each submission gets a unique sequence number.
++        self._counter = 0
++
++    def submit(self, key, data, gate):
++        self._counter += 1
++        seq = self._counter
++        self._latest[key] = seq
++
+         async def write():
+             await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
++            # Fast path: if this submission was already superseded before any
++            # disk work begins, skip it entirely (no temp file created).
++            if self._latest.get(key) != seq:
++                return
++            tmp = self.root / (key + "." + uuid.uuid4().hex + ".tmp")
++            try:
++                # Disk work runs off the event loop; the temp name is unique
++                # per submission so concurrent writes cannot collide.
++                await asyncio.to_thread(tmp.write_bytes, data)
++                # Atomic publication: the supersession check and the replace
++                # run back-to-back with no await in between, so the event loop
++                # cannot interleave another task between them. Only the most
++                # recent submission for this key is allowed to publish.
++                if self._latest.get(key) != seq:
++                    return
++                os.replace(tmp, self.root / key)
++            finally:
++                # Remove the temp file if it still exists (superseded write or
++                # failed write). After a successful replace it is already gone,
++                # so this is a no-op on the success path.
++                try:
++                    tmp.unlink(missing_ok=True)
++                except OSError:
++                    pass
++
+         return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
+-        return p.read_bytes() if p.exists() else None
++
++    def read(self, key):
++        p = self.root / key
++        try:
++            return p.read_bytes()
++        except FileNotFoundError:
++            return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2ed8cc0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,146 @@
++import asyncio
++import random
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.store = DiskStore(self.root)
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    # -- basic behavior -----------------------------------------------------
++
++    def test_read_missing_key_returns_none(self):
++        self.assertIsNone(self.store.read("nonexistent"))
++
++    async def test_submit_returns_task_and_writes_after_gate(self):
++        gate = asyncio.Event()
++        task = self.store.submit("a", b"data", gate)
++        self.assertIsInstance(task, asyncio.Task)
++        # Let the task start; it must block on the gate before disk work.
++        await asyncio.sleep(0)
++        self.assertIsNone(self.store.read("a"))
++        gate.set()
++        await task
++        self.assertEqual(self.store.read("a"), b"data")
++
++    async def test_different_keys_are_independent(self):
++        g1, g2 = asyncio.Event(), asyncio.Event()
++        t1 = self.store.submit("a", b"dataA", g1)
++        t2 = self.store.submit("b", b"dataB", g2)
++        g1.set()
++        await t1
++        g2.set()
++        await t2
++        self.assertEqual(self.store.read("a"), b"dataA")
++        self.assertEqual(self.store.read("b"), b"dataB")
++
++    # -- supersession (the core regression) --------------------------------
++
++    async def test_older_write_completing_last_does_not_overwrite(self):
++        # Regression: with the original implementation the older write
++        # completed last and overwrote the newer value.
++        g1, g2 = asyncio.Event(), asyncio.Event()
++        t1 = self.store.submit("a", b"old", g1)
++        t2 = self.store.submit("a", b"new", g2)
++        g2.set()
++        await t2  # newer write completes first
++        g1.set()
++        await t1  # older write completes last
++        self.assertEqual(self.store.read("a"), b"new")
++
++    async def test_older_write_completing_first_still_loses(self):
++        g1, g2 = asyncio.Event(), asyncio.Event()
++        t1 = self.store.submit("a", b"old", g1)
++        t2 = self.store.submit("a", b"new", g2)
++        g1.set()
++        await t1
++        g2.set()
++        await t2
++        self.assertEqual(self.store.read("a"), b"new")
++
++    async def test_three_submissions_latest_wins_regardless_of_order(self):
++        g1, g2, g3 = asyncio.Event(), asyncio.Event(), asyncio.Event()
++        t1 = self.store.submit("a", b"one", g1)
++        t2 = self.store.submit("a", b"two", g2)
++        t3 = self.store.submit("a", b"three", g3)
++        # Complete out of submission order: 3, then 1, then 2.
++        g3.set()
++        await t3
++        g1.set()
++        await t1
++        g2.set()
++        await t2
++        self.assertEqual(self.store.read("a"), b"three")
++
++    async def test_interleaved_keys_each_keep_latest_submission(self):
++        # Two keys, each submitted twice; completion order is shuffled.
++        ga1, ga2 = asyncio.Event(), asyncio.Event()
++        gb1, gb2 = asyncio.Event(), asyncio.Event()
++        ta1 = self.store.submit("a", b"a1", ga1)
++        tb1 = self.store.submit("b", b"b1", gb1)
++        ta2 = self.store.submit("a", b"a2", ga2)
++        tb2 = self.store.submit("b", b"b2", gb2)
++        gb2.set()
++        await tb2
++        ga2.set()
++        await ta2
++        gb1.set()
++        await tb1
++        ga1.set()
++        await ta1
++        self.assertEqual(self.store.read("a"), b"a2")
++        self.assertEqual(self.store.read("b"), b"b2")
++
++    # -- temp file cleanup --------------------------------------------------
++
++    async def test_no_temp_files_remain_after_completion(self):
++        g1, g2 = asyncio.Event(), asyncio.Event()
++        t1 = self.store.submit("a", b"x", g1)
++        t2 = self.store.submit("a", b"y", g2)
++        g2.set()
++        await t2
++        g1.set()
++        await t1
++        leftovers = [p for p in self.root.iterdir() if p.name.endswith(".tmp")]
++        self.assertEqual(leftovers, [])
++        self.assertEqual(self.store.read("a"), b"y")
++
++    async def test_published_file_is_the_only_artifact(self):
++        gate = asyncio.Event()
++        task = self.store.submit("a", b"data", gate)
++        gate.set()
++        await task
++        names = sorted(p.name for p in self.root.iterdir())
++        self.assertEqual(names, ["a"])
++
++    async def test_stress_shuffled_completion_order(self):
++        # Many submissions for one key, gates released in a fixed shuffled
++        # order; the last submission must always win and no temp files leak.
++        rnd = random.Random(1234)
++        n = 12
++        gates = [asyncio.Event() for _ in range(n)]
++        tasks = [
++            self.store.submit("k", ("value%d" % i).encode(), g)
++            for i, g in enumerate(gates)
++        ]
++        order = list(range(n))
++        rnd.shuffle(order)
++        for i in order:
++            gates[i].set()
++            await tasks[i]
++        self.assertEqual(self.store.read("k"), b"value%d" % (n - 1))
++        leftovers = [p for p in self.root.iterdir() if p.name.endswith(".tmp")]
++        self.assertEqual(leftovers, [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,207 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..4afb1f2 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,15 @@
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    """Index regular files under *directory* as {relative POSIX path: bytes}.
++
++    Filesystem path identity is preserved exactly: names are neither lowercased
++    nor casefolded, so on a case-sensitive volume ``Readme`` and ``README``
++    remain distinct keys (including in nested directories). Symlinks -- whether
++    they point at files or directories -- are excluded.
++    """
++    root = Path(directory)
++    return {p.relative_to(root).as_posix(): p.read_bytes()
++            for p in root.rglob('*')
++            if p.is_file() and not p.is_symlink()}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3b407c7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,179 @@
++"""Regression tests for index_files (case-sensitive file index).
++
++Run with:  python3 -m unittest test_solution
++"""
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import index_files
++
++
++def _filesystem_is_case_sensitive():
++    """Probe whether the volume backing temp dirs distinguishes filename case.
++
++    Writes two names that are identical except for case and checks whether both
++    survive as distinct entries. On a case-insensitive volume the second write
++    silently merges into the first file (no exception is raised), so only one
++    entry remains; on a case-sensitive volume both remain distinct. The probe
++    runs in its own temporary directory (auto-cleaned) so it never pollutes the
++    tree under test.
++    """
++    with tempfile.TemporaryDirectory() as tmp:
++        directory = Path(tmp)
++        mixed = directory / "CaseProbe"
++        lower = directory / "caseprobe"
++        try:
++            mixed.write_bytes(b"mixed")
++            lower.write_bytes(b"lower")
++        except OSError:
++            return False
++        names = {p.name for p in directory.iterdir()}
++        return "CaseProbe" in names and "caseprobe" in names
++
++
++class IndexFilesTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.addCleanup(self._tmp.cleanup)
++
++    def write(self, relpath, data=b""):
++        """Create a file at *relpath* under the test root, making parents."""
++        p = self.root / relpath
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_bytes(data)
++        return p
++
++    def require_case_sensitive(self):
++        if not _filesystem_is_case_sensitive():
++            self.skipTest(
++                "volume is case-insensitive; cannot create a case-differing pair"
++            )
++
++    # -- core contract -----------------------------------------------------
++
++    def test_basic_nested_index(self):
++        self.write("a.txt", b"alpha")
++        self.write("sub/b.txt", b"beta")
++        self.write("sub/deep/c.txt", b"gamma")
++        index = index_files(self.root)
++        self.assertIsInstance(index, dict)
++        self.assertEqual(index, {
++            "a.txt": b"alpha",
++            "sub/b.txt": b"beta",
++            "sub/deep/c.txt": b"gamma",
++        })
++
++    def test_keys_are_relative_posix_paths(self):
++        self.write("dir/file.txt", b"x")
++        index = index_files(self.root)
++        self.assertIn("dir/file.txt", index)
++        for key in index:
++            self.assertIsInstance(key, str)
++            self.assertNotIn("\\", key)          # POSIX separators, not Windows
++            self.assertFalse(key.startswith("/"))  # relative, not absolute
++            self.assertFalse(key.startswith(str(self.root)))
++
++    def test_root_directory_not_included(self):
++        self.write("file.txt", b"x")
++        index = index_files(self.root)
++        # The root directory itself is never a key; only files beneath it.
++        self.assertNotIn(self.root.name, index)
++        self.assertEqual(set(index), {"file.txt"})
++
++    def test_empty_directory(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_empty_file(self):
++        self.write("empty.txt", b"")
++        index = index_files(self.root)
++        self.assertEqual(index.get("empty.txt"), b"")
++
++    def test_values_are_bytes(self):
++        self.write("bin.dat", b"\x00\x01\xff\xfe")
++        index = index_files(self.root)
++        self.assertIsInstance(index["bin.dat"], bytes)
++        self.assertEqual(index["bin.dat"], b"\x00\x01\xff\xfe")
++
++    def test_accepts_string_path(self):
++        # Public API keeps accepting a plain string directory.
++        self.write("file.txt", b"x")
++        index = index_files(str(self.root))
++        self.assertEqual(index.get("file.txt"), b"x")
++
++    # -- case identity (the regression this repair targets) ----------------
++
++    def test_case_identity_preserved(self):
++        # Regression: paths must not be lowercased or casefolded. Works on any
++        # volume because it checks key spelling, not file collision.
++        self.write("File.TXT", b"upper")
++        self.write("readme.md", b"lower")
++        self.write("MiXeD/NoTe.txt", b"mixed")
++        index = index_files(self.root)
++        self.assertEqual(index.get("File.TXT"), b"upper")
++        self.assertEqual(index.get("readme.md"), b"lower")
++        self.assertEqual(index.get("MiXeD/NoTe.txt"), b"mixed")
++        # No casefolded variants may appear.
++        self.assertNotIn("file.txt", index)
++        self.assertNotIn("mixed/note.txt", index)
++
++    def test_readme_vs_readme_same_directory(self):
++        # Regression: on a case-sensitive volume, Readme and README are distinct
++        # files and must both appear with their own contents.
++        self.require_case_sensitive()
++        self.write("Readme", b"one")
++        self.write("README", b"two")
++        index = index_files(self.root)
++        self.assertEqual(index.get("Readme"), b"one")
++        self.assertEqual(index.get("README"), b"two")
++        self.assertEqual(len(index), 2)
++
++    def test_nested_case_identity(self):
++        # Regression: case identity holds in nested directories, including the
++        # directory names themselves.
++        self.require_case_sensitive()
++        self.write("docs/Readme", b"one")
++        self.write("docs/README", b"two")
++        self.write("Docs/Readme", b"three")
++        index = index_files(self.root)
++        self.assertEqual(index.get("docs/Readme"), b"one")
++        self.assertEqual(index.get("docs/README"), b"two")
++        self.assertEqual(index.get("Docs/Readme"), b"three")
++        self.assertEqual(len(index), 3)
++
++    # -- symlinks ----------------------------------------------------------
++
++    def test_symlinks_excluded(self):
++        self.write("real/file.txt", b"x")
++        os.symlink(self.root / "real" / "file.txt", self.root / "linkfile")
++        os.symlink(self.root / "real", self.root / "linkdir")
++        os.symlink(self.root / "missing.txt", self.root / "broken")
++        index = index_files(self.root)
++        # The real file is indexed; every symlink entry is excluded.
++        self.assertIn("real/file.txt", index)
++        self.assertNotIn("linkfile", index)   # symlink -> file
++        self.assertNotIn("linkdir", index)    # symlink -> directory
++        self.assertNotIn("broken", index)     # broken symlink
++
++    # -- names that stress exact preservation ------------------------------
++
++    def test_names_with_spaces_and_unicode(self):
++        self.write("my file.txt", b"a")
++        self.write("ünïcode/ä.txt", b"b")
++        index = index_files(self.root)
++        self.assertEqual(index.get("my file.txt"), b"a")
++        self.assertEqual(index.get("ünïcode/ä.txt"), b"b")
++
++    def test_dotfiles_included(self):
++        # Existing supported behavior: rglob('*') indexes dotfiles.
++        self.write(".hidden", b"h")
++        self.write("sub/.also", b"a")
++        index = index_files(self.root)
++        self.assertEqual(index.get(".hidden"), b"h")
++        self.assertEqual(index.get("sub/.also"), b"a")
++
++
++if __name__ == "__main__":
++    unittest.main()

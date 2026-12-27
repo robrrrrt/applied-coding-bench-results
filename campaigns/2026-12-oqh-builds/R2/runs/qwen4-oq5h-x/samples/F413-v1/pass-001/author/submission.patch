@@ -1,0 +1,288 @@
+diff --git a/solution.py b/solution.py
+index ab4560b..108d7be 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,58 @@
+-import json,os,sys
++"""Spawn-safe worker startup.
++
++Importing this module is inert: no worker processes are started at import
++time.  Worker pools are created per call inside :func:`run_jobs` using the
++``spawn`` start method (the safe default on macOS and available on Linux),
++and each pool is closed and joined before the call returns, so no workers
++outlive a call.
++
++The previous implementation created the pool at module level.  Under the
++spawn start method that is fatal in two ways:
++
++* importing the module started workers as an import side effect; and
++* every spawned worker re-imports this module (to unpickle ``work``), which
++  created *another* pool, recursively -- a fork bomb when the module is the
++  ``__main__`` script.
++"""
++
++import json
++import os
++import sys
+ from multiprocessing import get_context
+-def work(value):return value*value,os.getpid()
+-POOL=get_context('spawn').Pool(2)
+-def run_jobs(values):return POOL.map(work,values)
+-if __name__=='__main__':print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
++
++#: Number of worker processes used per :func:`run_jobs` call.
++WORKER_PROCESSES = 2
++
++
++def work(value):
++    """Return ``(value * value, worker_pid)``.
++
++    Must remain a module-level function: spawned workers locate it by
++    importing this module, so it has to be importable and picklable.
++    """
++    return value * value, os.getpid()
++
++
++def run_jobs(values):
++    """Square every value in a spawned worker process.
++
++    Returns a list of ``(square, worker_pid)`` pairs in input order.  A
++    fresh ``spawn`` pool is created for the call and is closed and joined
++    before returning, so module import stays inert and no worker processes
++    outlive the call.  Empty input returns ``[]`` without starting workers.
++    """
++    values = list(values)
++    if not values:
++        return []
++    pool = get_context("spawn").Pool(WORKER_PROCESSES)
++    try:
++        return pool.map(work, values)
++    finally:
++        # close() refuses new tasks; join() waits for the workers to exit.
++        # The finally block keeps this true even if map() raises.
++        pool.close()
++        pool.join()
++
++
++if __name__ == "__main__":
++    print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..b97dc89
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,212 @@
++"""Regression tests for spawn-safe worker startup (see ISSUE.md).
++
++Standard library only.  Run with either::
++
++    python -m unittest test_solution -v
++    python test_solution.py -v
++
++The tests exercise ``multiprocessing`` with the ``spawn`` start method both
++in-process and in subprocesses.  Importing :mod:`solution` must stay inert
++(what :class:`ImportInertnessTests` verifies), so importing it here is safe.
++"""
++
++import json
++import multiprocessing
++import os
++import subprocess
++import sys
++import textwrap
++import unittest
++from unittest import mock
++
++import solution
++
++REPO_ROOT = os.path.dirname(os.path.abspath(solution.__file__))
++SOLUTION_PATH = os.path.join(REPO_ROOT, "solution.py")
++
++
++def run_in_subprocess(code, timeout=60):
++    """Run *code* in a fresh interpreter that can import ``solution``."""
++    env = dict(os.environ)
++    env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
++    return subprocess.run(
++        [sys.executable, "-c", code],
++        cwd=REPO_ROOT,
++        env=env,
++        capture_output=True,
++        text=True,
++        timeout=timeout,
++    )
++
++
++class ImportInertnessTests(unittest.TestCase):
++    """Importing solution must not start worker processes."""
++
++    def test_import_starts_no_workers_under_spawn(self):
++        # The original bug: a module-level Pool(2) started workers on
++        # import, and under spawn every worker re-imported the module and
++        # created another pool (a fork bomb).  The rlimit below contains
++        # the bomb if the bug ever regresses; the fixed version spawns
++        # nothing, so the limit is never exercised.
++        code = textwrap.dedent(
++            """
++            import sys
++            if sys.platform != "win32":
++                import resource
++                resource.setrlimit(resource.RLIMIT_NPROC, (300, 300))
++            import time
++            import multiprocessing as mp
++            mp.set_start_method("spawn")
++            import solution
++            time.sleep(0.3)  # give any stray workers time to register
++            print(mp.active_children())
++            """
++        )
++        proc = run_in_subprocess(code)
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(proc.stdout.strip(), "[]")
++
++    def test_no_workers_alive_after_import_in_this_process(self):
++        # ``solution`` was imported at the top of this test module.  If the
++        # import had side effects, workers would still be alive here.
++        self.assertEqual(multiprocessing.active_children(), [])
++
++
++class RunJobsTests(unittest.TestCase):
++    """run_jobs must use spawned workers, preserve order, and clean up."""
++
++    def test_squares_and_worker_pids_in_input_order(self):
++        values = [5, 3, 9, 1, 2, 7]
++        results = solution.run_jobs(values)
++        self.assertEqual(len(results), len(values))
++        self.assertEqual(
++            [square for square, _ in results], [v * v for v in values]
++        )
++        parent_pid = os.getpid()
++        for square, pid in results:
++            self.assertIsInstance(pid, int)
++            self.assertGreater(pid, 0)
++            self.assertNotEqual(
++                pid, parent_pid, "work must run in a worker process, not here"
++            )
++
++    def test_results_are_two_element_pairs(self):
++        results = solution.run_jobs([4])
++        self.assertEqual(len(results), 1)
++        result = results[0]
++        self.assertIsInstance(result, tuple)
++        square, pid = result
++        self.assertEqual(square, 16)
++        self.assertGreater(pid, 0)
++
++    def test_large_input_preserves_order(self):
++        values = list(range(1, 51))
++        results = solution.run_jobs(values)
++        self.assertEqual([square for square, _ in results],
++                         [v * v for v in values])
++
++    def test_workers_are_reaped_before_return(self):
++        # close()/join() must happen before run_jobs returns; otherwise
++        # worker processes outlive the call.
++        solution.run_jobs([1, 2, 3, 4, 5, 6])
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_empty_input_returns_empty_list(self):
++        self.assertEqual(solution.run_jobs([]), [])
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_repeated_calls_each_use_fresh_workers(self):
++        first = solution.run_jobs([2, 3])
++        self.assertEqual([square for square, _ in first], [4, 9])
++        self.assertEqual(multiprocessing.active_children(), [])
++        second = solution.run_jobs([4, 5])
++        self.assertEqual([square for square, _ in second], [16, 25])
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_requests_spawn_context(self):
++        # run_jobs must explicitly request the "spawn" start method rather
++        # than the platform default (fork on Linux) or a module-level pool.
++        real_get_context = solution.get_context
++        requested = []
++
++        def spy(name=None):
++            requested.append(name)
++            return real_get_context(name)
++
++        with mock.patch.object(solution, "get_context", spy):
++            results = solution.run_jobs([6])
++
++        self.assertEqual([square for square, _ in results], [36])
++        self.assertIn("spawn", requested)
++
++
++class CliTests(unittest.TestCase):
++    """The CLI takes one JSON array argument and prints pairs as JSON."""
++
++    def _run_cli(self, arg, timeout=60):
++        # Popen (not run) so we can also check the CLI process's own pid.
++        p = subprocess.Popen(
++            [sys.executable, SOLUTION_PATH, arg],
++            cwd=REPO_ROOT,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++        )
++        try:
++            stdout, stderr = p.communicate(timeout=timeout)
++        except subprocess.TimeoutExpired:
++            p.kill()
++            stdout, stderr = p.communicate()
++            self.fail(f"CLI timed out after {timeout}s; stderr:\n{stderr}")
++        return p.pid, p.returncode, stdout, stderr
++
++    def test_cli_prints_pairs_as_json(self):
++        cli_pid, returncode, stdout, stderr = self._run_cli("[1, 2, 3]")
++        self.assertEqual(returncode, 0, stderr)
++        pairs = json.loads(stdout)
++        self.assertEqual([pair[0] for pair in pairs], [1, 4, 9])
++        for pair in pairs:
++            self.assertEqual(len(pair), 2)
++            self.assertIsInstance(pair[1], int)
++            self.assertNotEqual(
++                pair[1], cli_pid, "workers must be separate processes"
++            )
++
++    def test_cli_empty_array_prints_empty_array(self):
++        _, returncode, stdout, stderr = self._run_cli("[]")
++        self.assertEqual(returncode, 0, stderr)
++        self.assertEqual(stdout.strip(), "[]")
++        self.assertEqual(json.loads(stdout), [])
++
++    def test_cli_preserves_input_order(self):
++        _, returncode, stdout, stderr = self._run_cli("[9, 1, 5]")
++        self.assertEqual(returncode, 0, stderr)
++        pairs = json.loads(stdout)
++        self.assertEqual([pair[0] for pair in pairs], [81, 1, 25])
++
++
++class StartMethodIndependenceTests(unittest.TestCase):
++    """run_jobs must not depend on the platform default start method."""
++
++    def test_works_when_default_start_method_is_fork(self):
++        # Linux defaults to fork, macOS to spawn.  run_jobs requests spawn
++        # explicitly, so it must behave identically under either default.
++        code = textwrap.dedent(
++            """
++            import json
++            import multiprocessing as mp
++            mp.set_start_method("fork")
++            import solution
++            print(json.dumps(solution.run_jobs([3, 4])))
++            """
++        )
++        proc = run_in_subprocess(code)
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        pairs = json.loads(proc.stdout)
++        self.assertEqual([pair[0] for pair in pairs], [9, 16])
++        for _, pid in pairs:
++            self.assertGreater(pid, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

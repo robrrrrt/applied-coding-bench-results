@@ -1,0 +1,139 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..6e93a04 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,22 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import os
++import sqlite3
++
++def backup_database(source_path, destination_path):
++    """Produce a consistent standalone SQLite snapshot of source_path.
++
++    Uses the SQLite backup API so the snapshot reflects committed data that
++    is still present in the source WAL, while ignoring uncommitted changes.
++    The source is opened read-only by this helper (it owns its own
++    connections), and the source WAL is never removed or checkpointed.
++    """
++    source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
++    try:
++        if os.path.exists(destination_path):
++            os.remove(destination_path)
++        destination = sqlite3.connect(destination_path)
++        try:
++            source.backup(destination)
++        finally:
++            destination.close()
++    finally:
++        source.close()
+\ No newline at end of file
+diff --git a/test_backup.py b/test_backup.py
+new file mode 100644
+index 0000000..66b2a8b
+--- /dev/null
++++ b/test_backup.py
+@@ -0,0 +1,101 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++class BackupDatabaseTest(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.TemporaryDirectory()
++        self.source_path = os.path.join(self.tmpdir.name, "source.db")
++        self.dest_path = os.path.join(self.tmpdir.name, "dest.db")
++
++    def tearDown(self):
++        self.tmpdir.cleanup()
++
++    def _create_source_in_wal(self):
++        conn = sqlite3.connect(self.source_path)
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
++        conn.execute("INSERT INTO t (val) VALUES ('committed')")
++        conn.commit()
++        return conn
++
++    def _backup_and_read_dest(self):
++        backup_database(self.source_path, self.dest_path)
++        dest = sqlite3.connect(self.dest_path)
++        rows = dest.execute("SELECT val FROM t").fetchall()
++        dest.close()
++        return rows
++
++    def test_backup_includes_committed_wal_data_and_excludes_uncommitted(self):
++        src = self._create_source_in_wal()
++        # Hold an uncommitted write transaction on the source.
++        uncommitted = sqlite3.connect(self.source_path)
++        uncommitted.execute("BEGIN IMMEDIATE")
++        uncommitted.execute("INSERT INTO t (val) VALUES ('uncommitted')")
++
++        rows = self._backup_and_read_dest()
++
++        # Source WAL must still exist (not removed/checkpointed by helper).
++        self.assertTrue(os.path.exists(self.source_path + "-wal"))
++
++        uncommitted.rollback()
++        uncommitted.close()
++
++        # Only committed data is present in the snapshot.
++        self.assertEqual(rows, [("committed",)])
++
++    def test_destination_replaced_logically(self):
++        src = self._create_source_in_wal()
++        src.close()
++
++        # Destination already exists with stale content.
++        stale = sqlite3.connect(self.dest_path)
++        stale.execute("CREATE TABLE stale (x)")
++        stale.commit()
++        stale.close()
++
++        rows = self._backup_and_read_dest()
++
++        dest = sqlite3.connect(self.dest_path)
++        tables = sorted(
++            r[0]
++            for r in dest.execute(
++                "SELECT name FROM sqlite_master WHERE type='table'"
++            ).fetchall()
++        )
++        dest.close()
++        self.assertNotIn("stale", tables)
++        self.assertEqual(rows, [("committed",)])
++
++    def test_destination_standalone_and_usable(self):
++        src = self._create_source_in_wal()
++        src.close()
++
++        backup_database(self.source_path, self.dest_path)
++
++        self.assertFalse(os.path.exists(self.dest_path + "-wal"))
++        self.assertFalse(os.path.exists(self.dest_path + "-shm"))
++
++        dest = sqlite3.connect(self.dest_path)
++        rows = dest.execute("SELECT val FROM t").fetchall()
++        dest.close()
++        self.assertEqual(rows, [("committed",)])
++
++    def test_backup_creates_missing_destination(self):
++        src = self._create_source_in_wal()
++        src.close()
++
++        backup_database(self.source_path, self.dest_path)
++
++        dest = sqlite3.connect(self.dest_path)
++        rows = dest.execute("SELECT val FROM t").fetchall()
++        dest.close()
++        self.assertEqual(rows, [("committed",)])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

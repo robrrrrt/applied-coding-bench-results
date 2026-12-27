@@ -1,0 +1,254 @@
+diff --git a/solution.py b/solution.py
+index ac0feb6..ded3125 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,44 @@
+-def extract_row(batch,index):
+-    return dict(batch[index])
++"""Cache row ownership helpers.
++
++``extract_row`` returns an independently owned cache row from a batch.
++A row is a nested JSON-like dictionary of mutable lists/dictionaries and
++immutable scalar metadata (keys, values, positions, offset, ...). The
++returned row is a full deep copy, so it shares no mutable object with the
++batch or with any other extraction: mutating any nested object in it can
++never affect the batch or another extraction, and all values are preserved.
++"""
++
++import copy
++
++
++def extract_row(batch, index):
++    """Return an independently owned deep copy of ``batch[index]``.
++
++    Parameters
++    ----------
++    batch : sequence or mapping of rows
++        The cache batch. Each row is a nested JSON-like dictionary of
++        mutable lists/dictionaries and immutable scalar metadata.
++    index : int
++        Position of the row to extract. Negative indices follow standard
++        Python sequence semantics (``-1`` is the last row).
++
++    Returns
++    -------
++    dict
++        A deep copy of the requested row. The result is fully independent
++        of the batch and of any other extraction, so it is safe to mutate
++        in place at any nesting depth.
++
++    Raises
++    ------
++    IndexError
++        If ``index`` is out of range for ``batch``.
++    """
++    try:
++        row = batch[index]
++    except KeyError as exc:
++        # Mapping-like batches: a missing key means the index is out of
++        # range, which the public contract reports as IndexError.
++        raise IndexError(f"row index {index!r} is out of range") from exc
++    return copy.deepcopy(row)
+\ No newline at end of file
+diff --git a/test_extract_row.py b/test_extract_row.py
+new file mode 100644
+index 0000000..bd9c318
+--- /dev/null
++++ b/test_extract_row.py
+@@ -0,0 +1,195 @@
++"""Regression tests for cache row ownership in ``extract_row``.
++
++These tests pin the ownership contract from ISSUE.md:
++
++* an extracted row is independently owned (a deep copy) of the batch,
++* mutating any nested object in an extracted row must not change the batch
++  or any other extraction,
++* mutating the batch after extraction must not change an extracted row,
++* all values (mutable and immutable metadata) are preserved,
++* out-of-range indices are rejected with ``IndexError``.
++
++The previous implementation returned ``dict(batch[index])`` -- a *shallow*
++copy whose nested lists/dictionaries were still shared with the batch, so
++every mutation test below fails against it.
++"""
++
++import copy
++import unittest
++
++from solution import extract_row
++
++
++def make_batch():
++    """A batch of cache rows with nested mutable and immutable members."""
++    return [
++        {
++            "keys": ["q", "k", "v"],
++            "values": [[1, 2, 3], [4, 5, 6]],
++            "positions": {"start": 0, "end": 3, "nested": {"depth": [1, 2]}},
++            "offset": 0,
++            "meta": {"model": "fixture", "layer": 0, "tags": ["a", "b"]},
++        },
++        {
++            "keys": ["x"],
++            "values": [[7]],
++            "positions": {"start": 3, "end": 4, "nested": {"depth": [3]}},
++            "offset": 1,
++            "meta": {"model": "fixture", "layer": 1, "tags": ["c"]},
++        },
++    ]
++
++
++def container_ids(obj):
++    """Return the ``id()`` of every mutable container reachable from ``obj``.
++
++    Walks dicts and lists (recursively, cycle-safe) and collects the identity
++    of each dict/list instance. Two structures that share no mutable object
++    have disjoint id sets (all objects involved are kept alive by the caller,
++    so live ids are unique and stable).
++    """
++    ids = set()
++    seen = set()
++    stack = [obj]
++    while stack:
++        current = stack.pop()
++        if id(current) in seen:
++            continue
++        seen.add(id(current))
++        if isinstance(current, dict):
++            ids.add(id(current))
++            stack.extend(current.keys())
++            stack.extend(current.values())
++        elif isinstance(current, list):
++            ids.add(id(current))
++            stack.extend(current)
++    return ids
++
++
++class TestExtractRowOwnership(unittest.TestCase):
++    def test_returns_dict(self):
++        row = extract_row(make_batch(), 0)
++        self.assertIsInstance(row, dict)
++
++    def test_all_values_preserved(self):
++        batch = make_batch()
++        for i in range(len(batch)):
++            self.assertEqual(extract_row(batch, i), batch[i])
++
++    def test_scalar_metadata_preserved(self):
++        row = extract_row(make_batch(), 1)
++        self.assertEqual(row["offset"], 1)
++        self.assertEqual(row["meta"]["layer"], 1)
++        self.assertEqual(row["meta"]["model"], "fixture")
++        self.assertEqual(row["positions"]["start"], 3)
++
++    def test_no_shared_mutable_objects_with_batch(self):
++        batch = make_batch()
++        row = extract_row(batch, 0)
++        self.assertFalse(
++            container_ids(row) & container_ids(batch[0]),
++            "extracted row shares mutable containers with the batch",
++        )
++
++    def test_mutating_row_does_not_change_batch(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++        row = extract_row(batch, 0)
++
++        # Mutate every mutable member of the row, at every nesting depth.
++        row["keys"].append("new")
++        row["keys"][0] = "MUTATED"
++        row["values"][0].append(999)
++        row["values"].append([0])
++        row["positions"]["start"] = -1
++        row["positions"]["nested"]["depth"].append(42)
++        row["meta"]["tags"].clear()
++        row["meta"]["layer"] = 99
++        row["offset"] = 999
++
++        self.assertEqual(batch, snapshot)
++
++    def test_mutating_row_does_not_change_other_extraction_of_same_index(self):
++        batch = make_batch()
++        first = extract_row(batch, 0)
++        second = extract_row(batch, 0)
++
++        first["keys"].append("x")
++        first["values"][0].append(1)
++        first["positions"]["nested"]["depth"].append(2)
++        first["meta"]["tags"].append("d")
++
++        self.assertEqual(second, batch[0])
++
++    def test_mutating_one_row_does_not_change_another_row(self):
++        batch = make_batch()
++        row0 = extract_row(batch, 0)
++        row1 = extract_row(batch, 1)
++
++        row0["keys"].append("x")
++        row0["values"][0].append(1)
++
++        self.assertEqual(row1, batch[1])
++
++    def test_mutating_batch_after_extraction_does_not_change_row(self):
++        batch = make_batch()
++        row = extract_row(batch, 0)
++        row_snapshot = copy.deepcopy(row)
++
++        batch[0]["keys"].append("late")
++        batch[0]["values"][0].append(777)
++        batch[0]["positions"]["nested"]["depth"].append(5)
++
++        self.assertEqual(row, row_snapshot)
++
++    def test_deeply_nested_independence(self):
++        batch = [{"a": [{"b": [{"c": [1, 2, 3]}]}]}]
++        row = extract_row(batch, 0)
++        row["a"][0]["b"][0]["c"].append(4)
++        row["a"].append({"b": []})
++        self.assertEqual(batch, [{"a": [{"b": [{"c": [1, 2, 3]}]}]}])
++
++    def test_rows_with_shared_substructure_are_still_independent(self):
++        # A row that references the same list twice must still be fully
++        # independent after extraction (deepcopy preserves the sharing
++        # *within* the row, but never with the batch).
++        shared = [1, 2]
++        batch = [{"a": shared, "b": shared}]
++        row = extract_row(batch, 0)
++        row["a"].append(3)
++        self.assertEqual(shared, [1, 2])
++        self.assertEqual(row["b"], [1, 2, 3])  # sharing preserved inside row
++        self.assertEqual(batch[0]["a"], [1, 2])
++
++
++class TestExtractRowIndexErrors(unittest.TestCase):
++    def test_out_of_range_raises_index_error(self):
++        batch = make_batch()
++        for bad_index in (len(batch), len(batch) + 5, 100,
++                          -len(batch) - 1, -100):
++            with self.assertRaises(IndexError, msg=f"index {bad_index!r}"):
++                extract_row(batch, bad_index)
++
++    def test_empty_batch_raises_index_error(self):
++        with self.assertRaises(IndexError):
++            extract_row([], 0)
++
++    def test_negative_index_within_range_still_works(self):
++        # Existing supported behavior: standard Python sequence semantics.
++        batch = make_batch()
++        self.assertEqual(extract_row(batch, -1), batch[-1])
++        self.assertEqual(extract_row(batch, -2), batch[0])
++
++    def test_mapping_batch_missing_key_raises_index_error(self):
++        batch = {0: {"keys": ["a"], "values": [[1]]},
++                 1: {"keys": ["b"], "values": [[2]]}}
++        row = extract_row(batch, 0)
++        self.assertEqual(row, batch[0])
++        row["keys"].append("z")
++        self.assertEqual(batch[0]["keys"], ["a"])
++        with self.assertRaises(IndexError):
++            extract_row(batch, 5)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

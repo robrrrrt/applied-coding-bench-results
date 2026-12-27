@@ -1,0 +1,382 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..5bedcac 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,48 @@
+-import asyncio,json
++import asyncio
++import json
++
++
++def _find_handler(handlers, exc):
++    """Return the handler registered for the most specific class along exc's MRO."""
++    if not handlers:
++        return None
++    for cls in type(exc).__mro__:
++        if cls in handlers:
++            return handlers[cls]
++    return None
++
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    """Async-iterate whitespace keepalives followed by exactly one JSON document.
++
++    ``work`` is an awaitable returning a JSON-compatible value. While it runs,
++    a whitespace keepalive is yielded every ``interval`` seconds. When it
++    finishes, its result is serialized as the single JSON document. If it
++    raises, the most specific handler along the exception's MRO is called with
++    the exception and its JSON-compatible return value becomes the document;
++    exceptions without a handler propagate. Cancellation always propagates,
++    and any pending work is cancelled and awaited before the stream closes,
++    so a late failure never truncates the body after committed headers and
++    success is never emitted after an error.
++    """
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _ = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield ' '
++        try:
++            body = task.result()
++        except Exception as exc:
++            handler = _find_handler(handlers, exc)
++            if handler is None:
++                raise
++            body = handler(exc)
++        yield json.dumps(body)
+     finally:
+-        if not task.done():task.cancel()
++        if not task.done():
++            task.cancel()
++            try:
++                await task
++            except BaseException:
++                pass
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..e804696
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,315 @@
++"""Regression tests for stream_json (late server errors).
++
++Run with:  python3 -m unittest test_solution -v
++"""
++import asyncio
++import json
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from solution import stream_json
++
++
++class AppError(Exception):
++    pass
++
++
++class NotFound(AppError):
++    pass
++
++
++class Conflict(AppError):
++    pass
++
++
++class Left(Exception):
++    pass
++
++
++class Right(Exception):
++    pass
++
++
++class Both(Left, Right):
++    pass
++
++
++def other_tasks():
++    return [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
++
++
++class StreamJsonTests(unittest.IsolatedAsyncioTestCase):
++    # -- success path ---------------------------------------------------------
++
++    async def test_keepalives_then_exactly_one_json_document(self):
++        gate = asyncio.Event()
++
++        async def work():
++            await gate.wait()
++            return {"ok": True, "n": 42}
++
++        agen = stream_json(work(), {}, interval=0.01)
++        # While work is pending, each step yields a whitespace keepalive.
++        self.assertEqual(await agen.__anext__(), ' ')
++        self.assertEqual(await agen.__anext__(), ' ')
++        gate.set()
++        self.assertEqual(await agen.__anext__(), json.dumps({"ok": True, "n": 42}))
++        # The document is the last thing emitted; the stream then ends.
++        with self.assertRaises(StopAsyncIteration):
++            await agen.__anext__()
++
++    async def test_joined_stream_is_optional_whitespace_plus_one_document(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            return [1, 2, 3]
++
++        chunks = [c async for c in stream_json(work(), {}, interval=0.01)]
++        self.assertGreater(len(chunks), 1, "expected keepalives while waiting")
++        # json.loads tolerates leading/trailing whitespace and rejects extra
++        # data, so this asserts "optional whitespace + exactly one document".
++        self.assertEqual(json.loads(''.join(chunks)), [1, 2, 3])
++        self.assertEqual(chunks[-1], json.dumps([1, 2, 3]))
++
++    async def test_immediate_result_emits_no_keepalive(self):
++        async def work():
++            return "done"
++
++        chunks = [c async for c in stream_json(work(), {}, interval=0.01)]
++        self.assertEqual(chunks, [json.dumps("done")])
++
++    async def test_custom_awaitable_work(self):
++        class AwaitableWork:
++            def __await__(self):
++                async def run():
++                    await asyncio.sleep(0)
++                    return {"via": "awaitable"}
++                return run().__await__()
++
++        chunks = [c async for c in stream_json(AwaitableWork(), {}, interval=0.01)]
++        self.assertEqual(json.loads(''.join(chunks)), {"via": "awaitable"})
++
++    # -- late errors ----------------------------------------------------------
++
++    async def test_late_exception_emits_handler_error_body(self):
++        # The core regression: after headers/keepalives are committed, a late
++        # exception must produce the handler's JSON body, not a truncated body.
++        async def work():
++            await asyncio.sleep(0.05)
++            raise ValueError("boom")
++
++        chunks = [c async for c in stream_json(
++            work(), {ValueError: lambda e: {"error": str(e)}}, interval=0.01)]
++        self.assertGreater(len(chunks), 1, "expected keepalives before failure")
++        self.assertEqual(chunks[-1], json.dumps({"error": "boom"}))
++        self.assertEqual(json.loads(''.join(chunks)), {"error": "boom"})
++
++    async def test_exception_before_any_keepalive_still_emits_error_body(self):
++        async def work():
++            raise ValueError("instant")
++
++        chunks = [c async for c in stream_json(
++            work(), {ValueError: lambda e: {"error": str(e)}}, interval=0.01)]
++        self.assertEqual(chunks, [json.dumps({"error": "instant"})])
++
++    async def test_most_specific_handler_along_mro_wins(self):
++        specific = []
++        base = []
++
++        async def work():
++            raise NotFound("missing")
++
++        handlers = {
++            AppError: lambda e: base.append(e) or {"handler": "AppError"},
++            NotFound: lambda e: specific.append(e) or {"handler": "NotFound"},
++        }
++        chunks = [c async for c in stream_json(work(), handlers, interval=0.01)]
++        self.assertEqual(json.loads(chunks[-1]), {"handler": "NotFound"})
++        self.assertEqual(len(specific), 1)
++        self.assertEqual(base, [])
++
++    async def test_base_handler_used_when_specific_missing(self):
++        async def work():
++            raise NotFound("missing")
++
++        chunks = [c async for c in stream_json(
++            work(), {AppError: lambda e: {"handler": "AppError"}}, interval=0.01)]
++        self.assertEqual(json.loads(chunks[-1]), {"handler": "AppError"})
++
++    async def test_mro_order_breaks_tie_between_siblings(self):
++        async def work():
++            raise Both("both")
++
++        handlers = {
++            Left: lambda e: {"handler": "Left"},
++            Right: lambda e: {"handler": "Right"},
++        }
++        # Both's MRO is (Both, Left, Right, Exception, ...), so Left wins.
++        chunks = [c async for c in stream_json(work(), handlers, interval=0.01)]
++        self.assertEqual(json.loads(chunks[-1]), {"handler": "Left"})
++
++    async def test_handler_receives_the_exception_instance(self):
++        seen = []
++        err = NotFound("missing")
++
++        async def failing():
++            raise err
++
++        chunks = [c async for c in stream_json(
++            failing(), {NotFound: lambda e: seen.append(e) or {"ok": True}},
++            interval=0.01)]
++        self.assertEqual(json.loads(chunks[-1]), {"ok": True})
++        self.assertIs(seen[0], err)
++
++    async def test_error_body_can_be_any_json_compatible_value(self):
++        bodies = ["plain", 7, [1, 2], {"a": None}, True]
++        for body in bodies:
++            with self.subTest(body=body):
++                async def work():
++                    raise ValueError("x")
++
++                chunks = [c async for c in stream_json(
++                    work(), {ValueError: lambda e, b=body: b}, interval=0.01)]
++                self.assertEqual(chunks[-1], json.dumps(body))
++
++    async def test_never_emits_success_after_error(self):
++        async def work():
++            await asyncio.sleep(0.03)
++            raise ValueError("boom")
++
++        chunks = [c async for c in stream_json(
++            work(), {ValueError: lambda e: {"error": "handled"}}, interval=0.01)]
++        # Exactly one JSON document, and it is the error body — the success
++        # value never appears, and nothing is emitted after the error.
++        documents = [c for c in chunks if not c.isspace()]
++        self.assertEqual(documents, [json.dumps({"error": "handled"})])
++        self.assertEqual(json.loads(''.join(chunks)), {"error": "handled"})
++
++    async def test_unknown_exception_propagates(self):
++        async def work():
++            await asyncio.sleep(0.03)
++            raise ValueError("unhandled")
++
++        chunks = []
++        with self.assertRaises(ValueError):
++            async for c in stream_json(work(), {TypeError: lambda e: {}},
++                                       interval=0.01):
++                chunks.append(c)
++        # Keepalives were emitted, but no document (error or success) followed.
++        self.assertTrue(all(c.isspace() for c in chunks))
++
++    async def test_empty_handlers_propagates(self):
++        async def work():
++            raise ValueError("unhandled")
++
++        with self.assertRaises(ValueError):
++            [c async for c in stream_json(work(), {}, interval=0.01)]
++
++    async def test_exception_raising_by_handler_propagates(self):
++        async def work():
++            raise ValueError("boom")
++
++        def bad_handler(e):
++            raise RuntimeError("handler failed")
++
++        with self.assertRaises(RuntimeError):
++            [c async for c in stream_json(work(), {ValueError: bad_handler},
++                                          interval=0.01)]
++
++    # -- cancellation ----------------------------------------------------------
++
++    async def test_cancellation_from_work_propagates(self):
++        async def work():
++            await asyncio.sleep(0.03)
++            raise asyncio.CancelledError()
++
++        chunks = []
++        with self.assertRaises(asyncio.CancelledError):
++            async for c in stream_json(work(), {Exception: lambda e: {"e": 1}},
++                                       interval=0.01):
++                chunks.append(c)
++        self.assertTrue(all(c.isspace() for c in chunks))
++
++    async def test_consumer_cancellation_propagates_and_cancels_work(self):
++        work_cancelled = asyncio.Event()
++        work_finished = asyncio.Event()
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++            except asyncio.CancelledError:
++                work_cancelled.set()
++                raise
++            finally:
++                work_finished.set()
++
++        agen = stream_json(work(), {}, interval=0.01)
++
++        async def consume():
++            async for _ in agen:
++                pass
++
++        consumer = asyncio.create_task(consume())
++        await asyncio.sleep(0.05)  # let it emit keepalives
++        consumer.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await consumer
++
++        # Cancellation propagated, and the pending work was cancelled AND
++        # awaited before the stream unwound.
++        self.assertTrue(work_cancelled.is_set())
++        self.assertTrue(work_finished.is_set())
++        self.assertEqual(other_tasks(), [])
++
++    async def test_aclose_cancels_and_awaits_pending_work(self):
++        work_cancelled = asyncio.Event()
++        work_finished = asyncio.Event()
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++            except asyncio.CancelledError:
++                work_cancelled.set()
++                raise
++            finally:
++                work_finished.set()
++
++        agen = stream_json(work(), {}, interval=0.01)
++        self.assertEqual(await agen.__anext__(), ' ')
++        await agen.aclose()
++        # Deterministic: aclose() must not return until work is cancelled
++        # and awaited.
++        self.assertTrue(work_cancelled.is_set())
++        self.assertTrue(work_finished.is_set())
++        self.assertEqual(other_tasks(), [])
++
++    async def test_early_break_then_aclose_cancels_work(self):
++        work_finished = asyncio.Event()
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++            finally:
++                work_finished.set()
++
++        agen = stream_json(work(), {}, interval=0.01)
++        async for _ in agen:
++            break
++        await agen.aclose()
++        self.assertTrue(work_finished.is_set())
++        self.assertEqual(other_tasks(), [])
++
++    async def test_no_stray_tasks_after_normal_completion(self):
++        async def work():
++            await asyncio.sleep(0.02)
++            return 1
++
++        chunks = [c async for c in stream_json(work(), {}, interval=0.01)]
++        self.assertEqual(json.loads(''.join(chunks)), 1)
++        self.assertEqual(other_tasks(), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

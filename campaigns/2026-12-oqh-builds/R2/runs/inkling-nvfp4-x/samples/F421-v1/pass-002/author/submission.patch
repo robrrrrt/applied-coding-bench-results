@@ -1,0 +1,276 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..b01a889 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,83 @@
++import struct
+ import zlib
++
++_GZIP_MAGIC = b'\x1f\x8b'
++_GZIP_METHOD_DEFLATE = 8
++_GZIP_HEADER_LEN = 10
++_GZIP_TRAILER_LEN = 8
++
++
++def _parse_header(data, pos):
++    """Return (payload_start, flags) for the member starting at pos.
++
++    Raises ValueError if the header is truncated or invalid.
++    """
++    n = len(data)
++    if n - pos < _GZIP_HEADER_LEN:
++        raise ValueError('truncated gzip header')
++    if data[pos:pos + 2] != _GZIP_MAGIC:
++        raise ValueError('invalid gzip magic')
++    method = data[pos + 2]
++    if method != _GZIP_METHOD_DEFLATE:
++        raise ValueError('unsupported gzip compression method')
++    flags = data[pos + 3]
++    p = pos + _GZIP_HEADER_LEN
++    if flags & 0x04:  # FEXTRA
++        if n - p < 2:
++            raise ValueError('truncated gzip header')
++        xlen = data[p] | (data[p + 1] << 8)
++        p += 2 + xlen
++        if p > n:
++            raise ValueError('truncated gzip header')
++    if flags & 0x08:  # FNAME
++        while p < n and data[p] != 0:
++            p += 1
++        if p >= n:
++            raise ValueError('truncated gzip header')
++        p += 1
++    if flags & 0x10:  # FCOMMENT
++        while p < n and data[p] != 0:
++            p += 1
++        if p >= n:
++            raise ValueError('truncated gzip header')
++        p += 1
++    if flags & 0x02:  # FHCRC
++        if n - p < 2:
++            raise ValueError('truncated gzip header')
++        p += 2
++    if p > n:
++        raise ValueError('truncated gzip header')
++    return p
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    data = b''.join(chunks)
++    n = len(data)
++    out = []
++    pos = 0
++    while True:
++        # Skip zero padding.
++        while pos < n and data[pos] == 0:
++            pos += 1
++        if pos >= n:
++            break
++        payload_start = _parse_header(data, pos)
++        decoder = zlib.decompressobj(-15)
++        try:
++            payload = decoder.decompress(data[payload_start:])
++            payload += decoder.flush()
++        except zlib.error as e:
++            raise ValueError('invalid gzip payload: %s' % e)
++        if not decoder.eof:
++            raise ValueError('truncated gzip payload')
++        rest = decoder.unused_data
++        if len(rest) < _GZIP_TRAILER_LEN:
++            raise ValueError('truncated gzip trailer')
++        crc_stored, isize_stored = struct.unpack('<II', rest[:_GZIP_TRAILER_LEN])
++        if zlib.crc32(payload) & 0xffffffff != crc_stored:
++            raise ValueError('gzip checksum mismatch')
++        if len(payload) & 0xffffffff != isize_stored:
++            raise ValueError('gzip size mismatch')
++        out.append(payload)
++        pos = n - len(rest) + _GZIP_TRAILER_LEN
++    return b''.join(out)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7901be8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,180 @@
++import gzip
++import io
++import struct
++import unittest
++import zlib
++
++from solution import decode_gzip
++
++
++def make_member(data, mtime=0, flags=0, extra=b'', name=b'', comment=b''):
++    """Build a gzip member by hand (no gzip module) so fixtures stay independent."""
++    co = zlib.compressobj(9, zlib.DEFLATED, -15)
++    payload = co.compress(data) + co.flush()
++    crc = zlib.crc32(data) & 0xffffffff
++    header = b'\x1f\x8b\x08' + bytes([flags]) + struct.pack('<I', mtime) + b'\x00\xff'
++    if flags & 0x04:  # FEXTRA
++        header += struct.pack('<H', len(extra)) + extra
++    if flags & 0x08:  # FNAME
++        header += name + b'\x00'
++    if flags & 0x10:  # FCOMMENT
++        header += comment + b'\x00'
++    if flags & 0x02:  # FHCRC
++        header += struct.pack('<H', zlib.crc32(header[2:]) & 0xffff)
++    trailer = struct.pack('<II', crc, len(data) & 0xffffffff)
++    return header + payload + trailer
++
++
++def gzip_bytes(data):
++    """Build a member with the stdlib gzip module (independent fixture)."""
++    buf = io.BytesIO()
++    with gzip.GzipFile(fileobj=buf, mode='wb', mtime=0) as f:
++        f.write(data)
++    return buf.getvalue()
++
++
++class DecodeGzipTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b'')
++        self.assertEqual(decode_gzip([b'']), b'')
++
++    def test_single_member(self):
++        member = make_member(b'hello world')
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_empty_member(self):
++        member = make_member(b'')
++        self.assertEqual(decode_gzip([member]), b'')
++
++    def test_concatenated_members(self):
++        data = make_member(b'hello') + make_member(b'world')
++        self.assertEqual(decode_gzip([data]), b'helloworld')
++
++    def test_empty_member_followed_by_nonempty(self):
++        data = make_member(b'') + make_member(b'world')
++        self.assertEqual(decode_gzip([data]), b'world')
++
++    def test_empty_members_only(self):
++        data = make_member(b'') + make_member(b'')
++        self.assertEqual(decode_gzip([data]), b'')
++
++    def test_stdlib_gzip_member(self):
++        member = gzip_bytes(b'hello world')
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_stdlib_gzip_multiple_members(self):
++        data = gzip_bytes(b'hello') + gzip_bytes(b'world')
++        self.assertEqual(decode_gzip([data]), b'helloworld')
++
++    def test_zero_padding_at_end(self):
++        member = make_member(b'hello world')
++        self.assertEqual(decode_gzip([member + b'\x00' * 16]), b'hello world')
++        self.assertEqual(decode_gzip([member, b'\x00' * 16]), b'hello world')
++
++    def test_zero_padding_only(self):
++        self.assertEqual(decode_gzip([b'\x00' * 8]), b'')
++
++    def test_chunks_split_anywhere(self):
++        member = make_member(b'hello world') + make_member(b'') + make_member(b'test')
++        expected = b'hello worldtest'
++        for cut in range(len(member) + 1):
++            chunks = [member[:cut], member[cut:]]
++            self.assertEqual(decode_gzip(chunks), expected)
++
++    def test_chunks_split_anywhere_stdlib(self):
++        member = gzip_bytes(b'hello world') + gzip_bytes(b'test')
++        expected = b'hello worldtest'
++        for cut in range(len(member) + 1):
++            chunks = [member[:cut], member[cut:]]
++            self.assertEqual(decode_gzip(chunks), expected)
++
++    def test_many_chunks(self):
++        member = make_member(b'hello world')
++        chunks = [member[i:i + 3] for i in range(0, len(member), 3)]
++        self.assertEqual(decode_gzip(chunks), b'hello world')
++
++    def test_corrupt_checksum_rejected(self):
++        member = make_member(b'hello world')
++        bad = member[:-8] + b'\xde\xad\xbe\xef' + member[-4:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_corrupt_size_rejected(self):
++        member = make_member(b'hello world')
++        bad = member[:-4] + struct.pack('<I', 999)
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_truncated_trailer_rejected(self):
++        member = make_member(b'hello world')
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:-4]])
++
++    def test_truncated_payload_rejected(self):
++        member = make_member(b'hello world')
++        # Cut the deflate stream short (keep the trailer intact).
++        payload_len = len(member) - 10 - 8
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:10 + payload_len - 2] + member[-8:]])
++
++    def test_truncated_header_rejected(self):
++        member = make_member(b'hello world')
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:5]])
++
++    def test_truncated_header_mid_extra_rejected(self):
++        member = make_member(b'hello world', flags=0x04, extra=b'\x01\x02\x03\x04')
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:10 + 3]])
++
++    def test_nonzero_trailing_garbage_rejected(self):
++        member = make_member(b'hello world')
++        with self.assertRaises(ValueError):
++            decode_gzip([member + b'\x01'])
++
++    def test_nonzero_trailing_garbage_after_empty_member(self):
++        data = make_member(b'') + b'\x01'
++        with self.assertRaises(ValueError):
++            decode_gzip([data])
++
++    def test_invalid_magic_rejected(self):
++        member = make_member(b'hello world')
++        bad = b'\x00\x00' + member[2:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_unsupported_method_rejected(self):
++        member = make_member(b'hello world')
++        bad = b'\x1f\x8b\x07' + member[3:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_invalid_deflate_payload_rejected(self):
++        member = make_member(b'hello world')
++        bad = member[:10] + b'\xff\xff\xff\xff' + member[-8:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_extra_flag_member(self):
++        member = make_member(b'hello world', flags=0x04, extra=b'\x01\x02\x03\x04')
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_name_flag_member(self):
++        member = make_member(b'hello world', flags=0x08, name=b'test.txt')
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_comment_flag_member(self):
++        member = make_member(b'hello world', flags=0x10, comment=b'a comment')
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_fhcrc_flag_member(self):
++        member = make_member(b'hello world', flags=0x02)
++        self.assertEqual(decode_gzip([member]), b'hello world')
++
++    def test_empty_input_with_chunks_iterable(self):
++        # chunks may be any iterable of bytes-like objects.
++        self.assertEqual(decode_gzip(iter([b'', b''])), b'')
++
++
++if __name__ == '__main__':
++    unittest.main()

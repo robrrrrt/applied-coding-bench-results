@@ -1,0 +1,168 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..b22c1e0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,18 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++set(GENERATED_STAMP "${GEN_DIR}/stamp")
++set(GENERATED_VALUE_H "${GEN_DIR}/value.h")
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GENERATED_STAMP}" "${GENERATED_VALUE_H}"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS "${GENERATED_STAMP}" "${GENERATED_VALUE_H}")
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++enable_testing()
++add_test(NAME incremental_rebuild
++  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.py")
+diff --git a/tests/test_incremental_rebuild.py b/tests/test_incremental_rebuild.py
+new file mode 100644
+index 0000000..89f98fa
+--- /dev/null
++++ b/tests/test_incremental_rebuild.py
+@@ -0,0 +1,137 @@
++#!/usr/bin/env python3
++"""Regression tests for incremental rebuild of the generated header.
++
++Mirrors the grader flow:
++  1. configure with CMake + Ninja in a fresh build dir
++  2. build, run demo -> prints 42
++  3. delete only generated/value.h
++  4. rebuild -> must regenerate value.h and relink demo
++  5. run demo -> 42
++  6. unchanged rebuild -> must NOT invoke the generator
++
++Also covers deleting only the stamp and deleting both outputs.
++
++Uses only the Python standard library.
++"""
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++
++
++def run(cmd, cwd=None):
++    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
++
++
++def fail(msg):
++    raise AssertionError(msg)
++
++
++def main():
++    for tool in ("cmake", "ninja"):
++        if shutil.which(tool) is None:
++            fail(f"required tool not found on PATH: {tool}")
++
++    with tempfile.TemporaryDirectory(prefix="gen-header-test-") as td:
++        build = Path(td) / "build"
++
++        r = run(["cmake", "-B", str(build), "-G", "Ninja", "-S", str(ROOT)])
++        if r.returncode != 0:
++            fail(f"configure failed:\n{r.stdout}\n{r.stderr}")
++
++        r = run(["cmake", "--build", str(build)])
++        if r.returncode != 0:
++            fail(f"initial build failed:\n{r.stdout}\n{r.stderr}")
++
++        demo = build / "demo"
++        if not demo.exists():
++            fail("demo executable was not built")
++        r = run([str(demo)])
++        if r.returncode != 0 or r.stdout.strip() != "42":
++            fail(f"demo did not print 42: rc={r.returncode} out={r.stdout!r}")
++
++        gen = build / "generated"
++        count_file = gen / "count"
++        stamp = gen / "stamp"
++        value_h = gen / "value.h"
++        for p in (count_file, stamp, value_h):
++            if not p.exists():
++                fail(f"expected generator output missing: {p}")
++
++        def count():
++            return int(count_file.read_text().strip())
++
++        def rebuild():
++            r = run(["cmake", "--build", str(build)])
++            if r.returncode != 0:
++                fail(f"rebuild failed:\n{r.stdout}\n{r.stderr}")
++            return r
++
++        def check_demo():
++            r = run([str(demo)])
++            if r.returncode != 0 or r.stdout.strip() != "42":
++                fail(f"demo did not print 42: rc={r.returncode} out={r.stdout!r}")
++
++        # 1. Delete only value.h -> rebuild must regenerate it.
++        c0 = count()
++        value_h.unlink()
++        r = rebuild()
++        if not value_h.exists():
++            fail("value.h was not regenerated after deletion")
++        if count() != c0 + 1:
++            fail("generator was not invoked after deleting value.h")
++        check_demo()
++
++        # 2. Unchanged rebuild -> must be a no-op (generator not invoked).
++        c1 = count()
++        stamp_mtime = stamp.stat().st_mtime_ns
++        r = rebuild()
++        if "Generating" in r.stdout:
++            fail(f"generator ran on an unchanged build:\n{r.stdout}")
++        if count() != c1:
++            fail("generator ran on an unchanged build (count changed)")
++        if stamp.stat().st_mtime_ns != stamp_mtime:
++            fail("stamp was rewritten on an unchanged build")
++
++        # 3. Delete only the stamp -> rebuild must regenerate both outputs.
++        c2 = count()
++        stamp.unlink()
++        rebuild()
++        if not stamp.exists() or not value_h.exists():
++            fail("outputs were not regenerated after deleting stamp")
++        if count() != c2 + 1:
++            fail("generator was not invoked after deleting stamp")
++        check_demo()
++
++        # 4. Delete both outputs -> rebuild must regenerate both.
++        c3 = count()
++        stamp.unlink()
++        value_h.unlink()
++        rebuild()
++        if not stamp.exists() or not value_h.exists():
++            fail("outputs were not regenerated after deleting both")
++        if count() != c3 + 1:
++            fail("generator was not invoked after deleting both outputs")
++        check_demo()
++
++        # 5. Unchanged again -> still a no-op.
++        c4 = count()
++        r = rebuild()
++        if "Generating" in r.stdout:
++            fail(f"generator ran on an unchanged build:\n{r.stdout}")
++        if count() != c4:
++            fail("generator ran on an unchanged build (count changed)")
++
++    print("All regression tests passed.")
++    return 0
++
++
++if __name__ == "__main__":
++    try:
++        sys.exit(main())
++    except AssertionError as e:
++        print(f"REGRESSION TEST FAILED: {e}", file=sys.stderr)
++        sys.exit(1)

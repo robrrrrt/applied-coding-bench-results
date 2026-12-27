@@ -1,0 +1,163 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..f49d5a1 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,53 @@
+ from collections import OrderedDict
+ from pathlib import Path
++import os
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        # OrderedDict mapping (model, key) -> (path, size), in LRU order
++        self.entries = OrderedDict()
++
++    def _path(self, model, key):
++        return self.root / (model + '-' + key)
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        path = self._path(model, key)
++        old = self.entries.pop(identity, None)
++        tmp = self.root / ('.tmp-%s-%s-%d' % (model, key, os.getpid()))
++        try:
++            tmp.write_bytes(data)
++            os.replace(tmp, path)
++        except Exception:
++            tmp.unlink(missing_ok=True)
++            if old is not None:
++                self.entries[identity] = old
++            return False
++        self.entries[identity] = (path, len(data))
++        self.entries.move_to_end(identity)
++        total = sum(size for _, size in self.entries.values())
++        while total > self.limit:
++            victim_key, (victim_path, victim_size) = self.entries.popitem(last=False)
++            victim_path.unlink(missing_ok=True)
++            total -= victim_size
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        path, _ = entry
++        try:
++            data = path.read_bytes()
++        except FileNotFoundError:
++            self.entries.pop(identity, None)
++            return None
++        self.entries.move_to_end(identity)
++        return data
+diff --git a/test_cache.py b/test_cache.py
+new file mode 100644
+index 0000000..d741747
+--- /dev/null
++++ b/test_cache.py
+@@ -0,0 +1,87 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++def make_cache(limit):
++    tmp = tempfile.TemporaryDirectory()
++    return Cache(Path(tmp.name) / 'cache', limit), tmp
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self.cache, self._tmp = make_cache(10)
++        self.addCleanup(self._tmp.cleanup)
++
++    def test_put_get_roundtrip(self):
++        self.assertTrue(self.cache.put('m', 'k', b'hello'))
++        self.assertEqual(self.cache.get('m', 'k'), b'hello')
++
++    def test_get_missing_returns_none(self):
++        self.assertIsNone(self.cache.get('m', 'nope'))
++
++    def test_oversized_block_rejected_without_changes(self):
++        self.assertTrue(self.cache.put('m', 'k', b'12345'))
++        self.assertFalse(self.cache.put('m', 'big', b'x' * 11))
++        self.assertEqual(self.cache.get('m', 'k'), b'12345')
++        self.assertIsNone(self.cache.get('m', 'big'))
++
++    def test_oversized_block_rejected_leaves_no_file(self):
++        self.assertFalse(self.cache.put('m', 'big', b'x' * 11))
++        self.assertEqual(list(self.cache.root.iterdir()), [])
++
++    def test_eviction_is_global_lru_across_models(self):
++        # limit 10; A=6 bytes, B=6 bytes -> total 12, so one eviction
++        self.assertTrue(self.cache.put('a', 'k', b'1' * 6))
++        self.assertTrue(self.cache.put('b', 'k', b'2' * 6))
++        # After B is written, total = 12 > 10 -> A (LRU) must be evicted
++        self.assertIsNone(self.cache.get('a', 'k'))
++        self.assertEqual(self.cache.get('b', 'k'), b'2' * 6)
++
++    def test_get_refreshes_recency(self):
++        self.assertTrue(self.cache.put('a', 'k', b'1' * 4))
++        self.assertTrue(self.cache.put('b', 'k', b'2' * 4))
++        self.assertEqual(self.cache.get('a', 'k'), b'1' * 4)  # refresh A
++        self.assertTrue(self.cache.put('c', 'k', b'3' * 4))
++        # B is now the LRU; it must be evicted, not A
++        self.assertEqual(self.cache.get('a', 'k'), b'1' * 4)
++        self.assertIsNone(self.cache.get('b', 'k'))
++        self.assertEqual(self.cache.get('c', 'k'), b'3' * 4)
++
++    def test_replace_counts_only_new_bytes(self):
++        self.assertTrue(self.cache.put('a', 'k', b'1' * 9))
++        self.assertTrue(self.cache.put('b', 'k', b'2' * 9))  # total 18 -> evicts LRU (a)
++        self.assertIsNone(self.cache.get('a', 'k'))
++        self.assertTrue(self.cache.put('b', 'k', b'2' * 3))  # replace, total 3
++        self.assertEqual(self.cache.get('b', 'k'), b'2' * 3)
++        # Now room for 7 more bytes; a 7-byte block fits without eviction
++        self.assertTrue(self.cache.put('c', 'k', b'3' * 7))
++        self.assertEqual(self.cache.get('b', 'k'), b'2' * 3)
++        self.assertEqual(self.cache.get('c', 'k'), b'3' * 7)
++
++    def test_evicted_files_removed_from_disk(self):
++        self.assertTrue(self.cache.put('a', 'k', b'1' * 6))
++        self.assertTrue(self.cache.put('b', 'k', b'2' * 6))
++        files = [p.name for p in self.cache.root.iterdir()]
++        self.assertEqual(files, ['b-k'])
++
++    def test_replace_keeps_identity(self):
++        self.assertTrue(self.cache.put('m', 'k', b'old'))
++        self.assertTrue(self.cache.put('m', 'k', b'new-data'))
++        self.assertEqual(self.cache.get('m', 'k'), b'new-data')
++        self.assertEqual(len(list(self.cache.root.iterdir())), 1)
++
++    def test_distinct_models_distinct_keys(self):
++        self.assertTrue(self.cache.put('a', 'k', b'A'))
++        self.assertTrue(self.cache.put('b', 'k', b'B'))
++        self.assertEqual(self.cache.get('a', 'k'), b'A')
++        self.assertEqual(self.cache.get('b', 'k'), b'B')
++
++    def test_accepted_write_returns_true(self):
++        self.assertTrue(self.cache.put('m', 'k', b'x'))
++
++
++if __name__ == '__main__':
++    unittest.main()

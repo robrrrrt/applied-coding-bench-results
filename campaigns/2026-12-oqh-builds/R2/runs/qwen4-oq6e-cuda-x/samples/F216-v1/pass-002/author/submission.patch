@@ -1,0 +1,469 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..74c206f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,108 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++"""Transcription with audio-duration reporting.
++
++``transcription(path, backend)`` runs ``backend(path)`` and pairs the
++resulting transcript with the *audio* duration of the file at ``path``.
++
++The duration is the length of the audio, not the time the backend spent
++running.  The supported input is an uncompressed PCM WAV file; the duration
++is derived from the WAV header (sample rate, channel count, sample width)
++and the number of frames actually stored in the ``data`` chunk::
++
++    frames   = data_bytes / (channels * bytes_per_sample)
++    duration = frames / sample_rate
++
++Because a frame holds one sample per channel, multichannel audio does not
++accumulate extra duration: a stereo file with N frames lasts the same as a
++mono file with N frames.  A WAV with zero frames has duration 0.
++"""
++
++import struct
++
++_RIFF = b"RIFF"
++_WAVE = b"WAVE"
++_FMT = b"fmt "
++_DATA = b"data"
++
++# audio_format, channels, sample_rate, byte_rate, block_align, bits_per_sample
++_FMT_FIELDS = struct.Struct("<HHIIHH")
++
++
++def _wav_duration_seconds(path):
++    """Return the audio duration of the PCM WAV file at *path*, in seconds.
++
++    The duration is ``frames / sample_rate`` where ``frames`` is the number
++    of multi-channel sample frames stored in the ``data`` chunk.  The channel
++    count is divided out, so multichannel audio is not counted as extra
++    duration.  A file with no sample data has duration ``0``.
++    """
++    with open(path, "rb") as wav:
++        header = wav.read(12)
++        if len(header) < 12 or header[:4] != _RIFF or header[8:] != _WAVE:
++            raise ValueError("not a RIFF WAVE file: %r" % (path,))
++
++        wav.seek(0, 2)
++        file_size = wav.tell()
++        wav.seek(12)
++
++        channels = sample_rate = bits_per_sample = None
++        data_size = None
++        data_start = None
++
++        # Walk the RIFF chunks.  Only ``fmt `` and ``data`` matter here; any
++        # other chunk (LIST, fact, ...) is skipped.  Chunk payloads are
++        # word-aligned, so an odd-sized payload is followed by one pad byte.
++        while wav.tell() + 8 <= file_size:
++            chunk_id = wav.read(4)
++            size_bytes = wav.read(4)
++            if len(size_bytes) < 4:
++                break
++            chunk_size = struct.unpack("<I", size_bytes)[0]
++            payload = wav.tell()
++
++            if chunk_id == _FMT and chunk_size >= 16:
++                fmt = wav.read(16)
++                if len(fmt) == 16:
++                    _audio_format, ch, rate, _byte_rate, _align, bits = (
++                        _FMT_FIELDS.unpack(fmt)
++                    )
++                    channels, sample_rate, bits_per_sample = ch, rate, bits
++            elif chunk_id == _DATA and data_start is None:
++                data_size = chunk_size
++                data_start = payload
++
++            # Skip this chunk's payload (and its pad byte, when present).
++            wav.seek(payload + chunk_size)
++            if chunk_size & 1 and wav.tell() < file_size:
++                wav.seek(wav.tell() + 1)
++
++        if channels is None or sample_rate is None or bits_per_sample is None:
++            raise ValueError("WAV file has no usable fmt chunk: %r" % (path,))
++        if data_start is None:
++            return 0.0
++
++        bytes_per_sample = bits_per_sample // 8
++        if channels < 1 or bytes_per_sample < 1:
++            raise ValueError("WAV file has an invalid format: %r" % (path,))
++
++        # Use the sample bytes that are actually present.  The size declared
++        # in the data chunk header is authoritative when it fits inside the
++        # file, but it can be a placeholder (e.g. 0xFFFFFFFF for streaming
++        # captures) or larger than the file when the file is truncated.
++        available = max(0, file_size - data_start)
++        sample_bytes = min(data_size, available)
++
++        frame_size = channels * bytes_per_sample
++        frames = sample_bytes // frame_size
++        return frames / sample_rate
++
++
++def transcription(path, backend):
++    """Transcribe *path* with *backend* and report the audio duration.
++
++    Returns ``{"text": <transcript>, "duration": <seconds>}``.  The transcript
++    is passed through verbatim -- an empty transcript is preserved -- and the
++    duration is the audio length of the PCM WAV file at *path*, independent of
++    how long the backend took to run.
++    """
++    result = backend(path)
++    return {"text": result["text"], "duration": _wav_duration_seconds(path)}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a6f40a0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,346 @@
++"""Regression tests for :func:`solution.transcription`.
++
++These tests pin down the contract described in ISSUE.md:
++
++* ``duration`` is the *audio* length (frames / sample_rate), not the backend's
++  execution time.
++* The input is uncompressed PCM WAV with arbitrary positive sample rate,
++  channel count and sample width.
++* Multichannel samples are not extra duration.
++* Text is preserved verbatim, including an empty transcript.
++* A zero-frame WAV has duration 0.
++
++Run with::
++
++    python -m unittest test_solution -v
++"""
++
++import os
++import shutil
++import struct
++import tempfile
++import unittest
++import wave
++
++import solution
++
++
++# --------------------------------------------------------------------------- #
++# Helpers for building WAV files
++# --------------------------------------------------------------------------- #
++
++def _chunk(chunk_id, payload):
++    """A RIFF chunk: id + uint32 size + payload (+ a pad byte if odd-sized)."""
++    pad = b"\x00" if len(payload) & 1 else b""
++    return chunk_id + struct.pack("<I", len(payload)) + payload + pad
++
++
++def _fmt_payload(channels, bits_per_sample, framerate):
++    bytes_per_sample = bits_per_sample // 8
++    block_align = channels * bytes_per_sample
++    byte_rate = framerate * block_align
++    # audio_format=1 (PCM), channels, rate, byte_rate, block_align, bits
++    return struct.pack("<HHIIHH", 1, channels, framerate, byte_rate,
++                       block_align, bits_per_sample)
++
++
++def build_wav(channels, bits_per_sample, framerate, sample_bytes, *,
++              data_size=None, chunks_before=(), chunks_after=()):
++    """Hand-build a PCM WAV so every header field can be controlled exactly.
++
++    ``data_size`` overrides the size declared in the ``data`` chunk header
++    (useful for testing truncated files or streaming placeholders); the bytes
++    actually written are always ``sample_bytes``.
++    """
++    declared = len(sample_bytes) if data_size is None else data_size
++    body = _chunk(b"fmt ", _fmt_payload(channels, bits_per_sample, framerate))
++    for chunk_id, payload in chunks_before:
++        body += _chunk(chunk_id, payload)
++    body += b"data" + struct.pack("<I", declared) + sample_bytes
++    if len(sample_bytes) & 1:  # physical pad byte after an odd data payload
++        body += b"\x00"
++    for chunk_id, payload in chunks_after:
++        body += _chunk(chunk_id, payload)
++    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
++
++
++def write_via_wave_module(path, channels, sampwidth, framerate, frames):
++    """Write a standard PCM WAV using the stdlib ``wave`` module."""
++    with wave.open(path, "wb") as w:
++        w.setnchannels(channels)
++        w.setsampwidth(sampwidth)
++        w.setframerate(framerate)
++        w.writeframes(b"\x00" * (frames * channels * sampwidth))
++
++
++class FakeBackend:
++    """Stand-in for a transcription backend.
++
++    Records the paths it was called with and returns a dict shaped like a real
++    backend result.  ``include_total_time=False`` models a backend that does
++    not report execution time at all (the old buggy code would KeyError).
++    """
++
++    def __init__(self, text="", total_time=0.0, include_total_time=True):
++        self.text = text
++        self.total_time = total_time
++        self.include_total_time = include_total_time
++        self.calls = []
++
++    def __call__(self, path):
++        self.calls.append(path)
++        result = {"text": self.text}
++        if self.include_total_time:
++            result["total_time"] = self.total_time
++        return result
++
++
++class WavTestCase(unittest.TestCase):
++    """Base class giving each test a fresh temporary directory."""
++
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp(prefix="wavtest-")
++
++    def tearDown(self):
++        shutil.rmtree(self.tmpdir, ignore_errors=True)
++
++    def write(self, data, name="t.wav"):
++        path = os.path.join(self.tmpdir, name)
++        with open(path, "wb") as f:
++            f.write(data)
++        return path
++
++    def write_wave(self, name="t.wav", **kwargs):
++        path = os.path.join(self.tmpdir, name)
++        write_via_wave_module(path, **kwargs)
++        return path
++
++    def duration_of(self, path, **backend_kwargs):
++        backend = FakeBackend(**backend_kwargs)
++        return solution.transcription(path, backend)["duration"]
++
++
++# --------------------------------------------------------------------------- #
++# Duration: the audio-length formula
++# --------------------------------------------------------------------------- #
++
++class TestDurationFormula(WavTestCase):
++
++    def test_mono_16bit_one_second(self):
++        path = self.write_wave(channels=1, sampwidth=2, framerate=44100,
++                               frames=44100)
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_stereo_duration_is_not_doubled(self):
++        # 44100 frames per channel == 1 second, even though there are 2 channels.
++        path = self.write_wave(channels=2, sampwidth=2, framerate=44100,
++                               frames=44100)
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_six_channel_duration(self):
++        path = self.write_wave(channels=6, sampwidth=2, framerate=48000,
++                               frames=48000)
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_8bit_sample_width(self):
++        path = self.write_wave(channels=1, sampwidth=1, framerate=8000,
++                               frames=8000)
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_24bit_sample_width(self):
++        path = self.write_wave(channels=1, sampwidth=3, framerate=44100,
++                               frames=44100)
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_32bit_stereo_half_second(self):
++        path = self.write_wave(channels=2, sampwidth=4, framerate=48000,
++                               frames=24000)
++        self.assertAlmostEqual(self.duration_of(path), 0.5, places=9)
++
++    def test_arbitrary_sample_rates(self):
++        for rate in (8000, 11025, 22050, 44100, 48000, 96000, 12345, 192000):
++            with self.subTest(rate=rate):
++                path = self.write_wave(name="r%d.wav" % rate, channels=1,
++                                       sampwidth=2, framerate=rate, frames=rate)
++                self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_fractional_duration(self):
++        # 16000 frames at 48000 Hz == 1/3 second.
++        path = self.write_wave(channels=1, sampwidth=2, framerate=48000,
++                               frames=16000)
++        self.assertAlmostEqual(self.duration_of(path), 1.0 / 3.0, places=9)
++
++    def test_handbuilt_matches_frames_over_rate(self):
++        # 4 channels, 24-bit (3 bytes), 22050 Hz, 1000 frames.
++        channels, bits, rate, frames = 4, 24, 22050, 1000
++        sample_bytes = b"\x00" * (frames * channels * (bits // 8))
++        path = self.write(build_wav(channels, bits, rate, sample_bytes))
++        expected = frames / rate
++        self.assertAlmostEqual(self.duration_of(path), expected, places=12)
++
++    def test_duration_is_a_float(self):
++        path = self.write_wave(channels=1, sampwidth=2, framerate=44100,
++                               frames=44100)
++        self.assertIsInstance(self.duration_of(path), float)
++
++
++# --------------------------------------------------------------------------- #
++# Duration: zero frames
++# --------------------------------------------------------------------------- #
++
++class TestZeroFrames(WavTestCase):
++
++    def test_zero_frames_via_wave_module(self):
++        path = self.write_wave(channels=2, sampwidth=2, framerate=44100,
++                               frames=0)
++        self.assertEqual(self.duration_of(path), 0)
++
++    def test_zero_frames_handbuilt(self):
++        path = self.write(build_wav(1, 16, 44100, b""))
++        self.assertEqual(self.duration_of(path), 0)
++
++    def test_zero_frames_is_zero_not_error(self):
++        path = self.write(build_wav(2, 24, 48000, b""))
++        duration = self.duration_of(path)
++        self.assertEqual(duration, 0.0)
++        self.assertIsInstance(duration, float)
++
++
++# --------------------------------------------------------------------------- #
++# Text preservation
++# --------------------------------------------------------------------------- #
++
++class TestTextPreservation(WavTestCase):
++
++    def setUp(self):
++        super().setUp()
++        # A one-second mono WAV used as the audio source for these tests.
++        self.path = self.write_wave(channels=1, sampwidth=2, framerate=44100,
++                                    frames=44100)
++
++    def test_nonempty_text_preserved(self):
++        result = solution.transcription(self.path, FakeBackend(text="hello world"))
++        self.assertEqual(result["text"], "hello world")
++
++    def test_empty_text_preserved(self):
++        result = solution.transcription(self.path, FakeBackend(text=""))
++        self.assertEqual(result["text"], "")
++
++    def test_unicode_text_preserved(self):
++        text = "héllo — 世界 🌍"
++        result = solution.transcription(self.path, FakeBackend(text=text))
++        self.assertEqual(result["text"], text)
++
++    def test_text_and_duration_together(self):
++        result = solution.transcription(self.path, FakeBackend(text="hi"))
++        self.assertEqual(result["text"], "hi")
++        self.assertAlmostEqual(result["duration"], 1.0, places=9)
++
++
++# --------------------------------------------------------------------------- #
++# Backend interaction / the original bug
++# --------------------------------------------------------------------------- #
++
++class TestBackendInteraction(WavTestCase):
++
++    def setUp(self):
++        super().setUp()
++        # Two seconds of audio; the backend will claim a very different time.
++        self.path = self.write_wave(channels=1, sampwidth=2, framerate=44100,
++                                    frames=88200)
++
++    def test_backend_receives_path(self):
++        backend = FakeBackend(text="x")
++        solution.transcription(self.path, backend)
++        self.assertEqual(backend.calls, [self.path])
++
++    def test_duration_ignores_backend_total_time(self):
++        # The bug: duration used to be the backend's execution time.
++        backend = FakeBackend(text="x", total_time=9999.0)
++        result = solution.transcription(self.path, backend)
++        self.assertAlmostEqual(result["duration"], 2.0, places=9)
++        self.assertNotEqual(result["duration"], 9999.0)
++
++    def test_backend_without_total_time_works(self):
++        # Old code did result['total_time'] and would raise KeyError here.
++        backend = FakeBackend(text="x", include_total_time=False)
++        result = solution.transcription(self.path, backend)
++        self.assertEqual(result["text"], "x")
++        self.assertAlmostEqual(result["duration"], 2.0, places=9)
++
++    def test_result_has_exactly_text_and_duration(self):
++        result = solution.transcription(self.path, FakeBackend(text="x"))
++        self.assertEqual(set(result), {"text", "duration"})
++
++
++# --------------------------------------------------------------------------- #
++# WAV structure robustness
++# --------------------------------------------------------------------------- #
++
++class TestWavStructure(WavTestCase):
++
++    def _one_second(self, channels=1, bits=16, rate=44100):
++        frames = rate
++        sample_bytes = b"\x00" * (frames * channels * (bits // 8))
++        return frames, sample_bytes
++
++    def test_fact_chunk_before_data(self):
++        frames, sample_bytes = self._one_second()
++        fact = struct.pack("<I", frames)  # a 'fact' chunk holding the frame count
++        path = self.write(build_wav(1, 16, 44100, sample_bytes,
++                                    chunks_before=[(b"fact", fact)]))
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_odd_sized_chunk_before_data_is_skipped(self):
++        # An odd-sized chunk is followed by a pad byte; the parser must skip
++        # both and still find the data chunk.
++        frames, sample_bytes = self._one_second()
++        path = self.write(build_wav(1, 16, 44100, sample_bytes,
++                                    chunks_before=[(b"note", b"abc")]))
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_trailing_chunk_after_data_is_excluded(self):
++        frames, sample_bytes = self._one_second()
++        path = self.write(build_wav(1, 16, 44100, sample_bytes,
++                                    chunks_after=[(b"LIST", b"junkjunkjunk")]))
++        self.assertAlmostEqual(self.duration_of(path), 1.0, places=9)
++
++    def test_truncated_data_uses_actual_bytes(self):
++        # Header declares more data bytes than the file actually contains.
++        channels, bits, rate = 1, 16, 1000
++        sample_bytes = b"\x00" * 1000  # 500 frames
++        path = self.write(build_wav(channels, bits, rate, sample_bytes,
++                                    data_size=1000 + 500))
++        self.assertAlmostEqual(self.duration_of(path), 500 / rate, places=12)
++
++    def test_streaming_placeholder_uses_actual_bytes(self):
++        # Some capture tools write 0xFFFFFFFF as the data size placeholder.
++        channels, bits, rate = 1, 16, 1000
++        sample_bytes = b"\x00" * 1000  # 500 frames
++        path = self.write(build_wav(channels, bits, rate, sample_bytes,
++                                    data_size=0xFFFFFFFF))
++        self.assertAlmostEqual(self.duration_of(path), 500 / rate, places=12)
++
++
++# --------------------------------------------------------------------------- #
++# Invalid input
++# --------------------------------------------------------------------------- #
++
++class TestInvalidInput(WavTestCase):
++
++    def test_non_wav_raises_value_error(self):
++        path = self.write(b"this is not a RIFF/WAVE file at all")
++        with self.assertRaises(ValueError):
++            self.duration_of(path)
++
++    def test_missing_fmt_chunk_raises_value_error(self):
++        # A RIFF/WAVE file with only a data chunk and no fmt chunk.
++        body = b"data" + struct.pack("<I", 4) + b"\x00\x00\x00\x00"
++        data = b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
++        path = self.write(data)
++        with self.assertRaises(ValueError):
++            self.duration_of(path)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

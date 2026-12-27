@@ -1,0 +1,173 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..826ec28 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,33 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        p = self.root / (model + '-' + key)
++        self.entries.pop(identity, None)
++        p.write_bytes(data)
++        self.entries[identity] = (p, len(data))
++        total = sum(size for _, (_, size) in self.entries.items())
++        while total > self.limit:
++            victim = next(iter(self.entries))
++            path, size = self.entries.pop(victim)
++            path.unlink(missing_ok=True)
++            total -= size
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        return self.entries[identity][0].read_bytes()
+diff --git a/test_cache.py b/test_cache.py
+new file mode 100644
+index 0000000..3eb4ab0
+--- /dev/null
++++ b/test_cache.py
+@@ -0,0 +1,117 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def test_put_get_roundtrip(self):
++        c = Cache(self.root, 100)
++        self.assertTrue(c.put("model", "key", b"hello"))
++        self.assertEqual(c.get("model", "key"), b"hello")
++
++    def test_get_missing_returns_none(self):
++        c = Cache(self.root, 100)
++        self.assertIsNone(c.get("model", "nope"))
++
++    def test_oversized_block_rejected_without_changing_prior_entries(self):
++        c = Cache(self.root, 10)
++        self.assertTrue(c.put("m", "k", b"12345"))
++        self.assertFalse(c.put("m", "k", b"x" * 11))
++        self.assertEqual(c.get("m", "k"), b"12345")
++        self.assertFalse(c.put("m", "big", b"x" * 11))
++        self.assertIsNone(c.get("m", "big"))
++
++    def test_replacement_counts_only_new_bytes(self):
++        c = Cache(self.root, 100)
++        c.put("m", "k", b"x" * 50)
++        c.put("m", "k", b"y" * 40)
++        self.assertEqual(c.get("m", "k"), b"y" * 40)
++        # 40 bytes for k + 60 bytes for other = 100 <= limit, no eviction
++        self.assertTrue(c.put("m", "other", b"z" * 60))
++        self.assertEqual(c.get("m", "k"), b"y" * 40)
++        self.assertEqual(c.get("m", "other"), b"z" * 60)
++
++    def test_global_eviction_across_models(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 60)
++        c.put("b", "k2", b"x" * 60)
++        # total 120 > 100 -> evict globally LRU (a/k1), keep b/k2
++        self.assertIsNone(c.get("a", "k1"))
++        self.assertEqual(c.get("b", "k2"), b"x" * 60)
++
++    def test_get_refreshes_recency(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 50)
++        c.put("b", "k2", b"x" * 50)
++        self.assertEqual(c.get("a", "k1"), b"x" * 50)  # refresh a/k1
++        c.put("c", "k3", b"x" * 50)  # total 150 -> evict LRU = b/k2
++        self.assertEqual(c.get("a", "k1"), b"x" * 50)
++        self.assertIsNone(c.get("b", "k2"))
++        self.assertEqual(c.get("c", "k3"), b"x" * 50)
++
++    def test_evicted_file_removed_from_disk(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 60)
++        c.put("b", "k2", b"x" * 60)
++        self.assertFalse((self.root / "a-k1").exists())
++        self.assertTrue((self.root / "b-k2").exists())
++
++    def test_replacement_refreshes_recency(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 50)
++        c.put("b", "k2", b"x" * 50)
++        c.put("a", "k1", b"y" * 50)  # replace, refreshes a/k1
++        c.put("c", "k3", b"x" * 50)  # total 150 -> evict LRU = b/k2
++        self.assertEqual(c.get("a", "k1"), b"y" * 50)
++        self.assertIsNone(c.get("b", "k2"))
++        self.assertEqual(c.get("c", "k3"), b"x" * 50)
++
++    def test_replacement_overwrites_file(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 50)
++        c.put("a", "k1", b"y" * 10)
++        self.assertEqual(c.get("a", "k1"), b"y" * 10)
++        self.assertEqual((self.root / "a-k1").read_bytes(), b"y" * 10)
++
++    def test_replacement_can_trigger_eviction(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 60)
++        c.put("b", "k2", b"x" * 60)  # evicts a/k1 (LRU)
++        self.assertTrue(c.put("b", "k2", b"y" * 60))
++        self.assertEqual(c.get("b", "k2"), b"y" * 60)
++
++    def test_empty_data_accepted(self):
++        c = Cache(self.root, 0)
++        self.assertTrue(c.put("m", "k", b""))
++        self.assertEqual(c.get("m", "k"), b"")
++
++    def test_rejected_put_does_not_evict_or_modify_others(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 60)
++        c.put("b", "k2", b"x" * 60)  # evicts a/k1
++        self.assertFalse(c.put("a", "k3", b"x" * 101))
++        self.assertEqual(c.get("b", "k2"), b"x" * 60)
++        self.assertIsNone(c.get("a", "k3"))
++
++    def test_multiple_evictions_until_fit(self):
++        c = Cache(self.root, 100)
++        c.put("a", "k1", b"x" * 40)
++        c.put("b", "k2", b"x" * 40)
++        c.put("c", "k3", b"x" * 40)
++        # total 120 -> evict LRU (a/k1), total 80 <= 100
++        self.assertIsNone(c.get("a", "k1"))
++        self.assertEqual(c.get("b", "k2"), b"x" * 40)
++        self.assertEqual(c.get("c", "k3"), b"x" * 40)
++
++
++if __name__ == "__main__":
++    unittest.main()

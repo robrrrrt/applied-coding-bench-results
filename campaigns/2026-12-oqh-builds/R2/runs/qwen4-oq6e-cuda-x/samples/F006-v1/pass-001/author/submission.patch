@@ -1,0 +1,154 @@
+diff --git a/accounting.py b/accounting.py
+index 8094466..0285771 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -25,4 +25,4 @@ class Accounting:
+         self.bodies[pair] = body
+ 
+     def report(self):
+-        return {"total": self.total_deaths, "window": self.total_deaths}
++        return {"total": self.total_deaths, "window": self.total_deaths - self.window_start}
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..571a26d
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "Accounting.report returned {\"total\": self.total_deaths, \"window\": self.total_deaths}, ignoring self.window_start that begin_window sets to the current total. Reproduced: after observe_death('b') then begin_window(), report()['window'] was 1 instead of 0, so the pre-window death leaked into the window count. Fixed by computing window as self.total_deaths - self.window_start; report remains read-only and never resets window_start."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "In Accounting.observe_death, self.observed[pair].append(body) executes for every pair before the replacement-eligibility filter (body != owned_body or body in self.pending), so duplicate notifications are delivered to observers before the pending check can skip them. Reproduced: observing the same owned body twice leaves observed['p'] == ['b', 'b'] and observed['q'] == ['b', 'b'] with total_deaths == 1. Duplicate and unrelated notifications reach observers and only fail to increment total_deaths, as required; observe_death was left unchanged."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index d077dd8..2b8d472 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,6 +1,120 @@
+ import unittest
+ from accounting import Accounting
+ 
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+-        a=Accounting({"p":"b"}); a.observe_death("b"); self.assertEqual(a.report()["total"],1)
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        self.assertEqual(a.report()["total"], 1)
++
++
++class WindowTests(unittest.TestCase):
++    def test_window_excludes_deaths_before_begin_window(self):
++        # Regression for claim A: deaths that happened before begin_window
++        # must not appear in the window count.
++        a = Accounting({"p": "b"})
++        a.observe_death("b")  # lifetime death, pre-window
++        a.begin_window()
++        rep = a.report()
++        self.assertEqual(rep["total"], 1)
++        self.assertEqual(rep["window"], 0)
++
++    def test_window_counts_deaths_after_begin_window(self):
++        a = Accounting({"p": "b", "q": "c"})
++        a.observe_death("b")  # pre-window
++        a.begin_window()
++        a.observe_death("c")  # in-window
++        rep = a.report()
++        self.assertEqual(rep["total"], 2)
++        self.assertEqual(rep["window"], 1)
++
++    def test_window_starts_at_zero_before_begin_window(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        rep = a.report()
++        self.assertEqual(rep["total"], 1)
++        self.assertEqual(rep["window"], 1)  # window_start == 0
++
++    def test_begin_window_rebases_at_current_total(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        a.begin_window()
++        a.begin_window()  # rebase again at the same total
++        self.assertEqual(a.report()["window"], 0)
++
++    def test_report_is_read_only(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        a.begin_window()
++        a.observe_death("b")  # duplicate, must not increment
++        first = a.report()
++        second = a.report()
++        self.assertEqual(first, second)
++        self.assertEqual(first, {"total": 1, "window": 0})
++        self.assertEqual(a.window_start, 1)  # report must not reset the window
++        self.assertEqual(a.total_deaths, 1)
++
++
++class ObserverTests(unittest.TestCase):
++    def test_duplicate_reaches_observers_without_incrementing(self):
++        # Regression for claim B: duplicates must still reach every pair's
++        # observer; they only fail to increase total_deaths.
++        a = Accounting({"p": "b", "q": "c"})
++        a.observe_death("b")
++        a.observe_death("b")  # duplicate
++        self.assertEqual(a.observed["p"], ["b", "b"])
++        self.assertEqual(a.observed["q"], ["b", "b"])
++        self.assertEqual(a.total_deaths, 1)
++
++    def test_unrelated_notification_reaches_observers_without_incrementing(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("zzz")  # owned by no pair
++        self.assertEqual(a.observed["p"], ["zzz"])
++        self.assertEqual(a.total_deaths, 0)
++
++    def test_closing_ignores_notifications_entirely(self):
++        a = Accounting({"p": "b"})
++        a.closing = True
++        a.observe_death("b")
++        self.assertEqual(a.observed["p"], [])
++        self.assertEqual(a.total_deaths, 0)
++        self.assertEqual(a.pending, set())
++
++
++class ReplaceTests(unittest.TestCase):
++    def test_replace_clears_old_pending_and_installs_new_body(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")  # b dies -> pending
++        self.assertIn("b", a.pending)
++        a.replace("p", "c")
++        self.assertNotIn("b", a.pending)
++        self.assertEqual(a.bodies["p"], "c")
++        self.assertEqual(a.total_deaths, 1)  # lifetime count preserved
++
++    def test_new_body_after_replace_can_die_and_increment(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        a.replace("p", "c")
++        a.observe_death("c")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.report()["total"], 2)
++
++    def test_old_body_after_replace_is_not_owned_and_not_counted(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        a.replace("p", "c")
++        a.observe_death("b")  # stale notification for the replaced body
++        self.assertEqual(a.observed["p"], ["b", "b"])
++        self.assertEqual(a.total_deaths, 1)
++
++    def test_body_replaced_before_dying_does_not_increment(self):
++        a = Accounting({"p": "b"})
++        a.replace("p", "c")  # b never died
++        a.observe_death("b")  # no longer owned
++        self.assertEqual(a.total_deaths, 0)
++        self.assertEqual(a.observed["p"], ["b"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

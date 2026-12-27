@@ -1,0 +1,242 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..f4dd36d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,19 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    # The caller's explicit trust_remote_code is forwarded unchanged, for both
++    # ordinary and streaming refinement. The factory is an injected boundary:
++    # it is called exactly once and never executes actual remote code.
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++
++    # Encode and decode with that single tokenizer instance. A tokenizer may
++    # map one token to several Unicode characters, so decode the whole token
++    # list to obtain the normalized text.
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++
++    if stream:
++        # Streaming refinement yields one decoded chunk per token. Each chunk
++        # may itself be several Unicode characters; concatenating every chunk
++        # reproduces exactly the same normalized text as the ordinary call.
++        return iter([tokenizer.decode([token]) for token in tokens])
++
++    return normalized
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..fc922a5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,205 @@
++"""Regression tests for refine().
++
++Covers the contract from ISSUE.md:
++  - trust_remote_code is forwarded unchanged for ordinary AND streaming calls.
++  - Ordinary calls return the normalized text.
++  - Streaming calls return an iterator whose concatenated strings equal the
++    same normalized text.
++  - The tokenizer is loaded exactly once via the injected factory boundary
++    (no actual remote code is executed).
++  - A tokenizer may map one token to several Unicode characters.
++
++Only stdlib is used (unittest).
++"""
++
++import unittest
++
++from solution import refine
++
++
++class FakeTokenizer:
++    """Injected-boundary tokenizer. encode maps text -> tokens; decode maps
++    tokens -> text. Supports multi-character token mappings."""
++
++    def __init__(self, mapping=None):
++        # mapping: token -> decoded string. Defaults to identity-ish mapping.
++        self.mapping = mapping or {}
++        self.encode_calls = []
++        self.decode_calls = []
++
++    def encode(self, text):
++        self.encode_calls.append(text)
++        # Split text into tokens using the mapping keys; fall back to whole text.
++        if self.mapping:
++            tokens = []
++            remaining = text
++            # Greedily match the longest token key at the front.
++            keys = sorted(self.mapping.keys(), key=len, reverse=True)
++            while remaining:
++                matched = False
++                for key in keys:
++                    if remaining.startswith(key):
++                        tokens.append(key)
++                        remaining = remaining[len(key):]
++                        matched = True
++                        break
++                if not matched:
++                    # Consume one character as its own token.
++                    tokens.append(remaining[0])
++                    remaining = remaining[1:]
++            return tokens
++        return [text]
++
++    def decode(self, tokens):
++        self.decode_calls.append(list(tokens))
++        if self.mapping:
++            return "".join(self.mapping.get(t, t) for t in tokens)
++        return "".join(tokens)
++
++
++class RecordingFactory:
++    """Injected factory boundary. Records every call; never executes remote code."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code=False):
++        self.calls.append({"model": model, "trust_remote_code": trust_remote_code})
++        return self.tokenizer
++
++
++class TestTrustRemoteCodeForwarding(unittest.TestCase):
++    """trust_remote_code must be forwarded unchanged for both modes."""
++
++    def test_ordinary_forwards_true(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", True, factory, stream=False)
++        self.assertEqual(len(factory.calls), 1)
++        self.assertIs(factory.calls[0]["trust_remote_code"], True)
++
++    def test_ordinary_forwards_false(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", False, factory, stream=False)
++        self.assertEqual(len(factory.calls), 1)
++        self.assertIs(factory.calls[0]["trust_remote_code"], False)
++
++    def test_stream_forwards_true(self):
++        # Regression: the buggy code overrode trust_remote_code to False when
++        # stream=True. This must NOT happen.
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", True, factory, stream=True)
++        self.assertEqual(len(factory.calls), 1)
++        self.assertIs(factory.calls[0]["trust_remote_code"], True)
++
++    def test_stream_forwards_false(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", False, factory, stream=True)
++        self.assertEqual(len(factory.calls), 1)
++        self.assertIs(factory.calls[0]["trust_remote_code"], False)
++
++    def test_model_forwarded(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", True, factory, stream=True)
++        self.assertEqual(factory.calls[0]["model"], "model-x")
++
++
++class TestOrdinaryRefinement(unittest.TestCase):
++    """Ordinary calls return the normalized text."""
++
++    def test_returns_normalized_text(self):
++        tokenizer = FakeTokenizer({"café": "cafe"})
++        factory = RecordingFactory(tokenizer)
++        result = refine("model-x", "café", False, factory, stream=False)
++        self.assertEqual(result, "cafe")
++
++    def test_returns_normalized_when_no_mapping(self):
++        tokenizer = FakeTokenizer()
++        factory = RecordingFactory(tokenizer)
++        result = refine("model-x", "hello", False, factory, stream=False)
++        self.assertEqual(result, "hello")
++
++    def test_ordinary_is_not_an_iterator(self):
++        tokenizer = FakeTokenizer()
++        factory = RecordingFactory(tokenizer)
++        result = refine("model-x", "hello", False, factory, stream=False)
++        self.assertIsInstance(result, str)
++
++
++class TestStreamingRefinement(unittest.TestCase):
++    """Streaming calls return an iterator whose concatenated strings equal the
++    same normalized text."""
++
++    def test_stream_concatenation_equals_ordinary(self):
++        tokenizer = FakeTokenizer({"café": "cafe", " ": " "})
++        factory = RecordingFactory(tokenizer)
++        ordinary = refine("model-x", "café x", False, factory, stream=False)
++        stream = refine("model-x", "café x", False, factory, stream=True)
++        self.assertIsInstance(stream, __import__("collections").abc.Iterator)
++        self.assertEqual("".join(stream), ordinary)
++
++    def test_stream_is_iterator(self):
++        tokenizer = FakeTokenizer()
++        factory = RecordingFactory(tokenizer)
++        stream = refine("model-x", "hello", False, factory, stream=True)
++        self.assertIsInstance(stream, __import__("collections").abc.Iterator)
++
++    def test_stream_chunks_preserve_multi_character_token(self):
++        # Regression: a token mapping to several Unicode characters must be
++        # yielded as one chunk, not split into individual characters.
++        tokenizer = FakeTokenizer({"café": "café"})  # token -> 5 code points
++        factory = RecordingFactory(tokenizer)
++        stream = list(refine("model-x", "café", False, factory, stream=True))
++        # One token -> one chunk, even though it maps to several characters.
++        self.assertEqual(stream, ["café"])
++        self.assertEqual("".join(stream), "café")
++
++    def test_stream_concatenation_with_multi_character_mapping(self):
++        tokenizer = FakeTokenizer({"café": "cafe", " ": " "})
++        factory = RecordingFactory(tokenizer)
++        ordinary = refine("model-x", "café x", False, factory, stream=False)
++        stream = list(refine("model-x", "café x", False, factory, stream=True))
++        self.assertEqual("".join(stream), ordinary)
++
++
++class TestSingleLoad(unittest.TestCase):
++    """The tokenizer is loaded exactly once; factory is called once."""
++
++    def test_factory_called_once_ordinary(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", False, factory, stream=False)
++        self.assertEqual(len(factory.calls), 1)
++
++    def test_factory_called_once_stream(self):
++        factory = RecordingFactory(FakeTokenizer())
++        refine("model-x", "hello", False, factory, stream=True)
++        self.assertEqual(len(factory.calls), 1)
++
++    def test_encode_decode_called_once(self):
++        tokenizer = FakeTokenizer({"café": "cafe"})
++        factory = RecordingFactory(tokenizer)
++        refine("model-x", "café", False, factory, stream=False)
++        self.assertEqual(len(tokenizer.encode_calls), 1)
++        self.assertEqual(len(tokenizer.decode_calls), 1)
++
++
++class TestInjectedBoundary(unittest.TestCase):
++    """factory is an injected boundary; no actual remote code is executed."""
++
++    def test_factory_is_callable_injected(self):
++        # The factory is a plain callable injected by the caller; refine must
++        # not attempt to import or execute any remote module.
++        calls = []
++
++        def factory(model, trust_remote_code=False):
++            calls.append((model, trust_remote_code))
++            return FakeTokenizer()
++
++        result = refine("model-x", "hello", True, factory, stream=True)
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0], ("model-x", True))
++        self.assertEqual("".join(result), "hello")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

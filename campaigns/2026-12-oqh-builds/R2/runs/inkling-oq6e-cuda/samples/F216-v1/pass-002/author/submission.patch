@@ -1,0 +1,200 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..e6640e8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,60 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++import struct
++
++
++def _read_wav_frames(path):
++    """Return (frame_count, sample_rate) for an uncompressed PCM WAV file."""
++    with open(path, 'rb') as f:
++        data = f.read()
++
++    if len(data) < 12 or data[:4] != b'RIFF' or data[8:12] != b'WAVE':
++        raise ValueError('not a RIFF/WAVE file: %s' % path)
++
++    fmt = None
++    data_size = None
++    offset = 12
++    while offset + 8 <= len(data):
++        chunk_id = data[offset:offset + 4]
++        (chunk_size,) = struct.unpack('<I', data[offset + 4:offset + 8])
++        body_start = offset + 8
++        body_end = body_start + chunk_size
++        if body_end > len(data):
++            body_end = len(data)
++        if chunk_id == b'fmt ':
++            if chunk_size < 16:
++                raise ValueError('fmt chunk too small')
++            audio_format, channels, sample_rate, _byte_rate, block_align, bits_per_sample = struct.unpack(
++                '<HHIIHH', data[body_start:body_start + 16])
++            if audio_format == 0xFFFE and chunk_size >= 40:
++                # WAVE_FORMAT_EXTENSIBLE: subformat GUID's first 2 bytes are the real format
++                (sub_format,) = struct.unpack('<H', data[body_start + 24:body_start + 26])
++                audio_format = sub_format
++            if audio_format != 1:
++                raise ValueError('unsupported WAV format: %d (only PCM is supported)' % audio_format)
++            if channels <= 0:
++                raise ValueError('channel count must be positive')
++            if sample_rate <= 0:
++                raise ValueError('sample rate must be positive')
++            if block_align <= 0:
++                if bits_per_sample <= 0:
++                    raise ValueError('unsupported bits per sample: %d' % bits_per_sample)
++                block_align = (bits_per_sample * channels + 7) // 8
++            fmt = (channels, sample_rate, block_align)
++        elif chunk_id == b'data':
++            data_size = body_end - body_start
++        offset = body_start + chunk_size + (chunk_size & 1)
++
++    if fmt is None:
++        raise ValueError('missing fmt chunk')
++    if data_size is None:
++        raise ValueError('missing data chunk')
++
++    _channels, sample_rate, block_align = fmt
++    frame_count = data_size // block_align
++    return frame_count, sample_rate
++
++
++def transcription(path, backend):
++    result = backend(path)
++    frame_count, sample_rate = _read_wav_frames(path)
++    duration = frame_count / sample_rate
++    return {'text': result['text'], 'duration': duration}
+diff --git a/tests/test_solution.py b/tests/test_solution.py
+new file mode 100644
+index 0000000..601494a
+--- /dev/null
++++ b/tests/test_solution.py
+@@ -0,0 +1,126 @@
++import os
++import struct
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from solution import transcription
++
++
++def make_wav(path, frames, sample_rate, channels=1, bits_per_sample=16,
++             audio_format=1, extra_chunks=()):
++    """Write an uncompressed PCM WAV with the given frame count."""
++    byte_rate = sample_rate * channels * (bits_per_sample // 8)
++    block_align = channels * (bits_per_sample // 8)
++    fmt_body = struct.pack('<HHIIHH', audio_format, channels, sample_rate,
++                           byte_rate, block_align, bits_per_sample)
++    data = b'\x00' * (frames * block_align)
++
++    chunks = [(b'fmt ', fmt_body)]
++    for cid, body in extra_chunks:
++        chunks.append((cid, body))
++    chunks.append((b'data', data))
++
++    body = b''
++    for cid, cbody in chunks:
++        body += cid + struct.pack('<I', len(cbody)) + cbody
++        if len(cbody) & 1:
++            body += b'\x00'
++    riff_size = 4 + len(body)
++    with open(path, 'wb') as f:
++        f.write(b'RIFF' + struct.pack('<I', riff_size) + b'WAVE' + body)
++
++
++def backend_with_time(total_time):
++    def backend(path):
++        return {'text': 'hello', 'total_time': total_time}
++    return backend
++
++
++class TranscriptionTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.path = os.path.join(self.tmp.name, 'test.wav')
++
++    def test_duration_is_audio_length_not_backend_time(self):
++        make_wav(self.path, frames=8000, sample_rate=8000)
++        result = transcription(self.path, backend_with_time(999.0))
++        self.assertEqual(result['duration'], 1.0)
++        self.assertEqual(result['text'], 'hello')
++
++    def test_empty_transcript_is_preserved(self):
++        make_wav(self.path, frames=100, sample_rate=100)
++        result = transcription(self.path, lambda p: {'text': '', 'total_time': 5})
++        self.assertEqual(result['text'], '')
++        self.assertEqual(result['duration'], 1.0)
++
++    def test_zero_frame_wav_has_zero_duration(self):
++        make_wav(self.path, frames=0, sample_rate=44100)
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertEqual(result['duration'], 0.0)
++
++    def test_multichannel_counts_frames_not_samples(self):
++        make_wav(self.path, frames=1000, sample_rate=1000, channels=2,
++                 bits_per_sample=16)
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertEqual(result['duration'], 1.0)
++
++    def test_arbitrary_sample_rate(self):
++        make_wav(self.path, frames=12345, sample_rate=44100)
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertAlmostEqual(result['duration'], 12345 / 44100)
++
++    def test_arbitrary_sample_width(self):
++        for bits in (8, 16, 24, 32):
++            make_wav(self.path, frames=100, sample_rate=100,
++                     bits_per_sample=bits)
++            result = transcription(self.path, backend_with_time(0.0))
++            self.assertEqual(result['duration'], 1.0, msg='bits=%d' % bits)
++
++    def test_fractional_duration(self):
++        make_wav(self.path, frames=3, sample_rate=10)
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertAlmostEqual(result['duration'], 0.3)
++
++    def test_extra_chunks_are_ignored(self):
++        make_wav(self.path, frames=50, sample_rate=50,
++                 extra_chunks=[(b'LIST', b'\x00' * 7)])  # odd-sized chunk
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertEqual(result['duration'], 1.0)
++
++    def test_backend_is_called_with_path(self):
++        make_wav(self.path, frames=10, sample_rate=10)
++        seen = []
++        def backend(path):
++            seen.append(path)
++            return {'text': 'x', 'total_time': 0}
++        transcription(self.path, backend)
++        self.assertEqual(seen, [self.path])
++
++    def test_truncated_data_chunk_uses_actual_frames(self):
++        # data chunk claims more bytes than present: only complete frames count
++        make_wav(self.path, frames=10, sample_rate=10)
++        # rewrite with a lying data size
++        with open(self.path, 'rb') as f:
++            data = f.read()
++        # find data chunk and inflate its declared size
++        idx = data.find(b'data')
++        (size,) = struct.unpack('<I', data[idx + 4:idx + 8])
++        data = data[:idx + 4] + struct.pack('<I', size + 100) + data[idx + 8:]
++        with open(self.path, 'wb') as f:
++            f.write(data)
++        result = transcription(self.path, backend_with_time(0.0))
++        self.assertEqual(result['duration'], 1.0)
++
++    def test_invalid_wav_raises(self):
++        with open(self.path, 'wb') as f:
++            f.write(b'not a wav')
++        with self.assertRaises(ValueError):
++            transcription(self.path, backend_with_time(0.0))
++
++
++if __name__ == '__main__':
++    unittest.main()

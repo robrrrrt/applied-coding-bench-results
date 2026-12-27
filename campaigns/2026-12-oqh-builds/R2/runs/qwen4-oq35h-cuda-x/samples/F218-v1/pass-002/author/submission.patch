@@ -1,0 +1,328 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..a43d18b 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,5 @@
+ __pycache__/
+ *.pyc
++
++# test binary (see Makefile)
++test_solution
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..de1a2f5
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,16 @@
++CC     ?= cc
++CFLAGS ?= -std=c11 -O2 -Wall -Wextra
++
++# solution.c is the library's single translation unit; the test links against it
++# as a separate TU rather than #including it, so the test exercises the same
++# symbol the library exports.
++test_solution: test_solution.c solution.c
++	$(CC) $(CFLAGS) -o $@ test_solution.c solution.c
++
++test: test_solution
++	./test_solution
++
++clean:
++	rm -f test_solution
++
++.PHONY: test clean
+\ No newline at end of file
+diff --git a/solution.c b/solution.c
+index afc8d8e..1746aa8 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,5 +1,17 @@
+ #include <stdint.h>
++
++/*
++ * Flat index of element (row, column) in a strided 2-D view.
++ *
++ * The product row * stride is evaluated in 64 bits. Both operands are widened
++ * *before* the multiply: in uint32_t arithmetic the product wraps modulo 2^32
++ * and the damage is done before any widening can happen, so e.g. 65536 * 65536
++ * would come back as 0 rather than 4294967296.
++ *
++ * Precondition: row, stride and column are uint32_t, column < stride, and the
++ * exact result fits in uint64_t.
++ */
+ uint64_t gather_offset(uint32_t row, uint32_t stride, uint32_t column) {
+-    uint32_t base = row * stride;
+-    return base + column;
++    uint64_t base = (uint64_t)row * (uint64_t)stride;
++    return base + (uint64_t)column;
+ }
+diff --git a/test_solution.c b/test_solution.c
+new file mode 100644
+index 0000000..cc4cef9
+--- /dev/null
++++ b/test_solution.c
+@@ -0,0 +1,264 @@
++/*
++ * Regression tests for gather_offset().
++ *
++ * Build and run:  make test
++ *      or:        cc -std=c11 -o test_solution test_solution.c solution.c && ./test_solution
++ *
++ * gather_offset(row, stride, column) is the flat index of element (row, column)
++ * in a strided 2-D view:
++ *
++ *     gather_offset(row, stride, column) == (uint64_t)row * stride + column
++ *
++ * The original implementation computed `uint32_t base = row * stride` and then
++ * widened, so the multiply happened in 32 bits and wrapped modulo 2^32 before
++ * anything could preserve it. Every product of 2^32 or larger came back wrong
++ * while small tensors looked fine, which is why the cases below are split into
++ * "small, always worked" and "large, used to truncate".
++ *
++ * The expected values in test_exact_cases() are hand-computed decimal literals.
++ * They are deliberately not derived from any C arithmetic, so the suite still
++ * catches the bug if the reference below is ever changed along with it.
++ */
++
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++/* Public API under test. Declared here rather than #including solution.c so the
++ * test links against solution.c as a separate translation unit, the same way
++ * the library is built. A changed signature breaks the link, not silently. */
++uint64_t gather_offset(uint32_t row, uint32_t stride, uint32_t column);
++
++/* ------------------------------------------------------------------ harness */
++
++static unsigned g_checks;
++static unsigned g_failures;
++
++static void fail(const char *what, uint32_t row, uint32_t stride,
++                 uint32_t column, uint64_t got, uint64_t want) {
++    g_failures++;
++    printf("FAIL %s: gather_offset(%u, %u, %u)\n"
++           "       got  %llu\n"
++           "       want %llu\n",
++           what, row, stride, column,
++           (unsigned long long)got, (unsigned long long)want);
++}
++
++static void check(const char *what, uint32_t row, uint32_t stride,
++                  uint32_t column, uint64_t want) {
++    uint64_t got = gather_offset(row, stride, column);
++    g_checks++;
++    if (got != want)
++        fail(what, row, stride, column, got, want);
++}
++
++/* ------------------------------------------------------- independent reference
++ *
++ * Where the compiler has a type wider than 64 bits we use it, so the reference
++ * cannot share a wrap-around assumption with the implementation. The uint64_t
++ * fallback is still exact for every uint32_t input: the largest possible
++ * product is (2^32-1)^2 = 18446744065119617025, below UINT64_MAX.
++ */
++#if defined(__SIZEOF_INT128__)
++typedef unsigned __int128 wide_t;
++static uint64_t reference(uint32_t row, uint32_t stride, uint32_t column) {
++    wide_t exact = (wide_t)row * (wide_t)stride + (wide_t)column;
++    return (uint64_t)exact;
++}
++#else
++static uint64_t reference(uint32_t row, uint32_t stride, uint32_t column) {
++    return (uint64_t)row * (uint64_t)stride + (uint64_t)column;
++}
++#endif
++
++/* ------------------------------------------------------------- test cases */
++
++/* Small tensors: correct before the fix and still correct after. Guards
++ * against "fixing" the wide case by breaking the narrow one. */
++static void test_small(void) {
++    check("small/all-zero",        0u,        0u,        0u, 0u);
++    check("small/zero-row",        0u,      100u,       50u, 50u);
++    check("small/unit",            1u,        1u,        0u, 1u);
++    check("small/basic",           3u,        7u,        5u, 26u);
++    check("small/last-column",   10u,       10u,        9u, 109u);
++    check("small/stride-1",   1000000u,      1u,        0u, 1000000u);
++    check("small/row-1",           1u, 2147483648u,     0u, 2147483648u);
++}
++
++/* Products at or above 2^32. Every one of these truncated under the old
++ * uint32_t intermediate; the "was" column is what the buggy code returned. */
++struct wide_case {
++    uint32_t row, stride, column;
++    uint64_t exact;
++    uint64_t was; /* what the truncating implementation returned */
++};
++
++static const struct wide_case g_wide[] = {
++    /* 2^16 * 2^16 == 2^32: wraps to exactly zero. */
++    {  65536u,     65536u,     0u, 4294967296ULL,            0ULL },
++    {  65536u,     65536u,     1u, 4294967297ULL,            1ULL },
++    {  65536u,     65536u, 65535u, 4295032831ULL,        65535ULL },
++    /* 2^17 * 2^17 == 2^34. */
++    { 131072u,    131072u,     0u, 17179869184ULL,           0ULL },
++    /* Largest product representable: (2^32-1)^2. Old code returned 1. */
++    { 4294967295u, 4294967295u, 0u, 18446744065119617025ULL, 1ULL },
++    { 4294967295u,          2u, 1u,         8589934591ULL, 4294967295ULL },
++    { 2147483648u,          2u, 0u,         4294967296ULL,           0ULL },
++    { 2147483648u,          3u, 2u,         6442450946ULL, 2147483650ULL },
++    {    65537u,     65537u,     0u, 4295098369ULL,      131073ULL },
++};
++
++static void test_wide(void) {
++    for (size_t i = 0; i < sizeof g_wide / sizeof g_wide[0]; i++) {
++        const struct wide_case *c = &g_wide[i];
++        char what[64];
++        snprintf(what, sizeof what, "wide/#%zu", i);
++        check(what, c->row, c->stride, c->column, c->exact);
++    }
++}
++
++/* The 2^32 boundary itself. 65535 * 65537 == 2^32 - 1 is the largest product
++ * that fit in uint32_t, so the old code got it right; 65536 * 65536 is the
++ * first that did not. Both must be exact. */
++static void test_boundary_2p32(void) {
++    check("boundary/2^32-1", 65535u, 65537u, 0u, 4294967295ULL);
++    check("boundary/2^32",   65536u, 65536u, 0u, 4294967296ULL);
++    check("boundary/2^32+1", 65536u, 65536u, 1u, 4294967297ULL);
++}
++
++/* Values chosen around the powers of two where a 32-bit intermediate flips. */
++static void test_sweep(void) {
++    static const uint32_t vals[] = {
++        0u, 1u, 2u, 3u, 15u, 16u, 255u, 256u,
++        65535u, 65536u, 65537u, 131072u,
++        2147483647u, 2147483648u, 4294967294u, 4294967295u,
++    };
++    const size_t n = sizeof vals / sizeof vals[0];
++
++    for (size_t i = 0; i < n; i++) {
++        for (size_t j = 0; j < n; j++) {
++            uint32_t row = vals[i], stride = vals[j];
++            /* column < stride is a precondition; skip degenerate strides. */
++            if (stride == 0u)
++                continue;
++            uint32_t column = (stride == 1u) ? 0u : stride - 1u;
++            char what[64];
++            snprintf(what, sizeof what, "sweep/%zu,%zu", i, j);
++            check(what, row, stride, column, reference(row, stride, column));
++            /* column 0 and column 1 bracket the range. */
++            check(what, row, stride, 0u, reference(row, stride, 0u));
++            if (column >= 1u)
++                check(what, row, stride, 1u, reference(row, stride, 1u));
++        }
++    }
++}
++
++/* Deterministic pseudo-random sweep (xorshift64*, fixed seed) so a failure is
++ * reproducible and the suite needs no libc rand() agreement. */
++static void test_random(void) {
++    uint64_t state = 0x243F6A8885A308D3ULL;
++    const unsigned rounds = 200000u;
++
++    for (unsigned k = 0; k < rounds; k++) {
++        state ^= state >> 12;
++        state ^= state << 25;
++        state ^= state >> 27;
++        uint64_t a = state * 0x2545F4914F6CDD1DULL;
++
++        state ^= state >> 12;
++        state ^= state << 25;
++        state ^= state >> 27;
++        uint64_t b = state * 0x2545F4914F6CDD1DULL;
++
++        /* Bias towards large magnitudes: that is where truncation hides. */
++        uint32_t row    = (uint32_t)(a >> (a & 7));
++        uint32_t stride = (uint32_t)(b >> (b & 7)) | 1u; /* avoid stride 0 */
++        uint32_t column = (stride == 1u) ? 0u : (uint32_t)(a >> 32) % stride;
++
++        char what[64];
++        snprintf(what, sizeof what, "random/#%u", k);
++        check(what, row, stride, column, reference(row, stride, column));
++    }
++}
++
++/* Structural properties that must hold for the flat-index mapping. */
++static void test_properties(void) {
++    static const uint32_t rows[]     = {0u, 1u, 65535u, 65536u, 65537u, 4294967295u};
++    static const uint32_t strides[]  = {1u, 2u, 65536u, 65537u, 4294967295u};
++    const size_t nr = sizeof rows / sizeof rows[0];
++    const size_t ns = sizeof strides / sizeof strides[0];
++
++    for (size_t i = 0; i < nr; i++) {
++        for (size_t j = 0; j < ns; j++) {
++            uint32_t row = rows[i], stride = strides[j];
++            uint64_t base = gather_offset(row, stride, 0u);
++
++            /* Advancing one row moves the offset by exactly stride. */
++            if (row < 4294967295u) {
++                uint64_t next = gather_offset(row + 1u, stride, 0u);
++                char what[64];
++                snprintf(what, sizeof what, "prop/row-step/%zu,%zu", i, j);
++                check(what, row + 1u, stride, 0u, base + (uint64_t)stride);
++                /* and the difference is stride, not something wrapped */
++                g_checks++;
++                if (next - base != (uint64_t)stride)
++                    fail(what, row + 1u, stride, 0u, next - base, (uint64_t)stride);
++            }
++
++            /* Within a row the offset is contiguous in column. */
++            for (uint32_t c = 0; c < 64u && c + 1u < stride; c++) {
++                char what[64];
++                snprintf(what, sizeof what, "prop/col-step/%zu,%zu", i, j);
++                g_checks++;
++                if (gather_offset(row, stride, c + 1u) - gather_offset(row, stride, c) != 1u)
++                    fail(what, row, stride, c,
++                         gather_offset(row, stride, c + 1u) - gather_offset(row, stride, c), 1u);
++            }
++        }
++    }
++}
++
++/* The old bug was silent and produced plausible-looking small numbers. Pin the
++ * specific wrong answers so a regression reports the old value, not just a
++ * mismatch. */
++static void test_old_bug_values_are_gone(void) {
++    struct { uint32_t row, stride, column, wrong; } known_bad[] = {
++        { 65536u,    65536u, 0u,            0ULL },
++        { 65537u,    65537u, 0u,       131073ULL },
++        {131072u,   131072u, 0u,            0ULL },
++        {4294967295u, 4294967295u, 0u,      1ULL },
++    };
++    for (size_t i = 0; i < sizeof known_bad / sizeof known_bad[0]; i++) {
++        uint64_t got = gather_offset(known_bad[i].row, known_bad[i].stride,
++                                     known_bad[i].column);
++        g_checks++;
++        if (got == known_bad[i].wrong) {
++            g_failures++;
++            printf("FAIL regression/#%zu: gather_offset(%u, %u, %u) still returns "
++                   "the truncated value %llu\n",
++                   i, known_bad[i].row, known_bad[i].stride, known_bad[i].column,
++                   (unsigned long long)known_bad[i].wrong);
++        }
++    }
++}
++
++int main(void) {
++    printf("gather_offset regression tests\n");
++    printf("-------------------------------\n");
++
++    test_small();
++    test_wide();
++    test_boundary_2p32();
++    test_sweep();
++    test_random();
++    test_properties();
++    test_old_bug_values_are_gone();
++
++    printf("-------------------------------\n");
++    if (g_failures == 0u) {
++        printf("PASS: %u checks\n", g_checks);
++        return 0;
++    }
++    printf("FAIL: %u of %u checks failed\n", g_failures, g_checks);
++    return 1;
++}
+\ No newline at end of file

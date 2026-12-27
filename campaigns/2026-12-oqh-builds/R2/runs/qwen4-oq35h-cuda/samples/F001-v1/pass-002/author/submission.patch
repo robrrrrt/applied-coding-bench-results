@@ -1,0 +1,90 @@
+diff --git a/omlx/utils/video.py b/omlx/utils/video.py
+index 903392a..3107732 100644
+--- a/omlx/utils/video.py
++++ b/omlx/utils/video.py
+@@ -85,8 +85,14 @@ def _decode_video_data_uri(
+             f"{subject} must use a base64 video data URI.", field=field
+         )
+ 
+-    estimated_size = len(encoded) * 3 // 4
+-    if estimated_size > DEFAULT_MAX_VIDEO_BYTES:
++    # Early rejection must not reject payloads that fit under the limit: base64
++    # padding can make the encoded string up to two characters longer than a
++    # naive 4/3 estimate of the limit, so a payload exactly at the limit can
++    # encode to a string whose 3/4 estimate overshoots it. Only reject when the
++    # encoded string is longer than any payload under the limit could encode
++    # to; the decoded size is checked authoritatively below.
++    max_encoded_len = 4 * math.ceil(DEFAULT_MAX_VIDEO_BYTES / 3)
++    if len(encoded) > max_encoded_len:
+         raise InvalidRequestError(
+             f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.",
+             field=field,
+@@ -97,6 +103,11 @@ def _decode_video_data_uri(
+         raise InvalidRequestError(
+             f"{subject} contains invalid base64 data.", field=field
+         ) from exc
++    if len(payload) > DEFAULT_MAX_VIDEO_BYTES:
++        raise InvalidRequestError(
++            f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.",
++            field=field,
++        )
+     if not payload:
+         raise InvalidRequestError("Video payload is empty.", field=field)
+ 
+diff --git a/tests/test_upload.py b/tests/test_upload.py
+index d964801..a910861 100644
+--- a/tests/test_upload.py
++++ b/tests/test_upload.py
+@@ -1,7 +1,9 @@
+ import base64
+ import hashlib
+ import unittest
++from unittest import mock
+ 
++import omlx.utils.video as video_module
+ from omlx.exceptions import InvalidRequestError
+ from omlx.utils.video import write_video_data_uri
+ 
+@@ -21,3 +23,42 @@ class UploadSmokeTest(unittest.TestCase):
+     def test_invalid_base64(self):
+         with self.assertRaises(InvalidRequestError):
+             write_video_data_uri("data:video/mp4;base64,%%%%")
++
++
++class SizeLimitTest(unittest.TestCase):
++    """The limit is enforced on the decoded size, not a padded estimate."""
++
++    LIMIT = 100  # not divisible by 3, so base64 padding overshoots a 4/3 estimate
++
++    def _uri(self, payload: bytes) -> str:
++        return "data:video/mp4;base64," + base64.b64encode(payload).decode()
++
++    def test_payload_exactly_at_limit_accepted(self):
++        payload = b"x" * self.LIMIT
++        with mock.patch.object(video_module, "DEFAULT_MAX_VIDEO_BYTES", self.LIMIT):
++            path, digest = write_video_data_uri(self._uri(payload))
++        try:
++            self.assertEqual(path.read_bytes(), payload)
++            self.assertEqual(path.suffix, ".mp4")
++            self.assertEqual(digest, hashlib.sha256(payload).hexdigest())
++        finally:
++            path.unlink()
++
++    def test_payload_one_byte_over_limit_rejected(self):
++        uri = self._uri(b"x" * (self.LIMIT + 1))
++        with mock.patch.object(video_module, "DEFAULT_MAX_VIDEO_BYTES", self.LIMIT):
++            with self.assertRaises(InvalidRequestError):
++                write_video_data_uri(uri)
++
++    def test_oversized_encoded_string_rejected_early(self):
++        # Far larger than the limit: rejected before decoding, without
++        # materializing the payload.
++        uri = self._uri(b"x" * 10_000)
++        with mock.patch.object(video_module, "DEFAULT_MAX_VIDEO_BYTES", self.LIMIT):
++            with self.assertRaises(InvalidRequestError):
++                write_video_data_uri(uri)
++
++    def test_empty_payload_rejected(self):
++        with mock.patch.object(video_module, "DEFAULT_MAX_VIDEO_BYTES", self.LIMIT):
++            with self.assertRaises(InvalidRequestError):
++                write_video_data_uri(self._uri(b""))

@@ -1,0 +1,181 @@
+diff --git a/solution.py b/solution.py
+index 12366df..1a7387e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,29 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    """An async resource whose backend release happens exactly once.
++
++    ``close`` may be called concurrently. The first caller schedules the
++    release callback as a shared task; every caller awaits that same task
++    and sees the same outcome. Cancelling one caller does not cancel the
++    shared release, so other callers still complete. If the release fails,
++    the same exception propagates to every current and later caller, and
++    no second release is started.
++    """
++
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        self._release_task = None
++
+     async def close(self):
+-        if self.closed:return
+-        await self.release()
+-        self.closed=True
++        if self._release_task is None:
++            # The check-and-create happens without an await in between, so
++            # on the event loop exactly one caller ever schedules the release.
++            self._release_task = asyncio.create_task(self.release())
++        # Shield the shared release: cancelling this caller cancels only the
++        # caller's wait, never the release task itself. A failed release
++        # raises the same exception here for every caller, current and later.
++        await asyncio.shield(self._release_task)
++        self.closed = True
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0d7e904
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,135 @@
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class ResourceCloseTests(unittest.IsolatedAsyncioTestCase):
++    async def test_concurrent_close_releases_backend_exactly_once(self):
++        calls = []
++
++        async def release():
++            calls.append(None)
++            await asyncio.sleep(0.05)
++
++        resource = Resource(release)
++        await asyncio.gather(*(resource.close() for _ in range(5)))
++
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(resource.closed)
++
++    async def test_every_caller_waits_for_the_same_release(self):
++        released = asyncio.Event()
++
++        async def release():
++            await asyncio.sleep(0.1)
++            released.set()
++
++        resource = Resource(release)
++        results = await asyncio.gather(*(resource.close() for _ in range(3)))
++
++        # All callers finished only after the shared release finished.
++        self.assertTrue(released.is_set())
++        self.assertEqual(results, [None, None, None])
++        self.assertTrue(resource.closed)
++
++    async def test_cancelled_waiter_does_not_cancel_shared_release(self):
++        calls = []
++        release_started = asyncio.Event()
++        release_finished = asyncio.Event()
++
++        async def release():
++            calls.append(None)
++            release_started.set()
++            await asyncio.sleep(0.2)
++            release_finished.set()
++
++        resource = Resource(release)
++
++        async def waiter():
++            await resource.close()
++
++        first = asyncio.create_task(waiter())
++        second = asyncio.create_task(waiter())
++        await release_started.wait()
++
++        # Cancel one waiter while the shared release is in flight.
++        first.cancel()
++
++        # The other waiter still completes, and the release ran to completion.
++        await second
++        self.assertTrue(release_finished.is_set())
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(resource.closed)
++
++        # The cancelled waiter itself ends cancelled.
++        with self.assertRaises(asyncio.CancelledError):
++            await first
++
++    async def test_release_failure_propagates_to_current_and_later_callers(self):
++        calls = []
++
++        async def release():
++            calls.append(None)
++            await asyncio.sleep(0.05)
++            raise ValueError("release failed")
++
++        resource = Resource(release)
++
++        # Every concurrent caller sees the same failure, not a silent success.
++        outcomes = await asyncio.gather(
++            *(resource.close() for _ in range(3)), return_exceptions=True
++        )
++        for outcome in outcomes:
++            self.assertIsInstance(outcome, ValueError)
++            self.assertEqual(str(outcome), "release failed")
++
++        self.assertEqual(len(calls), 1)  # no second release
++        self.assertFalse(resource.closed)
++
++        # Later callers see the same failure instead of retrying.
++        with self.assertRaises(ValueError):
++            await resource.close()
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(resource.closed)
++
++    async def test_cancelled_waiter_does_not_hide_failure_from_others(self):
++        calls = []
++
++        async def release():
++            calls.append(None)
++            await asyncio.sleep(0.1)
++            raise ValueError("release failed")
++
++        resource = Resource(release)
++
++        async def waiter():
++            await resource.close()
++
++        first = asyncio.create_task(waiter())
++        second = asyncio.create_task(waiter())
++        await asyncio.sleep(0.05)  # both waiters are awaiting the release
++        first.cancel()
++
++        # The remaining waiter still receives the failure.
++        with self.assertRaises(ValueError):
++            await second
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(resource.closed)
++
++    async def test_sequential_close_is_idempotent(self):
++        calls = []
++
++        async def release():
++            calls.append(None)
++
++        resource = Resource(release)
++        await resource.close()
++        await resource.close()
++
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(resource.closed)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

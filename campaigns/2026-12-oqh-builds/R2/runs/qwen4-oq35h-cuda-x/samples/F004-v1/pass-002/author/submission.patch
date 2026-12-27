@@ -1,0 +1,203 @@
+diff --git a/accounting.py b/accounting.py
+index 8dcc536..98a1c80 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -1,4 +1,13 @@
+-import math
++def _nearest_rank_p95(sorted_samples):
++    """Nearest-rank 95th percentile of an already-sorted sample list.
++
++    The rank is ceil(0.95 * N) with ranks starting at 1. It is computed with
++    integer arithmetic so exact multiples (N == 20 -> rank 19) are not skewed
++    by binary floating point.
++    """
++    n = len(sorted_samples)
++    rank = (95 * n + 99) // 100  # ceil(95 * n / 100)
++    return sorted_samples[rank - 1]
+ 
+ 
+ def distribution(samples):
+@@ -6,11 +15,11 @@ def distribution(samples):
+     samples.sort()
+     if not samples:
+         return {"count": 0, "p95": 0}
+-    return {"count": len(samples), "p95": samples[int((len(samples) - 1) * .95)]}
++    return {"count": len(samples), "p95": _nearest_rank_p95(samples)}
+ 
+ 
+ def summarize(samples, threshold):
+     working = list(samples)
+     result = distribution(working)
+-    result["slow"] = bool(working) and result["p95"] > threshold
++    result["slow"] = result["count"] > 0 and result["p95"] > threshold
+     return result
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..b2cd458
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "distribution() selected the percentile with samples[int((len(samples) - 1) * .95)], which is a 0-based interpolation index, not the nearest rank ceil(0.95 * N) with ranks starting at 1. summarize() delegates entirely to distribution(), so the latency report inherited the wrong rank. The two formulas disagree for most short lists: for N=2 the old code read index 0 (value 10 for [10, 20]) instead of rank 2 (value 20); for N=3 it read index 1 instead of rank 3; for N=19 it read index 17 instead of rank 19. A scan over N=1..199 showed the wrong rank for N in 2..19, 22..39, 42..59, 62..79, 82..99, 102..119, and so on, agreeing only at exact multiples such as N=20, 40 and 100. Fixed by adding _nearest_rank_p95(), which computes rank = (95 * n + 99) // 100 (exact integer ceil of 0.95 * n) and reads sorted_samples[rank - 1]; distribution() now calls it after samples.sort()."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "summarize() not calling sort() directly is correct by design, not a defect. summarize() builds a private copy with working = list(samples) and passes it to distribution(), whose documented contract is to sort that working buffer in place: distribution() executes samples.sort() before it indexes, so the percentile is always read from sorted data. The copy also satisfies the requirement that summarize must not change the caller's samples. Empirically, distribution([5, 1, 3]) leaves the buffer as [1, 3, 5] and summarize([5, 1, 3], 0) leaves the caller's list as [5, 1, 3]. The wrong p95 observed for [5, 1, 3] came from the bad rank index in claim A, not from unsorted input: with the rank fixed, summarize([5, 1, 3], 2) returns 5 (sorted [1, 3, 5], rank 3), whereas an unsorted read would have returned 3. No change was made for B. The SortedRead tests in test_accounting.py guard this behavior, and a mutation that keeps the correct rank but skips the sort is caught by test_percentile_is_read_from_sorted_data, test_result_is_independent_of_input_order and test_distribution_sorts_its_working_buffer_in_place."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index 191e769..c669e3e 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,6 +1,147 @@
++import math
++import random
+ import unittest
++
+ from accounting import summarize, distribution
+ 
++
++def expected_p95(samples):
++    """Independent nearest-rank reference: sort, then rank ceil(0.95 * N)."""
++    ordered = sorted(samples)
++    if not ordered:
++        return 0
++    rank = math.ceil(0.95 * len(ordered))
++    return ordered[rank - 1]
++
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+         self.assertEqual(summarize([1], 1), {"count": 1, "p95": 1, "slow": False})
++
++
++class EmptyInput(unittest.TestCase):
++    def test_empty_returns_zero_count_zero_p95_not_slow(self):
++        self.assertEqual(summarize([], 0), {"count": 0, "p95": 0, "slow": False})
++
++    def test_empty_is_not_slow_even_with_negative_threshold(self):
++        # p95 is 0, so a negative threshold would make "0 > threshold" true;
++        # the empty-input rule must still report slow=False.
++        self.assertEqual(summarize([], -5), {"count": 0, "p95": 0, "slow": False})
++
++    def test_distribution_empty(self):
++        self.assertEqual(distribution([]), {"count": 0, "p95": 0})
++
++
++class NearestRank(unittest.TestCase):
++    def test_rank_is_ceil_of_95_percent_for_short_lists(self):
++        # Regression for review claim A: the old index int((N - 1) * .95) is a
++        # 0-based interpolation index, not the nearest rank.
++        cases = {
++            1: 1,   # ceil(0.95)  = 1  -> last
++            2: 2,   # ceil(1.90)  = 2  -> last
++            3: 3,   # ceil(2.85)  = 3  -> last
++            4: 4,   # ceil(3.80)  = 4  -> last
++            5: 5,   # ceil(4.75)  = 5  -> last
++            10: 10,  # ceil(9.50) = 10 -> last
++            19: 19,  # ceil(18.05)= 19 -> last
++            20: 19,  # ceil(19.00)= 19 -> second-to-last, NOT the max
++            21: 20,  # ceil(19.95)= 20 -> second-to-last
++            40: 38,  # ceil(38.00)= 38
++            41: 39,  # ceil(38.95)= 39
++            100: 95,  # ceil(95.00)= 95
++        }
++        for n, rank in cases.items():
++            with self.subTest(n=n):
++                samples = list(range(1, n + 1))
++                self.assertEqual(summarize(samples, 0)["p95"], rank)
++                self.assertEqual(summarize(samples, 0)["count"], n)
++
++    def test_matches_independent_reference_across_sizes(self):
++        for n in list(range(0, 60)) + [80, 100, 120, 200, 500]:
++            with self.subTest(n=n):
++                samples = list(range(1, n + 1))
++                self.assertEqual(summarize(samples, 0)["p95"], expected_p95(samples))
++
++    def test_matches_reference_on_shuffled_data(self):
++        rng = random.Random(1234)
++        for n in range(1, 60):
++            with self.subTest(n=n):
++                samples = rng.sample(range(1000), n)
++                self.assertEqual(
++                    summarize(list(samples), 0)["p95"], expected_p95(samples)
++                )
++
++    def test_two_samples_picks_larger(self):
++        # N=2 -> rank 2 -> the larger value. Old code returned the smaller.
++        self.assertEqual(summarize([10, 20], 15), {"count": 2, "p95": 20, "slow": True})
++
++
++class SortedRead(unittest.TestCase):
++    """Review claim B: the percentile must come from the sorted buffer."""
++
++    def test_percentile_is_read_from_sorted_data(self):
++        # N=3 -> rank 3 -> 0-based index 2.
++        # sorted   [1, 3, 5] -> 5
++        # unsorted [5, 1, 3] -> 3
++        # A read of unsorted data would yield 3 here.
++        self.assertEqual(summarize([5, 1, 3], 2), {"count": 3, "p95": 5, "slow": True})
++
++    def test_result_is_independent_of_input_order(self):
++        samples = [7, 2, 9, 4, 1, 8, 3, 6, 5, 10]
++        shuffled = samples[:]
++        shuffled.reverse()
++        self.assertEqual(summarize(samples, 0), summarize(shuffled, 0))
++
++    def test_distribution_sorts_its_working_buffer_in_place(self):
++        buffer = [5, 1, 3]
++        result = distribution(buffer)
++        self.assertEqual(buffer, [1, 3, 5])  # contract: sorted in place
++        self.assertEqual(result, {"count": 3, "p95": 5})
++
++    def test_distribution_empty_buffer_stays_empty(self):
++        buffer = []
++        self.assertEqual(distribution(buffer), {"count": 0, "p95": 0})
++        self.assertEqual(buffer, [])
++
++
++class CallerSamplesUnchanged(unittest.TestCase):
++    def test_summarize_does_not_mutate_caller_samples(self):
++        samples = [5, 1, 3, 2]
++        summarize(samples, 0)
++        self.assertEqual(samples, [5, 1, 3, 2])
++
++    def test_summarize_does_not_mutate_caller_samples_when_already_sorted(self):
++        samples = [1, 2, 3]
++        summarize(samples, 0)
++        self.assertEqual(samples, [1, 2, 3])
++
++    def test_repeated_summarize_is_stable(self):
++        samples = [9, 3, 6, 1, 8]
++        first = summarize(samples, 5)
++        second = summarize(samples, 5)
++        self.assertEqual(first, second)
++        self.assertEqual(samples, [9, 3, 6, 1, 8])
++
++
++class SlowFlag(unittest.TestCase):
++    def test_slow_when_p95_strictly_greater_than_threshold(self):
++        self.assertTrue(summarize([10, 20], 19)["slow"])
++
++    def test_not_slow_when_p95_equals_threshold(self):
++        # "strictly greater" -- equality must not be slow.
++        self.assertFalse(summarize([1, 2], 2)["slow"])
++        self.assertFalse(summarize(list(range(1, 101)), 95)["slow"])
++
++    def test_not_slow_when_p95_below_threshold(self):
++        self.assertFalse(summarize([1, 2, 3], 100)["slow"])
++
++    def test_slow_uses_p95_not_max(self):
++        # N=21 -> rank 20 -> p95 is 20 even though the max is 21.
++        samples = list(range(1, 22))
++        self.assertEqual(summarize(samples, 20)["p95"], 20)
++        self.assertFalse(summarize(samples, 20)["slow"])
++        self.assertTrue(summarize(samples, 19)["slow"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

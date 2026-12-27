@@ -1,0 +1,180 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..1021fe9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,42 @@
+-import asyncio,json
++import asyncio
++import json
++
++
++def _find_handler(handlers, exc):
++    """Return the most specific exception handler registered for ``exc``."""
++    if not handlers:
++        return None
++    for cls in type(exc).__mro__:
++        handler = handlers.get(cls) if hasattr(handlers, "get") else None
++        if handler is not None:
++            return handler
++    return None
++
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _pending = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield " "
++        try:
++            result = task.result()
++        except Exception as exc:
++            handler = _find_handler(handlers, exc)
++            if handler is None:
++                raise
++            yield json.dumps(handler(exc))
++            return
++        yield json.dumps(result)
+     finally:
+-        if not task.done():task.cancel()
++        if not task.done():
++            task.cancel()
++            try:
++                await task
++            except asyncio.CancelledError:
++                current = asyncio.current_task()
++                if current is not None and current.cancelling():
++                    raise
++            except Exception:
++                pass
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3c3fe7c
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,120 @@
++import asyncio
++import json
++import unittest
++
++from solution import stream_json
++
++
++class BaseError(Exception):
++    pass
++
++
++class SubError(BaseError):
++    pass
++
++
++class StreamJsonTestCase(unittest.IsolatedAsyncioTestCase):
++    async def _collect(self, agen):
++        chunks = []
++        async for chunk in agen:
++            chunks.append(chunk)
++        return chunks
++
++    async def test_success_yields_keepalives_then_single_json_document(self):
++        async def work():
++            await asyncio.sleep(0.02)
++            return {"value": 42}
++
++        chunks = await self._collect(stream_json(work(), {}, interval=0.01))
++        # Whitespace keepalives are emitted while the work is pending.
++        self.assertGreater(len(chunks), 1)
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk, " ")
++        # Exactly one JSON document: the final chunk.
++        self.assertEqual(json.loads(chunks[-1]), {"value": 42})
++
++    async def test_success_single_chunk_when_work_completes_immediately(self):
++        async def work():
++            return [1, 2, 3]
++
++        chunks = await self._collect(stream_json(work(), {}, interval=0.01))
++        self.assertEqual(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[0]), [1, 2, 3])
++
++    async def test_error_yields_error_body_instead_of_success(self):
++        async def work():
++            await asyncio.sleep(0.02)
++            raise ValueError("boom")
++
++        chunks = await self._collect(
++            stream_json(work(), {ValueError: lambda exc: {"error": "bad"}}, interval=0.01)
++        )
++        # The stream ends with the error document, never a success document.
++        self.assertTrue(len(chunks) >= 1)
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk, " ")
++        self.assertEqual(json.loads(chunks[-1]), {"error": "bad"})
++
++    async def test_error_uses_most_specific_handler(self):
++        async def work():
++            await asyncio.sleep(0.01)
++            raise SubError("boom")
++
++        seen = []
++
++        def sub_handler(exc):
++            seen.append(exc)
++            return {"error": "sub"}
++
++        def base_handler(exc):
++            seen.append(("base", exc))
++            return {"error": "base"}
++
++        chunks = await self._collect(
++            stream_json(work(), {SubError: sub_handler, BaseError: base_handler}, interval=0.01)
++        )
++        self.assertEqual(json.loads(chunks[-1])["error"], "sub")
++        self.assertEqual(len(seen), 1)
++        self.assertIsInstance(seen[0], SubError)
++
++    async def test_error_falls_back_to_base_class_handler(self):
++        async def work():
++            await asyncio.sleep(0.01)
++            raise SubError("boom")
++
++        chunks = await self._collect(
++            stream_json(work(), {BaseError: lambda exc: {"error": "base"}}, interval=0.01)
++        )
++        self.assertEqual(json.loads(chunks[-1])["error"], "base")
++
++    async def test_unknown_exception_propagates(self):
++        async def work():
++            await asyncio.sleep(0.01)
++            raise RuntimeError("no handler registered")
++
++        with self.assertRaises(RuntimeError):
++            await self._collect(stream_json(work(), {}, interval=0.01))
++
++    async def test_cancellation_propagates_and_cancels_pending_work(self):
++        state = {"cancelled": False, "completed": False}
++
++        async def work():
++            try:
++                await asyncio.sleep(10)
++                state["completed"] = True
++            except asyncio.CancelledError:
++                state["cancelled"] = True
++                raise
++
++        agen = stream_json(work(), {}, interval=0.01)
++        consumer = asyncio.create_task(self._collect(agen))
++        await asyncio.sleep(0.05)
++        consumer.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await consumer
++        self.assertTrue(state["cancelled"])
++        self.assertFalse(state["completed"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

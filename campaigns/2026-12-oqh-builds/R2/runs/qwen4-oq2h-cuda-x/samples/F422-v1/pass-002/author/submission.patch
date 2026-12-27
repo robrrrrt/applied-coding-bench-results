@@ -1,0 +1,171 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..1be8427 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,10 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    # Upsert: insert when the id is new, otherwise update the name in place.
++    # INSERT OR REPLACE would delete the existing row on conflict, and the
++    # child table's ON DELETE CASCADE would then wipe every child of that
++    # parent. Updating the row instead preserves its identity and children.
++    connection.execute(
++        'INSERT INTO parent(id, name) VALUES(?, ?) '
++        'ON CONFLICT(id) DO UPDATE SET name = excluded.name',
++        (id, name),
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..99a6cd8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,146 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import save_parent
++
++
++def make_connection(path=':memory:'):
++    connection = sqlite3.connect(path)
++    connection.execute('PRAGMA foreign_keys = ON')
++    connection.execute('CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT)')
++    connection.execute(
++        'CREATE TABLE child(id INTEGER PRIMARY KEY, '
++        'parent_id REFERENCES parent(id) ON DELETE CASCADE, value TEXT)'
++    )
++    return connection
++
++
++class SaveParentTests(unittest.TestCase):
++    def setUp(self):
++        self.connection = make_connection()
++
++    def tearDown(self):
++        self.connection.close()
++
++    def test_creates_new_parent(self):
++        save_parent(self.connection, 1, 'Alice')
++        rows = self.connection.execute(
++            'SELECT id, name FROM parent').fetchall()
++        self.assertEqual(rows, [(1, 'Alice')])
++
++    def test_updates_existing_parent_name(self):
++        save_parent(self.connection, 1, 'Alice')
++        save_parent(self.connection, 1, 'Bob')
++        rows = self.connection.execute(
++            'SELECT id, name FROM parent').fetchall()
++        self.assertEqual(rows, [(1, 'Bob')])
++
++    def test_name_change_preserves_children(self):
++        # Regression: INSERT OR REPLACE deleted the parent row on conflict,
++        # and ON DELETE CASCADE wiped its children.
++        save_parent(self.connection, 1, 'Alice')
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(10, 1, 'a')")
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(11, 1, 'b')")
++
++        save_parent(self.connection, 1, 'Alice II')
++
++        self.assertEqual(
++            self.connection.execute(
++                'SELECT id, value FROM child ORDER BY id').fetchall(),
++            [(10, 'a'), (11, 'b')],
++        )
++        self.assertEqual(
++            self.connection.execute(
++                'SELECT name FROM parent WHERE id = 1').fetchone(),
++            ('Alice II',),
++        )
++
++    def test_repeated_name_updates(self):
++        save_parent(self.connection, 1, 'a')
++        save_parent(self.connection, 1, 'b')
++        save_parent(self.connection, 1, 'c')
++        rows = self.connection.execute(
++            'SELECT id, name FROM parent').fetchall()
++        self.assertEqual(rows, [(1, 'c')])
++
++    def test_update_does_not_affect_other_parents(self):
++        save_parent(self.connection, 1, 'Alice')
++        save_parent(self.connection, 2, 'Bob')
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(10, 1, 'a')")
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(20, 2, 'b')")
++
++        save_parent(self.connection, 1, 'Alicia')
++
++        self.assertEqual(
++            self.connection.execute(
++                'SELECT parent_id, value FROM child ORDER BY id').fetchall(),
++            [(1, 'a'), (2, 'b')],
++        )
++        self.assertEqual(
++            self.connection.execute(
++                'SELECT id, name FROM parent ORDER BY id').fetchall(),
++            [(1, 'Alicia'), (2, 'Bob')],
++        )
++
++    def test_none_id_creates_new_row(self):
++        save_parent(self.connection, None, 'Auto')
++        rows = self.connection.execute(
++            'SELECT name FROM parent').fetchall()
++        self.assertEqual(rows, [('Auto',)])
++
++    def test_returns_none(self):
++        self.assertIsNone(save_parent(self.connection, 1, 'Alice'))
++        self.assertIsNone(save_parent(self.connection, 1, 'Bob'))
++
++    def test_does_not_commit(self):
++        # The caller owns the transaction: the helper must not commit.
++        with tempfile.TemporaryDirectory() as tmp:
++            path = os.path.join(tmp, 'test.db')
++            connection = make_connection(path)
++            try:
++                save_parent(connection, 1, 'Alice')
++
++                other = sqlite3.connect(path)
++                try:
++                    rows = other.execute(
++                        'SELECT COUNT(*) FROM parent').fetchone()
++                    self.assertEqual(rows, (0,))
++                finally:
++                    other.close()
++
++                connection.commit()
++
++                other = sqlite3.connect(path)
++                try:
++                    rows = other.execute(
++                        'SELECT COUNT(*) FROM parent').fetchone()
++                    self.assertEqual(rows, (1,))
++                finally:
++                    other.close()
++            finally:
++                connection.close()
++
++    def test_transaction_left_open_for_caller(self):
++        # If the helper had committed internally, rollback could not undo it.
++        save_parent(self.connection, 1, 'Alice')
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(1, 1, 'x')")
++        self.connection.rollback()
++        self.assertEqual(
++            self.connection.execute('SELECT COUNT(*) FROM parent').fetchone(),
++            (0,),
++        )
++        self.assertEqual(
++            self.connection.execute('SELECT COUNT(*) FROM child').fetchone(),
++            (0,),
++        )
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

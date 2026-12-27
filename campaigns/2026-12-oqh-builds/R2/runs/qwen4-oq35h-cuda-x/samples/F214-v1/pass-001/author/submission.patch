@@ -1,0 +1,162 @@
+diff --git a/solution.py b/solution.py
+index a781184..2989d56 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,43 @@
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Report generation tokens/second for a batch of streaming requests.
++
++    Each request is a mapping with:
++      ``first``    -- time of the first token (prefill output),
++      ``end``      -- completion time,
++      ``timeline`` -- sorted cumulative ``(time, count)`` snapshots.
++
++    The measured window runs from the latest first-token time to the
++    latest completion time on one shared monotonic clock.  Only
++    increments arriving strictly after the window start count: tokens
++    at the boundary belong to prefill, and requests that finished
++    before the window started (earlier scheduler waves) contribute
++    zero.  Returns 0.0 for an empty batch or a zero-duration window.
++    Inputs are never modified.
++    """
++    if not requests:
++        return 0.0
++
++    start = max(r['first'] for r in requests)
++    end = max(r['end'] for r in requests)
++    duration = end - start
++    if duration <= 0:
++        return 0.0
++
++    total = 0
++    for r in requests:
++        timeline = r['timeline']
++        if not timeline:
++            continue
++        # Cumulative count at the last snapshot at or before the window
++        # start; everything after it is generation output.  Because the
++        # timeline is sorted, this prefix ends where the first strictly
++        # later snapshot begins.
++        baseline = 0
++        for t, c in timeline:
++            if t <= start:
++                baseline = c
++            else:
++                break
++        total += timeline[-1][1] - baseline
++
++    return total / duration
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d2d512c
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,103 @@
++"""Regression tests for generation_rate (batch throughput).
++
++The measured window is [max(first), max(end)] on one monotonic clock.
++Only increments arriving strictly after the window start count; tokens
++at the boundary belong to prefill, and requests that finished before the
++window started (earlier scheduler waves) contribute zero.
++"""
++
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++def req(first, end, timeline):
++    return {'first': first, 'end': end, 'timeline': timeline}
++
++
++class GenerationRateTest(unittest.TestCase):
++
++    def test_empty_batch(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_zero_duration_window(self):
++        # First token and completion coincide: zero-duration window -> 0.
++        self.assertEqual(generation_rate([req(5.0, 5.0, [(5.0, 1)])]), 0.0)
++
++    def test_zero_duration_window_with_tokens(self):
++        reqs = [req(2.0, 2.0, [(2.0, 1)]), req(2.0, 2.0, [(2.0, 3)])]
++        self.assertEqual(generation_rate(reqs), 0.0)
++
++    def test_single_request_excludes_boundary_token(self):
++        # Window [0, 10]; the snapshot at t=0 is the boundary -> prefill.
++        r = [req(0.0, 10.0, [(0.0, 1), (2.0, 3), (5.0, 6), (10.0, 10)])]
++        self.assertAlmostEqual(generation_rate(r), 9 / 10)
++
++    def test_boundary_token_belongs_to_prefill(self):
++        # A snapshot exactly at the window start is prefill, not generation.
++        r = [req(0.0, 10.0, [(0.0, 4), (10.0, 10)])]
++        self.assertAlmostEqual(generation_rate(r), 6 / 10)
++
++    def test_earlier_wave_contributes_zero(self):
++        # Wave 1 finishes at t=10; wave 2's first token is at t=10, so the
++        # window is [10, 20] and every wave-1 token is pre-window -> 0.
++        wave1 = req(0.0, 10.0, [(0.0, 1), (5.0, 5), (10.0, 10)])
++        wave2 = req(10.0, 20.0, [(10.0, 1), (15.0, 6), (20.0, 20)])
++        # wave1 -> 0; wave2 -> 20 - 1 = 19; duration 10.
++        self.assertAlmostEqual(generation_rate([wave1, wave2]), 19 / 10)
++
++    def test_wave_finished_before_window_start(self):
++        # Wave 1 completes strictly before the window start.
++        early = req(0.0, 5.0, [(0.0, 1), (5.0, 30)])
++        late = req(10.0, 20.0, [(10.0, 1), (20.0, 11)])
++        # early -> 0; late -> 11 - 1 = 10; duration 10.
++        self.assertAlmostEqual(generation_rate([early, late]), 1.0)
++
++    def test_increment_straddling_window_start_counts_fully(self):
++        # The increment arriving at t=20 is after the window start even
++        # though it began before it; only the boundary snapshot is prefill.
++        a = req(0.0, 20.0, [(0.0, 1), (20.0, 10)])
++        b = req(10.0, 20.0, [(10.0, 1), (20.0, 3)])
++        # a -> 10 - 1 = 9; b -> 3 - 1 = 2; duration 10.
++        self.assertAlmostEqual(generation_rate([a, b]), 11 / 10)
++
++    def test_empty_timeline_contributes_zero(self):
++        a = req(0.0, 10.0, [])
++        b = req(0.0, 10.0, [(0.0, 1), (10.0, 5)])
++        self.assertAlmostEqual(generation_rate([a, b]), 4 / 10)
++
++    def test_window_uses_latest_first_and_latest_end(self):
++        # Window is [max(first), max(end)] = [3, 12], not per-request.
++        a = req(0.0, 8.0, [(0.0, 1), (8.0, 5)])
++        b = req(3.0, 12.0, [(3.0, 1), (12.0, 9)])
++        # a: last snapshot <= 3 is t=0 -> baseline 1; 5 - 1 = 4.
++        # b: baseline 1 at t=3; 9 - 1 = 8. duration 9.
++        self.assertAlmostEqual(generation_rate([a, b]), 12 / 9)
++
++    def test_integer_times(self):
++        r = [req(0, 10, [(0, 1), (10, 10)])]
++        self.assertAlmostEqual(generation_rate(r), 0.9)
++
++    def test_inputs_not_mutated(self):
++        reqs = [req(0.0, 10.0, [(0.0, 1), (5.0, 4), (10.0, 9)]),
++                req(2.0, 12.0, [(2.0, 1), (12.0, 7)])]
++        snapshot = copy.deepcopy(reqs)
++        generation_rate(reqs)
++        self.assertEqual(reqs, snapshot)
++
++    def test_three_waves(self):
++        # Three admitted waves; only the last wave's first token sets the
++        # window start, earlier waves contribute zero.
++        w1 = req(0.0, 4.0, [(0.0, 1), (4.0, 12)])
++        w2 = req(3.0, 9.0, [(3.0, 1), (9.0, 10)])
++        w3 = req(8.0, 16.0, [(8.0, 1), (16.0, 20)])
++        # window [8, 16], duration 8.
++        # w1: all snapshots <= 8 -> 0.
++        # w2: last snapshot <= 8 is t=3 -> baseline 1; 10 - 1 = 9.
++        # w3: baseline 1 at t=8; 20 - 1 = 19.
++        self.assertAlmostEqual(generation_rate([w1, w2, w3]), 28 / 8)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

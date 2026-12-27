@@ -1,0 +1,181 @@
+diff --git a/solution.py b/solution.py
+index 6019100..2a2c1d9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,20 @@
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++# Environment variables that would redirect the child interpreter to the
++# host app's bundled Python installation. They must not be inherited.
++_INHERITED_OVERRIDES = ("PYTHONHOME", "PYTHONPATH")
++
++
++def run_child(interpreter, script, environment):
++    # Copy the mapping so the caller's environment is never mutated, and
++    # drop the two overrides so the child uses its own standard library
++    # and normal import path.
++    env = {k: v for k, v in environment.items() if k not in _INHERITED_OVERRIDES}
++    return subprocess.run(
++        [interpreter, script],
++        env=env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..51efc26
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,146 @@
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import unittest
++from unittest import mock
++
++import solution
++
++
++class RunChildTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.tmpdir = self._tmp.name
++        # Script path deliberately contains spaces.
++        self.script = os.path.join(self.tmpdir, "child script.py")
++
++    def write_script(self, body, name="child script.py"):
++        path = os.path.join(self.tmpdir, name)
++        with open(path, "w", encoding="utf-8") as f:
++            f.write(textwrap.dedent(body))
++        return path
++
++    def test_strips_pythonhome_and_pythonpath(self):
++        script = self.write_script(
++            """
++            import os
++            print("PYTHONHOME" in os.environ)
++            print("PYTHONPATH" in os.environ)
++            """
++        )
++        env = {
++            "PYTHONHOME": "/nonexistent/bundled/python",
++            "PYTHONPATH": "/nonexistent/bundled/site",
++            "PATH": os.environ.get("PATH", ""),
++        }
++        out = solution.run_child(sys.executable, script, env)
++        self.assertEqual(out.split(), ["False", "False"])
++
++    def test_preserves_unrelated_environment_entries(self):
++        script = self.write_script(
++            """
++            import os
++            print(os.environ.get("MY_VAR"))
++            print(os.environ.get("LANG", ""))
++            """
++        )
++        env = {
++            "PYTHONHOME": "/nonexistent/bundled/python",
++            "MY_VAR": "keep-me",
++            "LANG": "C.UTF-8",
++        }
++        out = solution.run_child(sys.executable, script, env)
++        lines = out.splitlines()
++        self.assertEqual(lines[0], "keep-me")
++        self.assertEqual(lines[1], "C.UTF-8")
++
++    def test_does_not_mutate_supplied_mapping(self):
++        script = self.write_script("print('ok')")
++        env = {
++            "PYTHONHOME": "/nonexistent/bundled/python",
++            "PYTHONPATH": "/nonexistent/bundled/site",
++            "MY_VAR": "keep-me",
++        }
++        env_before = dict(env)
++        solution.run_child(sys.executable, script, env)
++        self.assertEqual(env, env_before)
++
++    def test_child_uses_own_stdlib_not_pythonpath(self):
++        # A module planted on the inherited PYTHONPATH must NOT be importable
++        # by the child, proving the child uses its own normal import path.
++        fake_site = os.path.join(self.tmpdir, "fake site-packages")
++        os.mkdir(fake_site)
++        with open(os.path.join(fake_site, "planted_module.py"), "w") as f:
++            f.write("VALUE = 'imported from PYTHONPATH'\n")
++        script = self.write_script(
++            """
++            try:
++                import planted_module
++                print("LEAKED")
++            except ImportError:
++                print("ISOLATED")
++            """
++        )
++        env = {"PYTHONPATH": fake_site}
++        out = solution.run_child(sys.executable, script, env)
++        self.assertEqual(out.strip(), "ISOLATED")
++
++    def test_child_can_import_stdlib(self):
++        script = self.write_script(
++            """
++            import json, sys
++            print(json.dumps({"version": sys.version_info[0]}))
++            """
++        )
++        env = {"PYTHONHOME": "/nonexistent/bundled/python"}
++        out = solution.run_child(sys.executable, script, env)
++        self.assertEqual(json.loads(out)["version"], sys.version_info[0])
++
++    def test_script_path_with_spaces(self):
++        script = self.write_script("print('ran fine')")
++        self.assertIn(" ", script)
++        out = solution.run_child(sys.executable, script, {})
++        self.assertEqual(out.strip(), "ran fine")
++
++    def test_returns_stdout_as_text(self):
++        script = self.write_script("print('hello child')")
++        out = solution.run_child(sys.executable, script, {})
++        self.assertIsInstance(out, str)
++        self.assertEqual(out.strip(), "hello child")
++
++    def test_raises_on_failure(self):
++        script = self.write_script(
++            """
++            import sys
++            sys.exit(3)
++            """
++        )
++        with self.assertRaises(subprocess.CalledProcessError) as ctx:
++            solution.run_child(sys.executable, script, {})
++        self.assertEqual(ctx.exception.returncode, 3)
++
++    def test_timeout_is_bounded_at_ten_seconds(self):
++        script = self.write_script("print('ok')")
++        with mock.patch.object(
++            solution.subprocess, "run", wraps=subprocess.run
++        ) as run_mock:
++            solution.run_child(sys.executable, script, {})
++        self.assertEqual(run_mock.call_args.kwargs["timeout"], 10)
++
++    def test_timeout_expired_propagates(self):
++        script = self.write_script("import time; time.sleep(30)")
++        with mock.patch.object(
++            solution.subprocess,
++            "run",
++            side_effect=subprocess.TimeoutExpired(cmd=[sys.executable, script], timeout=10),
++        ):
++            with self.assertRaises(subprocess.TimeoutExpired):
++                solution.run_child(sys.executable, script, {})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

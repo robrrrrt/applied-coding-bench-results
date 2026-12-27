@@ -1,0 +1,234 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..94b1b76 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ __pycache__/
+ *.pyc
++test_solution
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..277739c
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,13 @@
++CC ?= cc
++CFLAGS ?= -std=c11 -Wall -Wextra -O2
++
++test: test_solution
++	./test_solution
++
++test_solution: test_solution.c solution.c
++	$(CC) $(CFLAGS) -o test_solution test_solution.c solution.c
++
++clean:
++	rm -f test_solution
++
++.PHONY: test clean
+\ No newline at end of file
+diff --git a/solution.c b/solution.c
+index 92685c6..4249979 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,24 @@
+ #include <stdint.h>
++
++/* Convert Mach-style clock ticks to nanoseconds using the supplied
++ * timebase: floor(ticks * numer / denom).
++ *
++ * Precondition: numer and denom are positive 32-bit integers and the
++ * exact result fits in uint64_t. The intermediate product
++ * ticks * numer may exceed 2^64, so it must never be formed directly.
++ *
++ * Instead, split ticks by denom first:
++ *     ticks = q * denom + r,  with 0 <= r < denom
++ * then
++ *     floor(ticks * numer / denom) = q * numer + floor(r * numer / denom)
++ *
++ * Both intermediate products are safe under the precondition:
++ *   q * numer <= floor(ticks * numer / denom) < 2^64
++ *   r * numer < denom * numer < 2^32 * 2^32 = 2^64
++ * so the arithmetic is exact with plain uint64_t, no floating point.
++ */
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
+-}
++    uint64_t q = ticks / denom;
++    uint64_t r = ticks % denom;
++    return q * numer + (r * numer) / denom;
++}
+\ No newline at end of file
+diff --git a/test_solution.c b/test_solution.c
+new file mode 100644
+index 0000000..d42de58
+--- /dev/null
++++ b/test_solution.c
+@@ -0,0 +1,167 @@
++/* Regression tests for ticks_to_ns (see ISSUE.md).
++ *
++ * Build and run:
++ *     cc -std=c11 -Wall -Wextra -O2 -o test_solution test_solution.c solution.c
++ *     ./test_solution
++ * (or simply: make test)
++ *
++ * The tests compare ticks_to_ns() against an independent reference
++ * implementation that forms the full 128-bit product ticks * numer and
++ * divides it bit by bit -- a completely different algorithm from the
++ * divide-then-multiply strategy used by the implementation, so a bug in
++ * either one shows up as a mismatch.
++ */
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++/* ------------------------------------------------------------------ */
++/* Independent reference: exact floor(ticks * numer / denom).          */
++/* Builds the 128-bit product in two 64-bit halves, then does a        */
++/* bit-by-bit long division. No floating point, portable C.            */
++/* Returns UINT64_MAX if the quotient does not fit in uint64_t         */
++/* (a precondition violation; valid inputs never trigger it).          */
++/* ------------------------------------------------------------------ */
++static uint64_t ref_ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
++    /* Product P = ticks * numer < 2^64 * 2^32 = 2^96. */
++    uint64_t t_lo = ticks & 0xFFFFFFFFu;
++    uint64_t t_hi = ticks >> 32;
++    uint64_t a = t_lo * (uint64_t)numer; /* < 2^64 */
++    uint64_t b = t_hi * (uint64_t)numer; /* < 2^64 */
++    /* P = b * 2^32 + a = (b + (a >> 32)) * 2^32 + (a & 0xFFFFFFFF),
++     * and b + (a >> 32) < 2^64 because P < 2^96. */
++    uint64_t m = b + (a >> 32);
++    uint64_t prod_hi = m >> 32;
++    uint64_t prod_lo = ((m & 0xFFFFFFFFu) << 32) | (a & 0xFFFFFFFFu);
++
++    /* Long division of the 96-bit P by denom. */
++    uint64_t quotient = 0;
++    uint64_t rem = 0; /* always < denom <= 2^32 - 1 */
++    for (int i = 95; i >= 0; --i) {
++        uint64_t bit = (i >= 64) ? (prod_hi >> (i - 64)) & 1u
++                                 : (prod_lo >> i) & 1u;
++        uint64_t cur = (rem << 1) | bit;
++        if (cur >= (uint64_t)denom) {
++            cur -= denom;
++            if (i >= 64)
++                return UINT64_MAX; /* result would not fit: bad input */
++            quotient |= (uint64_t)1 << i;
++        }
++        rem = cur;
++    }
++    return quotient;
++}
++
++/* ------------------------------------------------------------------ */
++/* Tiny deterministic PRNG (xorshift64*) so failures are reproducible. */
++/* ------------------------------------------------------------------ */
++static uint64_t rng_state = 0x243F6A8885A308D3ull;
++static uint64_t rng_next(void) {
++    uint64_t x = rng_state;
++    x ^= x >> 12;
++    x ^= x << 25;
++    x ^= x >> 27;
++    rng_state = x;
++    return x * 0x2545F4914F6CDD1Dull;
++}
++static uint64_t rng_below(uint64_t bound) { /* bound > 0 */
++    return rng_next() % bound;
++}
++
++static int failures = 0;
++static int checks = 0;
++
++static void check(uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t expected, const char *label) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    ++checks;
++    if (got != expected) {
++        ++failures;
++        printf("FAIL [%s]: ticks_to_ns(%llu, %u, %u) = %llu, expected %llu\n",
++               label, (unsigned long long)ticks, numer, denom,
++               (unsigned long long)got, (unsigned long long)expected);
++    }
++}
++
++static void check_vs_ref(uint64_t ticks, uint32_t numer, uint32_t denom,
++                         const char *label) {
++    uint64_t expected = ref_ticks_to_ns(ticks, numer, denom);
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    ++checks;
++    if (got != expected) {
++        ++failures;
++        printf("FAIL [%s]: ticks_to_ns(%llu, %u, %u) = %llu, reference %llu\n",
++               label, (unsigned long long)ticks, numer, denom,
++               (unsigned long long)got, (unsigned long long)expected);
++    }
++}
++
++int main(void) {
++    const uint64_t U64 = UINT64_MAX;             /* 2^64 - 1 */
++    const uint32_t U32 = UINT32_MAX;             /* 2^32 - 1 */
++
++    /* ---- Basic / unit timebase behavior (must be preserved) ---- */
++    check(0, 1, 1, 0, "zero ticks");
++    check(1, 1, 1, 1, "one tick, unit timebase");
++    check(123456789, 1, 1, 123456789, "unit timebase");
++    check(1000000, 1000, 3, 333333333, "non-unit timebase, no overflow");
++    check(42, 7, 7, 42, "numer == denom");
++    check(42, U32, U32, 42, "numer == denom == UINT32_MAX");
++    check(1000000, 3, 1000, 3000, "numer < denom");
++
++    /* ---- Regression: intermediate product overflows uint64 ----
++     * These all wrap in the old `ticks * numer` expression but the
++     * exact results fit in uint64_t. Expected values computed with
++     * exact integer arithmetic. */
++    check(U64, 3, 4, 13835058055282163711ull, "max ticks, product overflows");
++    check(U64, U32, U32, U64, "max ticks, max timebase (identity)");
++    check(U64, 1, 1, U64, "max ticks, unit timebase");
++    check(9223372036854775808ull, U32, U32, 9223372036854775808ull,
++          "2^63 ticks, max timebase (identity)");
++    check(13835058055282163711ull, 4, 3, 18446744073709551614ull,
++          "large ticks, numer > denom");
++    check(18446744069414584320ull, U32, U32, 18446744069414584320ull,
++          "near-max ticks, max timebase (identity)");
++    /* r * numer itself nears 2^64: r = denom - 1, both near 2^32. */
++    check(U32 - 1, U32, U32, U32 - 1, "r * numer near 2^64");
++
++    /* ---- Randomized differential tests against the reference ---- */
++    /* Batch 1: full-range ticks, numer <= denom, so the result is
++     * guaranteed to fit (result <= ticks * numer / denom <= ticks).
++     * The product overflows uint64 for most large-ticks draws. */
++    for (int i = 0; i < 200000; ++i) {
++        uint64_t ticks = rng_next();
++        uint32_t numer = (uint32_t)(1 + rng_below(U32));      /* [1, 2^32-1] */
++        uint32_t denom = (uint32_t)(numer + rng_below(U32 - numer + 1)); /* >= numer */
++        check_vs_ref(ticks, numer, denom, "random, numer <= denom");
++    }
++
++    /* Batch 2: small ticks with arbitrary numer/denom, including
++     * numer > denom; product stays below 2^64 so the result fits. */
++    for (int i = 0; i < 200000; ++i) {
++        uint64_t ticks = rng_below(1ull << 32);               /* [0, 2^32) */
++        uint32_t numer = (uint32_t)(1 + rng_below(U32));
++        uint32_t denom = (uint32_t)(1 + rng_below(U32));
++        check_vs_ref(ticks, numer, denom, "random, small ticks");
++    }
++
++    /* Batch 3: edge-heavy draws -- ticks near 2^64, extremes of numer
++     * and denom. */
++    for (int i = 0; i < 100000; ++i) {
++        static const uint64_t edge_ticks[] = {
++            0, 1, 2, U64, U64 - 1, U64 - 2,
++            1ull << 63, (1ull << 63) - 1, (1ull << 63) + 1,
++            U64 / 2, U32, U32 - 1, U32 + 1,
++        };
++        uint64_t ticks = edge_ticks[i % (sizeof edge_ticks / sizeof edge_ticks[0])];
++        uint32_t numer = (uint32_t)(1 + rng_below(U32));
++        /* Keep numer <= denom so the result fits for these huge ticks. */
++        uint32_t denom = (uint32_t)(numer + rng_below(U32 - numer + 1));
++        check_vs_ref(ticks, numer, denom, "edge ticks");
++    }
++
++    printf("%d checks, %d failures\n", checks, failures);
++    return failures ? 1 : 0;
++}
+\ No newline at end of file

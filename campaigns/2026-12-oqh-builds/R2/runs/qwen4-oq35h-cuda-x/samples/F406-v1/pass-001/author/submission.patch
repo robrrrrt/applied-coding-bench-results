@@ -1,0 +1,284 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..3f56bcb 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,26 @@
++import os
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    """Index the regular files under ``directory`` as a path -> bytes mapping.
++
++    Each key is the file's path relative to ``directory``, rendered in POSIX
++    form with the on-disk spelling preserved verbatim.  Paths are never
++    lowercased or casefolded, so on a case-sensitive volume ``Readme`` and
++    ``README`` (including when nested in directories) remain distinct entries.
++
++    Symlinks are excluded: a symlinked file is not indexed, and a symlinked
++    directory is not traversed, so the walk never follows links out of the
++    tree or into link cycles.
++    """
++    root = Path(directory)
++    index = {}
++    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
++        current = Path(dirpath)
++        for name in filenames:
++            path = current / name
++            if path.is_symlink() or not path.is_file():
++                continue
++            index[path.relative_to(root).as_posix()] = path.read_bytes()
++    return index
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d20c172
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,245 @@
++"""Regression tests for :func:`solution.index_files`.
++
++The tests use only the standard library, so they run under both
++``python -m unittest`` and ``pytest`` without any third-party packages.
++
++The central regression is path-identity preservation: the mapping keys must
++keep the on-disk spelling of every path (no lowercasing / casefolding), so
++that on a case-sensitive volume ``Readme`` and ``README`` stay distinct.
++Most tests run on any volume; the case-sensitive-volume tests create a
++throwaway case-sensitive APFS disk image and skip themselves if that is not
++possible in the current environment.
++"""
++
++import os
++import plistlib
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++_HERE = os.path.dirname(os.path.abspath(__file__))
++if _HERE not in sys.path:
++    sys.path.insert(0, _HERE)
++
++from solution import index_files
++
++
++def _find_mount_point(obj):
++    """Recursively locate a ``mount-point`` value in nested plist data."""
++    if isinstance(obj, dict):
++        if "mount-point" in obj:
++            return obj["mount-point"]
++        for value in obj.values():
++            found = _find_mount_point(value)
++            if found:
++                return found
++    elif isinstance(obj, list):
++        for value in obj:
++            found = _find_mount_point(value)
++            if found:
++                return found
++    return None
++
++
++def _create_case_sensitive_volume():
++    """Create and mount a case-sensitive APFS disk image.
++
++    Returns ``(image_path, mount_point)``.  Raises on failure so the caller
++    can turn the failure into a test skip.
++    """
++    tmp = tempfile.mkdtemp(prefix="cs_regression_")
++    image = os.path.join(tmp, "cs.dmg")
++    volname = "CSRegression"
++    subprocess.run(
++        ["hdiutil", "create", "-size", "64m", "-fs", "Case-sensitive APFS",
++         "-volname", volname, image],
++        check=True, capture_output=True,
++    )
++    result = subprocess.run(
++        ["hdiutil", "attach", "-nobrowse", "-plist", image],
++        check=True, capture_output=True, text=True,
++    )
++    mount = _find_mount_point(plistlib.loads(result.stdout))
++    if not mount or not os.path.isdir(mount):
++        raise RuntimeError("could not determine mount point")
++    return image, mount
++
++
++def _detach_volume(image, mount):
++    # ``hdiutil detach`` needs the mount point (or a device), not the original
++    # image path, so detach by mount point and then remove the image.
++    subprocess.run(["hdiutil", "detach", "-force", mount],
++                   capture_output=True, text=True)
++    shutil.rmtree(os.path.dirname(image), ignore_errors=True)
++
++
++class _TempTreeCase(unittest.TestCase):
++    """Base case providing a fresh temporary directory per test."""
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory(prefix="index_files_")
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++
++
++class TestIndexFilesBasic(_TempTreeCase):
++    def test_empty_directory(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_returns_dict_of_str_to_bytes(self):
++        (self.root / "a.txt").write_bytes(b"data")
++        result = index_files(self.root)
++        self.assertIsInstance(result, dict)
++        for key, value in result.items():
++            self.assertIsInstance(key, str)
++            self.assertIsInstance(value, bytes)
++
++    def test_accepts_str_and_path(self):
++        (self.root / "a.txt").write_bytes(b"x")
++        self.assertEqual(index_files(str(self.root)), {"a.txt": b"x"})
++        self.assertEqual(index_files(self.root), {"a.txt": b"x"})
++
++    def test_byte_contents_are_preserved(self):
++        payload = bytes(range(256))
++        (self.root / "blob.bin").write_bytes(payload)
++        self.assertEqual(index_files(self.root), {"blob.bin": payload})
++
++    def test_nested_files_use_posix_relative_paths(self):
++        (self.root / "a").mkdir()
++        (self.root / "a" / "b").mkdir()
++        (self.root / "a" / "b" / "c.txt").write_bytes(b"deep")
++        self.assertEqual(index_files(self.root), {"a/b/c.txt": b"deep"})
++
++    def test_hidden_files_are_included(self):
++        (self.root / ".hidden").write_bytes(b"h")
++        (self.root / "visible").write_bytes(b"v")
++        self.assertEqual(index_files(self.root), {".hidden": b"h", "visible": b"v"})
++
++    def test_directories_are_not_indexed(self):
++        (self.root / "emptydir").mkdir()
++        (self.root / "file.txt").write_bytes(b"f")
++        self.assertEqual(index_files(self.root), {"file.txt": b"f"})
++
++
++class TestPathIdentityPreserved(_TempTreeCase):
++    """The keys must keep the exact on-disk spelling (no casefolding)."""
++
++    def test_mixed_case_filename_is_not_lowercased(self):
++        (self.root / "Readme").write_bytes(b"A")
++        self.assertEqual(index_files(self.root), {"Readme": b"A"})
++
++    def test_uppercase_extension_is_preserved(self):
++        (self.root / "MiXeD-CaSe.TXT").write_bytes(b"B")
++        self.assertEqual(index_files(self.root), {"MiXeD-CaSe.TXT": b"B"})
++
++    def test_nested_case_is_preserved(self):
++        (self.root / "Dir").mkdir()
++        (self.root / "Dir" / "File.TXT").write_bytes(b"C")
++        self.assertEqual(index_files(self.root), {"Dir/File.TXT": b"C"})
++
++    def test_keys_match_ondisk_names_exactly(self):
++        names = ["Readme", "README_X", "CamelCase.py", "ALLCAPS"]
++        for name in names:
++            (self.root / name).write_bytes(name.encode())
++        result = index_files(self.root)
++        self.assertEqual(set(result), set(names))
++
++
++class TestSymlinkExclusion(_TempTreeCase):
++    def test_symlinked_file_is_excluded(self):
++        (self.root / "target.txt").write_bytes(b"T")
++        os.symlink(self.root / "target.txt", self.root / "link.txt")
++        self.assertEqual(index_files(self.root), {"target.txt": b"T"})
++
++    def test_symlinked_directory_is_not_traversed(self):
++        (self.root / "realdir").mkdir()
++        (self.root / "realdir" / "inner.txt").write_bytes(b"I")
++        os.symlink(self.root / "realdir", self.root / "symdir")
++        result = index_files(self.root)
++        self.assertEqual(result, {"realdir/inner.txt": b"I"})
++        self.assertFalse(any(k.startswith("symdir") for k in result))
++
++    def test_symlink_cycle_does_not_hang_or_duplicate(self):
++        (self.root / "realdir").mkdir()
++        (self.root / "realdir" / "inner.txt").write_bytes(b"I")
++        # Point a symlink back at an ancestor; a link-following walk would loop.
++        os.symlink(self.root, self.root / "realdir" / "cycle")
++        result = index_files(self.root)
++        self.assertEqual(result, {"realdir/inner.txt": b"I"})
++
++    def test_broken_symlink_is_excluded(self):
++        os.symlink(self.root / "missing.txt", self.root / "broken")
++        self.assertEqual(index_files(self.root), {})
++
++
++@unittest.skipUnless(hasattr(os, "mkfifo"), "requires os.mkfifo")
++class TestNonRegularFilesExcluded(_TempTreeCase):
++    def test_fifo_is_not_indexed(self):
++        os.mkfifo(self.root / "pipe")
++        (self.root / "file.txt").write_bytes(b"f")
++        self.assertEqual(index_files(self.root), {"file.txt": b"f"})
++
++
++@unittest.skipUnless(
++    sys.platform == "darwin" and shutil.which("hdiutil"),
++    "case-sensitive APFS volume requires macOS hdiutil",
++)
++class TestCaseSensitiveVolume(unittest.TestCase):
++    """End-to-end regression on a real case-sensitive volume.
++
++    This is the scenario the bug report calls out: ``Readme`` and ``README``
++    are two different files and must appear as two different keys.
++    """
++
++    @classmethod
++    def setUpClass(cls):
++        try:
++            cls.image, cls.mount = _create_case_sensitive_volume()
++        except Exception as exc:  # pragma: no cover - environment dependent
++            raise unittest.SkipTest(f"could not create case-sensitive volume: {exc}")
++        cls.addClassCleanup(_detach_volume, cls.image, cls.mount)
++
++    def setUp(self):
++        # Each test gets its own fresh subdirectory so volume bookkeeping
++        # files (e.g. .fseventsd) and other tests' files never leak in.
++        self.tree = Path(self.mount) / ("tree_" + self._testMethodName)
++        self.tree.mkdir()
++        self.addCleanup(shutil.rmtree, self.tree, ignore_errors=True)
++
++    def test_same_name_different_case_are_distinct_keys(self):
++        (self.tree / "Readme").write_bytes(b"upper-start")
++        (self.tree / "README").write_bytes(b"all-upper")
++        (self.tree / "readme").write_bytes(b"lower")
++        result = index_files(self.tree)
++        self.assertEqual(result.get("Readme"), b"upper-start")
++        self.assertEqual(result.get("README"), b"all-upper")
++        self.assertEqual(result.get("readme"), b"lower")
++        self.assertEqual(
++            len([k for k in result if k.casefold() == "readme"]), 3
++        )
++
++    def test_nested_directories_preserve_case_identity(self):
++        (self.tree / "Dir").mkdir()
++        (self.tree / "dir").mkdir()
++        (self.tree / "Dir" / "File.TXT").write_bytes(b"nested-upper")
++        (self.tree / "dir" / "file.txt").write_bytes(b"nested-lower")
++        result = index_files(self.tree)
++        self.assertEqual(result.get("Dir/File.TXT"), b"nested-upper")
++        self.assertEqual(result.get("dir/file.txt"), b"nested-lower")
++        self.assertEqual(len(result), 2)
++
++    def test_symlinks_excluded_on_case_sensitive_volume(self):
++        (self.tree / "Readme").write_bytes(b"A")
++        os.symlink(self.tree / "Readme", self.tree / "link_file")
++        (self.tree / "Sub").mkdir()
++        (self.tree / "Sub" / "x.txt").write_bytes(b"x")
++        os.symlink(self.tree / "Sub", self.tree / "link_dir")
++        result = index_files(self.tree)
++        self.assertEqual(set(result), {"Readme", "Sub/x.txt"})
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,155 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..b360130 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,32 @@
+-import asyncio,json
++import asyncio
++import json
++
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _ = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield ' '
++        try:
++            result = task.result()
++        except Exception as exc:
++            handler = None
++            for cls in type(exc).__mro__:
++                if cls in handlers:
++                    handler = handlers[cls]
++                    break
++            if handler is None:
++                raise
++            error_body = handler(exc)
++            yield json.dumps(error_body)
++            return
++        yield json.dumps(result)
+     finally:
+-        if not task.done():task.cancel()
++        if not task.done():
++            task.cancel()
++            try:
++                await task
++            except asyncio.CancelledError:
++                pass
+\ No newline at end of file
+diff --git a/test_stream_json.py b/test_stream_json.py
+new file mode 100644
+index 0000000..3e84c5f
+--- /dev/null
++++ b/test_stream_json.py
+@@ -0,0 +1,104 @@
++import asyncio
++import json
++import unittest
++
++from solution import stream_json
++
++
++class BError(Exception):
++    pass
++
++
++class AError(BError):
++    pass
++
++
++async def _consume(gen):
++    async for _ in gen:
++        pass
++
++
++class StreamJsonTests(unittest.IsolatedAsyncioTestCase):
++    async def collect(self, work, handlers, interval=0.01):
++        chunks = []
++        async for chunk in stream_json(work, handlers, interval):
++            chunks.append(chunk)
++        return chunks
++
++    async def test_emits_single_json_document(self):
++        async def work():
++            return {"value": 42}
++
++        chunks = await self.collect(work(), {})
++        self.assertEqual(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[0]), {"value": 42})
++
++    async def test_emits_keepalives_then_single_json(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            return {"value": 7}
++
++        chunks = await self.collect(work(), {}, interval=0.01)
++        self.assertGreater(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[-1]), {"value": 7})
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk.strip(), "")
++
++    async def test_error_body_from_most_specific_handler(self):
++        calls = []
++
++        def handler_a(exc):
++            calls.append(("a", exc))
++            return {"error": "handler-a"}
++
++        def handler_b(exc):
++            calls.append(("b", exc))
++            return {"error": "handler-b"}
++
++        async def work():
++            raise AError("boom")
++
++        chunks = await self.collect(work(), {AError: handler_a, BError: handler_b})
++        self.assertEqual(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[0]), {"error": "handler-a"})
++        self.assertEqual(len(calls), 1)
++        self.assertEqual(calls[0][0], "a")
++
++    async def test_late_error_after_keepalives(self):
++        async def work():
++            await asyncio.sleep(0.05)
++            raise AError("late boom")
++
++        chunks = await self.collect(work(), {AError: lambda e: {"error": "late"}}, interval=0.01)
++        self.assertGreater(len(chunks), 1)
++        self.assertEqual(json.loads(chunks[-1]), {"error": "late"})
++        for chunk in chunks[:-1]:
++            self.assertEqual(chunk.strip(), "")
++
++    async def test_unknown_exception_propagates(self):
++        async def work():
++            raise KeyError("missing")
++
++        with self.assertRaises(KeyError):
++            async for chunk in stream_json(work(), {ValueError: lambda e: {"error": "x"}}):
++                pass
++
++    async def test_cancellation_cancels_pending_work(self):
++        holder = []
++        started = asyncio.Event()
++
++        async def work():
++            holder.append(asyncio.current_task())
++            started.set()
++            await asyncio.Event().wait()
++
++        gen = stream_json(work(), {})
++        task = asyncio.create_task(_consume(gen))
++
++        await started.wait()
++        await asyncio.sleep(0.05)
++        task.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await task
++
++        self.assertTrue(holder[0].cancelled())
+\ No newline at end of file

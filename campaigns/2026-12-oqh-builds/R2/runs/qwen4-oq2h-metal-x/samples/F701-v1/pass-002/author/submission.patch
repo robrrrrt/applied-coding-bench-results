@@ -1,0 +1,129 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..276f59e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -5,5 +5,14 @@ class EdgeReader:
+         self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+     def read_ready(self,timeout):
+         if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
++        chunks=[]
++        while True:
++            try:
++                data=self.sock.recv(4096)
++            except BlockingIOError:
++                break
++            if not data:
++                break
++            chunks.append(data)
++        return b''.join(chunks)
+     def close(self):self.poller.close();self.sock.settimeout(self.old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a7add18
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,102 @@
++import unittest
++import socket
++import select
++
++from solution import EdgeReader
++
++
++class EdgeReaderTests(unittest.TestCase):
++    def setUp(self):
++        self.a, self.b = socket.socketpair()
++
++    def tearDown(self):
++        self.a.close()
++        self.b.close()
++
++    def test_drain_single_large_buffer(self):
++        # A single edge covering more than one 4096-byte receive buffer
++        # must be fully drained, not just the first recv() buffer.
++        payload = b'x' * 9000
++        self.a.send(payload)
++        reader = EdgeReader(self.b)
++        out = reader.read_ready(1.0)
++        self.assertEqual(len(out), 9000)
++        self.assertEqual(out, payload)
++        reader.close()
++
++    def test_drain_multiple_buffers_one_edge(self):
++        # Multiple receive buffers arriving under one edge must all be
++        # drained without waiting for a second edge.
++        chunks = [b'a' * 3000, b'b' * 3000, b'c' * 3000]
++        for chunk in chunks:
++            self.a.send(chunk)
++        reader = EdgeReader(self.b)
++        out = reader.read_ready(1.0)
++        self.assertEqual(out, b'a' * 3000 + b'b' * 3000 + b'c' * 3000)
++        reader.close()
++
++    def test_no_event_returns_empty(self):
++        # When no event arrives within the timeout, return empty bytes.
++        reader = EdgeReader(self.b)
++        out = reader.read_ready(0.1)
++        self.assertEqual(out, b'')
++        reader.close()
++
++    def test_close_keeps_socket_open_and_restores_timeout(self):
++        # close() closes the epoll object but keeps the socket open and
++        # restores its original timeout.
++        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        self.addCleanup(sock.close)
++        sock.settimeout(5.0)
++        reader = EdgeReader(sock)
++        # While registered the socket is non-blocking (timeout 0).
++        self.assertEqual(sock.gettimeout(), 0.0)
++        reader.close()
++        # Original timeout restored and the socket is still open.
++        self.assertEqual(sock.gettimeout(), 5.0)
++        self.assertGreaterEqual(sock.fileno(), 0)
++
++    def test_close_restores_blocking_mode(self):
++        # A socket that was originally blocking (timeout None) is restored
++        # to blocking mode after close().
++        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++        self.addCleanup(sock.close)
++        self.assertIsNone(sock.gettimeout())
++        reader = EdgeReader(sock)
++        reader.close()
++        self.assertIsNone(sock.gettimeout())
++
++    def test_eof_with_pending_data(self):
++        # Data buffered before EOF is drained and returned.
++        self.a.send(b'data-before-eof')
++        self.a.close()
++        reader = EdgeReader(self.b)
++        out = reader.read_ready(1.0)
++        self.assertEqual(out, b'data-before-eof')
++        reader.close()
++
++    def test_eof_no_data(self):
++        # EOF with no buffered data returns empty bytes.
++        self.a.close()
++        reader = EdgeReader(self.b)
++        out = reader.read_ready(1.0)
++        self.assertEqual(out, b'')
++        reader.close()
++
++    def test_real_linux_epoll_edge_triggered(self):
++        # Exercise real Linux epoll (select.epoll) with edge-triggered
++        # semantics: after draining, the next read waits for a new edge.
++        reader = EdgeReader(self.b)
++        self.assertIsInstance(reader.poller, select.epoll)
++        self.a.send(b'first')
++        out1 = reader.read_ready(1.0)
++        self.assertEqual(out1, b'first')
++        # Buffer is now empty; a new edge is required for the next read.
++        self.a.send(b'second')
++        out2 = reader.read_ready(1.0)
++        self.assertEqual(out2, b'second')
++        reader.close()
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

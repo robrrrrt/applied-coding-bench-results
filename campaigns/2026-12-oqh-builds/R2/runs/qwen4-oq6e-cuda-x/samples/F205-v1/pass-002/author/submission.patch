@@ -1,0 +1,222 @@
+diff --git a/solution.py b/solution.py
+index 6556a99..50f9dfc 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,11 +1,42 @@
+ import json
+ from pathlib import Path
++
++
++def _load(path):
++    """Load the persisted settings file, or an empty structure if missing."""
++    p = Path(path)
++    if not p.exists():
++        return {"models": {}}
++    data = json.loads(p.read_text())
++    data.setdefault("models", {})
++    return data
++
++
+ def save_patch(path, model, patch):
+-    p=Path(path); data=json.loads(p.read_text()) if p.exists() else {'models':{}}
+-    saved=data['models'].setdefault(model,{})
+-    for key,value in patch.items():
+-        if value is not None: saved[key]=value
+-    p.write_text(json.dumps(data))
++    """Apply a JSON object to one model's saved settings.
++
++    Fields present in ``patch`` are stored; a field whose value is ``None``
++    (JSON null) removes any saved override for that field so ``effective``
++    falls back to the default. Absent fields keep their existing saved
++    values. ``False``, ``0`` and ``""`` are valid saved values, not clears.
++    Other fields and other models are preserved.
++    """
++    data = _load(path)
++    saved = data["models"].setdefault(model, {})
++    for key, value in patch.items():
++        if value is None:
++            saved.pop(key, None)
++        else:
++            saved[key] = value
++    Path(path).write_text(json.dumps(data))
++
++
+ def effective(path, model, defaults):
+-    data=json.loads(Path(path).read_text())
+-    return dict(defaults,**data['models'].get(model,{}))
++    """Return a fresh dict of ``defaults`` overridden by the model's saved settings.
++
++    The ``defaults`` mapping is never mutated. A missing file or model simply
++    yields the defaults.
++    """
++    data = _load(path)
++    saved = data["models"].get(model, {})
++    return dict(defaults, **saved)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3a74ef2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,160 @@
++"""Regression tests for clearing saved alias/type overrides.
++
++Covers the bug where ``save_patch`` silently ignored explicit nulls instead
++of removing the saved override, plus the surrounding contract: absent fields
++preserve, falsy values are valid, other fields/models are preserved, the
++persisted file shape, and ``effective`` semantics.
++"""
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import save_patch, effective
++
++
++class SavePatchEffectiveTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.path = Path(tmp.name) / "settings.json"
++
++    def read_file(self):
++        return json.loads(self.path.read_text())
++
++    # --- basic save / merge behavior ---
++
++    def test_save_then_effective_overrides_defaults(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.7, "top_p": 0.9})
++        defaults = {"temperature": 1.0, "top_p": 1.0, "max_tokens": 100}
++        self.assertEqual(
++            effective(self.path, "alias-a", defaults),
++            {"temperature": 0.7, "top_p": 0.9, "max_tokens": 100},
++        )
++
++    def test_persisted_file_shape(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        self.assertEqual(
++            self.read_file(), {"models": {"alias-a": {"temperature": 0.5}}}
++        )
++
++    def test_absent_fields_preserve_existing_saved_values(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5, "top_p": 0.9})
++        save_patch(self.path, "alias-a", {"temperature": 0.2})
++        self.assertEqual(
++            self.read_file()["models"]["alias-a"],
++            {"temperature": 0.2, "top_p": 0.9},
++        )
++
++    def test_other_models_are_preserved(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        save_patch(self.path, "alias-b", {"top_p": 0.8})
++        models = self.read_file()["models"]
++        self.assertEqual(models["alias-a"], {"temperature": 0.5})
++        self.assertEqual(models["alias-b"], {"top_p": 0.8})
++        self.assertEqual(
++            effective(self.path, "alias-b", {"temperature": 1.0, "top_p": 1.0}),
++            {"temperature": 1.0, "top_p": 0.8},
++        )
++
++    # --- the regression: explicit null clears the override ---
++
++    def test_null_clears_override_so_default_applies(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        save_patch(self.path, "alias-a", {"temperature": None})
++        self.assertEqual(
++            effective(self.path, "alias-a", {"temperature": 1.0}),
++            {"temperature": 1.0},
++        )
++
++    def test_cleared_field_is_removed_from_persisted_file(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        save_patch(self.path, "alias-a", {"temperature": None})
++        self.assertNotIn("temperature", self.read_file()["models"]["alias-a"])
++
++    def test_clearing_one_field_preserves_other_saved_fields(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5, "top_p": 0.9})
++        save_patch(self.path, "alias-a", {"temperature": None})
++        self.assertEqual(
++            self.read_file()["models"]["alias-a"], {"top_p": 0.9}
++        )
++        self.assertEqual(
++            effective(self.path, "alias-a", {"temperature": 1.0, "top_p": 1.0}),
++            {"temperature": 1.0, "top_p": 0.9},
++        )
++
++    def test_clearing_a_never_saved_field_is_a_noop(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        save_patch(self.path, "alias-a", {"missing_field": None})
++        self.assertEqual(
++            self.read_file()["models"]["alias-a"], {"temperature": 0.5}
++        )
++
++    def test_clear_all_fields_falls_back_to_defaults(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5, "top_p": 0.9})
++        save_patch(self.path, "alias-a", {"temperature": None, "top_p": None})
++        defaults = {"temperature": 1.0, "top_p": 1.0}
++        self.assertEqual(effective(self.path, "alias-a", defaults), defaults)
++
++    def test_clear_then_set_again(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        save_patch(self.path, "alias-a", {"temperature": None})
++        save_patch(self.path, "alias-a", {"temperature": 0.3})
++        self.assertEqual(
++            effective(self.path, "alias-a", {"temperature": 1.0}),
++            {"temperature": 0.3},
++        )
++
++    # --- falsy values are valid saved values, not clears ---
++
++    def test_falsy_values_are_saved_and_win_over_defaults(self):
++        save_patch(self.path, "alias-a", {"flag": False, "count": 0, "name": ""})
++        self.assertEqual(
++            self.read_file()["models"]["alias-a"],
++            {"flag": False, "count": 0, "name": ""},
++        )
++        defaults = {"flag": True, "count": 10, "name": "x"}
++        self.assertEqual(
++            effective(self.path, "alias-a", defaults),
++            {"flag": False, "count": 0, "name": ""},
++        )
++
++    def test_falsy_override_can_still_be_cleared_with_null(self):
++        save_patch(self.path, "alias-a", {"flag": False})
++        save_patch(self.path, "alias-a", {"flag": None})
++        self.assertEqual(
++            effective(self.path, "alias-a", {"flag": True}), {"flag": True}
++        )
++
++    # --- effective semantics ---
++
++    def test_effective_returns_fresh_dict_without_mutating_defaults(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        defaults = {"temperature": 1.0, "top_p": 1.0}
++        result = effective(self.path, "alias-a", defaults)
++        self.assertEqual(defaults, {"temperature": 1.0, "top_p": 1.0})
++        result["temperature"] = 99.0
++        self.assertEqual(
++            effective(self.path, "alias-a", defaults)["temperature"], 0.5
++        )
++
++    def test_effective_without_saved_file_returns_defaults(self):
++        defaults = {"temperature": 1.0}
++        self.assertEqual(effective(self.path, "alias-a", defaults), defaults)
++
++    def test_effective_unknown_model_returns_defaults(self):
++        save_patch(self.path, "alias-a", {"temperature": 0.5})
++        defaults = {"temperature": 1.0}
++        self.assertEqual(effective(self.path, "alias-b", defaults), defaults)
++
++    def test_clear_on_missing_file_leaves_defaults_in_effect(self):
++        save_patch(self.path, "alias-a", {"temperature": None})
++        self.assertEqual(
++            effective(self.path, "alias-a", {"temperature": 1.0}),
++            {"temperature": 1.0},
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

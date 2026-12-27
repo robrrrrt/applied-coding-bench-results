@@ -1,0 +1,241 @@
+diff --git a/solution.py b/solution.py
+index f9ddb8e..d0a7bd1 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,4 @@
+-from dataclasses import dataclass,field
++from dataclasses import dataclass,field,replace
+ @dataclass
+ class Output:
+     request: str
+@@ -13,4 +13,19 @@ class Output:
+     benchmark_width: int=0
+     finish_reason: str=''
+ def merge(old,new):
+-    return Output(new.request,old.delta_text+new.delta_text,old.delta_ids+new.delta_ids,new.text,new.tokens,new.finished,new.cached)
++    """Combine two queued output records belonging to the same request.
++
++    ``delta_text`` and ``delta_ids`` are concatenated (old first, then new);
++    every other field is carried over from ``new``, the later record, so
++    cumulative text/token counts, finish data, cache counters, the first-token
++    timestamp and the benchmark trace all survive the merge.
++
++    Neither input is modified: the result is a fresh record and the merged
++    deltas are fresh containers.  Because the carry-over is driven by the
++    dataclass fields rather than a positional argument list, metadata fields
++    added to :class:`Output` later are preserved automatically.
++    """
++    merged = replace(new)
++    merged.delta_text = old.delta_text + new.delta_text
++    merged.delta_ids = [*old.delta_ids, *new.delta_ids]
++    return merged
+diff --git a/test_solution.py b/test_solution.py
+index 9414c67..d8cc584 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,202 @@
++import dataclasses
+ import unittest
++from dataclasses import dataclass, field
++
+ import solution
+ 
++
++def make_output(**kwargs):
++    """An Output with every field populated to a distinct, recognizable value."""
++    defaults = dict(
++        request='req-1',
++        delta_text='d',
++        delta_ids=[1, 2],
++        text='cumulative',
++        tokens=42,
++        finished=True,
++        cached=7,
++        first_token_at=1.25,
++        benchmark_trace=['trace-a', 'trace-b'],
++        benchmark_width=13,
++        finish_reason='stop',
++    )
++    defaults.update(kwargs)
++    return solution.Output(**defaults)
++
++
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+-        self.assertEqual(solution.merge(solution.Output('r',delta_text='a'), solution.Output('r',delta_text='b')).delta_text, 'ab')
++        self.assertEqual(solution.merge(solution.Output('r', delta_text='a'), solution.Output('r', delta_text='b')).delta_text, 'ab')
++
++
++class DeltaConcatenation(unittest.TestCase):
++    def test_deltas_concatenated_in_order(self):
++        merged = solution.merge(
++            make_output(delta_text='ab', delta_ids=[1, 2]),
++            make_output(delta_text='cd', delta_ids=[3, 4]),
++        )
++        self.assertEqual(merged.delta_text, 'abcd')
++        self.assertEqual(merged.delta_ids, [1, 2, 3, 4])
++
++    def test_empty_side_still_concatenates(self):
++        empty = solution.Output('r')
++        full = make_output(delta_text='tail', delta_ids=[9])
++
++        self.assertEqual(solution.merge(empty, full).delta_text, 'tail')
++        self.assertEqual(solution.merge(full, empty).delta_text, 'tail')
++        self.assertEqual(solution.merge(empty, full).delta_ids, [9])
++        self.assertEqual(solution.merge(full, empty).delta_ids, [9])
++
++    def test_merge_chains(self):
++        records = [
++            make_output(delta_text='a', delta_ids=[1]),
++            make_output(delta_text='b', delta_ids=[2]),
++            make_output(delta_text='c', delta_ids=[3]),
++        ]
++        merged = records[0]
++        for nxt in records[1:]:
++            merged = solution.merge(merged, nxt)
++
++        self.assertEqual(merged.delta_text, 'abc')
++        self.assertEqual(merged.delta_ids, [1, 2, 3])
++        self.assertEqual(merged.benchmark_trace, ['trace-a', 'trace-b'])
++
++    def test_merged_deltas_are_fresh_containers(self):
++        old = make_output(delta_ids=[1])
++        new = make_output(delta_ids=[2])
++        merged = solution.merge(old, new)
++
++        self.assertIsNot(merged.delta_ids, old.delta_ids)
++        self.assertIsNot(merged.delta_ids, new.delta_ids)
++
++        merged.delta_ids.append(99)
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_ids, [2])
++
++
++class TracePreservation(unittest.TestCase):
++    """The regression: merging used to reset the trace and other trailing fields."""
++
++    def test_benchmark_trace_survives_merge(self):
++        old = make_output(benchmark_trace=['old-trace'])
++        new = make_output(benchmark_trace=['new-trace'])
++
++        merged = solution.merge(old, new)
++
++        self.assertEqual(merged.benchmark_trace, ['new-trace'])
++        self.assertNotEqual(merged.benchmark_trace, [])
++
++    def test_nonempty_trace_is_not_reset_to_empty(self):
++        new = make_output(benchmark_trace=['step-1', 'step-2', 'step-3'])
++        merged = solution.merge(make_output(), new)
++        self.assertEqual(merged.benchmark_trace, ['step-1', 'step-2', 'step-3'])
++
++    def test_benchmark_width_survives_merge(self):
++        merged = solution.merge(make_output(), make_output(benchmark_width=99))
++        self.assertEqual(merged.benchmark_width, 99)
++
++    def test_first_token_at_survives_merge(self):
++        merged = solution.merge(make_output(), make_output(first_token_at=3.5))
++        self.assertEqual(merged.first_token_at, 3.5)
++
++    def test_finish_data_survives_merge(self):
++        merged = solution.merge(make_output(), make_output(finish_reason='length'))
++        self.assertEqual(merged.finish_reason, 'length')
++
++    def test_cache_counters_survive_merge(self):
++        merged = solution.merge(make_output(), make_output(cached=1234))
++        self.assertEqual(merged.cached, 1234)
++
++    def test_cumulative_text_and_tokens_survive_merge(self):
++        merged = solution.merge(make_output(), make_output(text='long', tokens=777))
++        self.assertEqual(merged.text, 'long')
++        self.assertEqual(merged.tokens, 777)
++
++    def test_finished_flag_survives_merge(self):
++        self.assertTrue(solution.merge(make_output(), make_output(finished=True)).finished)
++        self.assertFalse(solution.merge(make_output(), make_output(finished=False)).finished)
++
++    def test_request_comes_from_new_record(self):
++        merged = solution.merge(make_output(request='old-req'), make_output(request='new-req'))
++        self.assertEqual(merged.request, 'new-req')
++
++    def test_every_non_delta_field_comes_from_new(self):
++        old = make_output()
++        new = make_output(
++            request='new-req', text='new-text', tokens=99, finished=False,
++            cached=5, first_token_at=8.5, benchmark_trace=['n'], benchmark_width=4,
++            finish_reason='length',
++        )
++        merged = solution.merge(old, new)
++
++        for f in dataclasses.fields(solution.Output):
++            if f.name in ('delta_text', 'delta_ids'):
++                continue
++            self.assertEqual(
++                getattr(merged, f.name), getattr(new, f.name),
++                msg=f'field {f.name!r} did not come from the newer record',
++            )
++
++
++class InputsNotMutated(unittest.TestCase):
++    def test_inputs_unchanged_after_merge(self):
++        old = make_output(delta_text='a', delta_ids=[1], benchmark_trace=['t-old'])
++        new = make_output(delta_text='b', delta_ids=[2], benchmark_trace=['t-new'])
++        old_before = dataclasses.asdict(old)
++        new_before = dataclasses.asdict(new)
++
++        solution.merge(old, new)
++
++        self.assertEqual(dataclasses.asdict(old), old_before)
++        self.assertEqual(dataclasses.asdict(new), new_before)
++
++    def test_merge_is_repeatable(self):
++        old = make_output(delta_text='a', delta_ids=[1])
++        new = make_output(delta_text='b', delta_ids=[2])
++
++        first = solution.merge(old, new)
++        second = solution.merge(old, new)
++
++        self.assertEqual(first, second)
++        self.assertEqual(old.delta_text, 'a')
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_text, 'b')
++        self.assertEqual(new.delta_ids, [2])
++
++
++class FutureFieldsSurvive(unittest.TestCase):
++    """A metadata field added to the record later must survive a merge."""
++
++    def test_extra_fields_on_subclass_survive(self):
++        @dataclass
++        class TracedOutput(solution.Output):
++            prompt_hash: str = ''
++            extra_ids: list = field(default_factory=list)
++
++        old = TracedOutput('r', delta_text='a', prompt_hash='h-old', extra_ids=[7])
++        new = TracedOutput('r', delta_text='b', prompt_hash='h-new', extra_ids=[8])
++
++        merged = solution.merge(old, new)
++
++        self.assertIsInstance(merged, TracedOutput)
++        self.assertEqual(merged.prompt_hash, 'h-new')
++        self.assertEqual(merged.extra_ids, [8])
++        self.assertEqual(merged.delta_text, 'ab')
++
++    def test_merge_covers_every_declared_field(self):
++        """No field of the dataclass may be silently dropped by merge()."""
++        unique = {f.name: i for i, f in enumerate(dataclasses.fields(solution.Output))}
++        sentinel = {name: f'__{name}__' for name in unique}
++
++        merged = solution.merge(
++            make_output(**{k: '' for k in sentinel}),
++            make_output(**sentinel),
++        )
++        for name, value in sentinel.items():
++            if name in ('delta_text', 'delta_ids'):
++                continue
++            self.assertEqual(getattr(merged, name), value, msg=f'{name!r} was dropped by merge()')
++
+ 
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,159 @@
+diff --git a/solution.py b/solution.py
+index f55509e..bf16676 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,43 @@
+-import subprocess,tempfile
++import subprocess
++import time
+ from pathlib import Path
++
++DISKUTIL = '/usr/sbin/diskutil'
++EJECT_TIMEOUT = 30.0
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
++    dmg = Path(dmg)
++    mount = dmg.parent / 'mount'
++    mount.mkdir(parents=True, exist_ok=True)
++    subprocess.run(
++        [DISKUTIL, 'image', 'attach', '--readOnly', '--nobrowse',
++         '--mountPoint', str(mount), str(dmg)],
++        check=True, capture_output=True,
++    )
+     return mount
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    mountpoint = Path(mountpoint)
++    subprocess.run(
++        [DISKUTIL, 'eject', 'force', str(mountpoint)],
++        check=True, capture_output=True,
++    )
++    deadline = time.monotonic() + EJECT_TIMEOUT
++    while time.monotonic() < deadline:
++        result = subprocess.run(
++            [DISKUTIL, 'info', str(mountpoint)],
++            capture_output=True,
++        )
++        if result.returncode != 0:
++            return
++        output = result.stdout.decode(errors='replace')
++        for line in output.splitlines():
++            if line.strip().startswith('Mounted:'):
++                state = line.split(':', 1)[1].strip().lower()
++                if state != 'yes':
++                    return
++                break
++        time.sleep(0.1)
++    raise RuntimeError(f'mount point {mountpoint} is still mounted after eject')
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..307644b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,101 @@
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++
++from solution import mount_image, eject_image
++
++DISKUTIL = '/usr/sbin/diskutil'
++MARKER = 'marker.txt'
++MARKER_CONTENT = 'marker-content'
++
++
++def create_test_image(tmpdir, name='test.dmg'):
++    """Create a real tiny disk image with a marker file inside it.
++
++    Everything stays inside tmpdir.
++    """
++    tmpdir = Path(tmpdir)
++    src = tmpdir / 'src'
++    src.mkdir()
++    (src / MARKER).write_text(MARKER_CONTENT)
++    dmg = tmpdir / name
++    subprocess.run(
++        [DISKUTIL, 'image', 'create', 'from', '--volumeName', 'TestImage',
++         str(src), str(dmg)],
++        check=True, capture_output=True,
++    )
++    return dmg
++
++
++class MountImageTests(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = Path(tempfile.mkdtemp(prefix='mount-image-test-'))
++        self.addCleanup(shutil.rmtree, self.tmpdir, True)
++
++    def mount_test_image(self, subdir=None):
++        target = self.tmpdir / subdir if subdir else self.tmpdir
++        target.mkdir(parents=True, exist_ok=True)
++        dmg = create_test_image(target)
++        mount = mount_image(dmg)
++        return dmg, mount
++
++    def test_mount_returns_mount_path_beside_dmg(self):
++        dmg, mount = self.mount_test_image()
++        self.assertIsInstance(mount, Path)
++        self.assertEqual(mount.name, 'mount')
++        self.assertEqual(mount.parent, dmg.parent)
++        self.assertTrue(mount.is_dir())
++
++    def test_mount_is_read_only(self):
++        dmg, mount = self.mount_test_image()
++        result = subprocess.run(
++            [DISKUTIL, 'info', str(mount)],
++            capture_output=True,
++        )
++        self.assertEqual(result.returncode, 0)
++        output = result.stdout.decode(errors='replace')
++        self.assertIn('Volume Read-Only:          Yes', output)
++        eject_image(mount)
++
++    def test_marker_is_readable_inside_mounted_image(self):
++        dmg, mount = self.mount_test_image()
++        self.assertEqual((mount / MARKER).read_text(), MARKER_CONTENT)
++        eject_image(mount)
++
++    def test_eject_removes_mounted_contents(self):
++        dmg, mount = self.mount_test_image()
++        eject_image(mount)
++        self.assertFalse((mount / MARKER).exists())
++
++    def test_eject_leaves_mount_directory_for_updater(self):
++        dmg, mount = self.mount_test_image()
++        eject_image(mount)
++        self.assertTrue(mount.is_dir())
++
++    def test_paths_with_spaces(self):
++        dmg, mount = self.mount_test_image('dir with spaces')
++        self.assertEqual(mount.name, 'mount')
++        self.assertEqual(mount.parent, dmg.parent)
++        self.assertEqual((mount / MARKER).read_text(), MARKER_CONTENT)
++        eject_image(mount)
++        self.assertFalse((mount / MARKER).exists())
++
++    def test_mount_failure_propagates(self):
++        dmg = self.tmpdir / 'nonexistent.dmg'
++        with self.assertRaises(subprocess.CalledProcessError):
++            mount_image(dmg)
++
++    def test_eject_failure_propagates(self):
++        dmg, mount = self.mount_test_image()
++        eject_image(mount)
++        with self.assertRaises(subprocess.CalledProcessError):
++            eject_image(mount)
++
++
++if __name__ == '__main__':
++    unittest.main()

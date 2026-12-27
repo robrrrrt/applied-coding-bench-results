@@ -1,0 +1,170 @@
+diff --git a/solution.py b/solution.py
+index f9ddb8e..7e57dd9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,34 @@
+-from dataclasses import dataclass,field
++from dataclasses import dataclass, field, replace
++
++
+ @dataclass
+ class Output:
+     request: str
+-    delta_text: str=''
+-    delta_ids: list=field(default_factory=list)
+-    text: str=''
+-    tokens: int=0
+-    finished: bool=False
+-    cached: int=0
+-    first_token_at: float=0.0
+-    benchmark_trace: list=field(default_factory=list)
+-    benchmark_width: int=0
+-    finish_reason: str=''
+-def merge(old,new):
+-    return Output(new.request,old.delta_text+new.delta_text,old.delta_ids+new.delta_ids,new.text,new.tokens,new.finished,new.cached)
++    delta_text: str = ''
++    delta_ids: list = field(default_factory=list)
++    text: str = ''
++    tokens: int = 0
++    finished: bool = False
++    cached: int = 0
++    first_token_at: float = 0.0
++    benchmark_trace: list = field(default_factory=list)
++    benchmark_width: int = 0
++    finish_reason: str = ''
++
++
++def merge(old, new):
++    """Combine two queued output records from one request.
++
++    ``delta_text`` and ``delta_ids`` are concatenated (old first); every
++    other field is taken from the newer record so cumulative text/tokens,
++    finish data, cache counters, first-token time and benchmark trace
++    metadata survive the merge. Because the result is built with
++    :func:`dataclasses.replace`, any metadata field added to
++    :class:`Output` in the future is carried over automatically. Neither
++    input is modified.
++    """
++    return replace(
++        new,
++        delta_text=old.delta_text + new.delta_text,
++        delta_ids=old.delta_ids + new.delta_ids,
++    )
+diff --git a/test_solution.py b/test_solution.py
+index 9414c67..6fe8be2 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,111 @@
++import copy
++import dataclasses
+ import unittest
++
+ import solution
+ 
++
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+         self.assertEqual(solution.merge(solution.Output('r',delta_text='a'), solution.Output('r',delta_text='b')).delta_text, 'ab')
+ 
++
++def _pair():
++    """An old record and a newer record with every field set distinctly."""
++    old = solution.Output(
++        'req-1', delta_text='a', delta_ids=[1], text='partial', tokens=1,
++        finished=False, cached=2, first_token_at=1.25,
++        benchmark_trace=['old-trace'], benchmark_width=3, finish_reason='old-reason',
++    )
++    new = solution.Output(
++        'req-1', delta_text='b', delta_ids=[2], text='cumulative', tokens=10,
++        finished=True, cached=7, first_token_at=2.5,
++        benchmark_trace=['new-trace'], benchmark_width=8, finish_reason='stop',
++    )
++    return old, new
++
++
++class MergeConcatenatesDeltas(unittest.TestCase):
++    def test_delta_text_concatenated_old_first(self):
++        old, new = _pair()
++        self.assertEqual(solution.merge(old, new).delta_text, 'ab')
++
++    def test_delta_ids_concatenated_old_first(self):
++        old, new = _pair()
++        self.assertEqual(solution.merge(old, new).delta_ids, [1, 2])
++
++    def test_merged_delta_ids_is_a_fresh_list(self):
++        old, new = _pair()
++        merged = solution.merge(old, new)
++        merged.delta_ids.append(3)
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_ids, [2])
++
++
++class MergePreservesNewerRecord(unittest.TestCase):
++    def test_every_non_delta_field_taken_from_newer(self):
++        old, new = _pair()
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.request, new.request)
++        self.assertEqual(merged.text, new.text)
++        self.assertEqual(merged.tokens, new.tokens)
++        self.assertEqual(merged.finished, new.finished)
++        self.assertEqual(merged.cached, new.cached)
++        self.assertEqual(merged.first_token_at, new.first_token_at)
++        self.assertEqual(merged.benchmark_trace, new.benchmark_trace)
++        self.assertEqual(merged.benchmark_width, new.benchmark_width)
++        self.assertEqual(merged.finish_reason, new.finish_reason)
++
++    def test_trace_metadata_does_not_reset(self):
++        # Regression: merging used to drop benchmark_trace, benchmark_width,
++        # finish_reason and first_token_at back to their defaults.
++        old, new = _pair()
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.benchmark_trace, ['new-trace'])
++        self.assertEqual(merged.benchmark_width, 8)
++        self.assertEqual(merged.finish_reason, 'stop')
++        self.assertEqual(merged.first_token_at, 2.5)
++
++    def test_fields_follow_newer_record_even_when_old_has_values(self):
++        old = solution.Output('r', benchmark_trace=['old'], benchmark_width=1,
++                              finish_reason='old', first_token_at=9.0)
++        new = solution.Output('r', benchmark_trace=[], benchmark_width=0,
++                              finish_reason='', first_token_at=0.0)
++        merged = solution.merge(old, new)
++        self.assertEqual(merged.benchmark_trace, [])
++        self.assertEqual(merged.benchmark_width, 0)
++        self.assertEqual(merged.finish_reason, '')
++        self.assertEqual(merged.first_token_at, 0.0)
++
++
++class MergeDoesNotAlterInputs(unittest.TestCase):
++    def test_inputs_unchanged_after_merge(self):
++        old, new = _pair()
++        old_before = copy.deepcopy(old)
++        new_before = copy.deepcopy(new)
++        merged = solution.merge(old, new)
++        self.assertIsNot(merged, new)
++        self.assertEqual(old, old_before)
++        self.assertEqual(new, new_before)
++
++
++class MergeCarriesFutureFields(unittest.TestCase):
++    def test_metadata_fields_added_later_survive_automatically(self):
++        # Simulates a future field added to the record: merge must carry it
++        # over from the newer record without any change to merge().
++        @dataclasses.dataclass
++        class Extended(solution.Output):
++            future_metadata: str = 'x'
++
++        old = Extended('r', delta_text='a', future_metadata='old')
++        new = Extended('r', delta_text='b', future_metadata='new',
++                       benchmark_trace=['t'])
++        merged = solution.merge(old, new)
++        self.assertIsInstance(merged, Extended)
++        self.assertEqual(merged.future_metadata, 'new')
++        self.assertEqual(merged.benchmark_trace, ['t'])
++        self.assertEqual(merged.delta_text, 'ab')
++
++
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

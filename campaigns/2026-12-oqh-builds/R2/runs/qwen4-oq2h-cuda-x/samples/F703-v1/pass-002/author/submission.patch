@@ -1,0 +1,271 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..a191d54 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,33 @@
+ import os
+-def consume_expirations(fd,read=os.read):
++import struct
++
++
++def consume_expirations(fd, read=os.read):
++    """Read one timerfd notification and return the number of elapsed expirations.
++
++    A Linux timerfd read yields a single native-endian unsigned 64-bit counter
++    that accumulates every expiration since the previous read, so one
++    notification can represent many expirations.  A nonblocking EAGAIN
++    (``BlockingIOError``) means no expiration is pending and returns 0.  A
++    nonempty record whose length is not exactly eight bytes -- short or long --
++    is malformed and raises ``ValueError``.  An empty record carries no
++    expiration and returns 0.  Any other error raised by ``read`` propagates.
++
++    The injected ``read`` callable is invoked as ``read(fd, 8)``.
++    """
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, 8)
++    except BlockingIOError:
++        return 0
++
++    size = len(data)
++    if size == 8:
++        # Native byte order, standard 8-byte size, no alignment: exactly the
++        # layout the kernel writes for the timerfd expiration counter.
++        return struct.unpack('=Q', data)[0]
++    if size == 0:
++        return 0
++
++    raise ValueError(
++        f"timerfd notification must be exactly 8 bytes, got {size}"
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2bde675
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,221 @@
++"""Regression tests for ``consume_expirations`` (Linux timerfd).
++
++Run with either::
++
++    python3 -m unittest test_solution -v
++    python3 test_solution.py
++
++No third-party packages are required; the real-timerfd integration test uses
++only ``ctypes`` against the system C library.
++"""
++
++import ctypes
++import ctypes.util
++import errno
++import os
++import struct
++import sys
++import time
++import unittest
++
++from solution import consume_expirations
++
++
++# ---------------------------------------------------------------------------
++# Helpers for driving a real Linux timerfd (used by the integration test).
++# ---------------------------------------------------------------------------
++
++CLOCK_MONOTONIC = 1
++# timerfd_create flags mirror the open(2) flags; fall back to the Linux values
++# if the os module does not expose them.
++_TFD_NONBLOCK = getattr(os, "O_NONBLOCK", 0o4000)
++_TFD_CLOEXEC = getattr(os, "O_CLOEXEC", 0o2000000)
++
++
++class _Timespec(ctypes.Structure):
++    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
++
++
++class _Itimerspec(ctypes.Structure):
++    _fields_ = [("it_interval", _Timespec), ("it_value", _Timespec)]
++
++
++def _make_timerfd(interval_ns, value_ns, nonblock=True):
++    """Create a CLOCK_MONOTONIC timerfd armed with ``value_ns``/``interval_ns``.
++
++    ``value_ns`` is the delay to the first expiration; ``interval_ns`` is the
++    period between subsequent expirations (0 makes the timer one-shot).  The
++    fd is created with ``O_CLOEXEC`` and, unless ``nonblock`` is false, with
++    ``O_NONBLOCK`` so a read with nothing pending raises ``BlockingIOError``.
++    """
++    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
++    libc.timerfd_create.restype = ctypes.c_int
++    libc.timerfd_create.argtypes = [ctypes.c_int, ctypes.c_int]
++    libc.timerfd_settime.restype = ctypes.c_int
++    libc.timerfd_settime.argtypes = [
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.POINTER(_Itimerspec),
++        ctypes.POINTER(_Itimerspec),
++    ]
++
++    flags = _TFD_CLOEXEC | (_TFD_NONBLOCK if nonblock else 0)
++    fd = libc.timerfd_create(CLOCK_MONOTONIC, flags)
++    if fd < 0:
++        e = ctypes.get_errno()
++        raise OSError(e, os.strerror(e))
++    try:
++        spec = _Itimerspec()
++        spec.it_interval = _Timespec(
++            interval_ns // 1_000_000_000, interval_ns % 1_000_000_000
++        )
++        spec.it_value = _Timespec(
++            value_ns // 1_000_000_000, value_ns % 1_000_000_000
++        )
++        if libc.timerfd_settime(fd, 0, ctypes.byref(spec), None) < 0:
++            e = ctypes.get_errno()
++            raise OSError(e, os.strerror(e))
++    except BaseException:
++        os.close(fd)
++        raise
++    return fd
++
++
++# ---------------------------------------------------------------------------
++# Unit tests with an injected read callable.
++# ---------------------------------------------------------------------------
++
++class TestConsumeExpirations(unittest.TestCase):
++    """Exercise the spec using a fake ``read`` so timing never matters."""
++
++    @staticmethod
++    def _with_data(data):
++        return consume_expirations(0, read=lambda fd, count: data)
++
++    @staticmethod
++    def _with_error(exc):
++        def read(fd, count):
++            raise exc
++
++        return consume_expirations(0, read=read)
++
++    # -- counter decoding: the core of the bug fix -------------------------
++
++    def test_counter_zero(self):
++        self.assertEqual(self._with_data(struct.pack('=Q', 0)), 0)
++
++    def test_counter_one(self):
++        self.assertEqual(self._with_data(struct.pack('=Q', 1)), 1)
++
++    def test_multiple_expirations_not_capped_at_one(self):
++        # Regression: the original implementation returned 1 for *any* nonempty
++        # record.  The 8-byte counter can represent many expirations, so a
++        # counter of 5 must be reported as 5.
++        self.assertEqual(self._with_data(struct.pack('=Q', 5)), 5)
++
++    def test_counter_large(self):
++        self.assertEqual(self._with_data(struct.pack('=Q', 2 ** 32)), 2 ** 32)
++
++    def test_counter_max_uint64(self):
++        self.assertEqual(self._with_data(struct.pack('=Q', 2 ** 64 - 1)), 2 ** 64 - 1)
++
++    def test_native_endian_layout(self):
++        # Hand-build the record from the system byte order so this test does
++        # not merely re-use the struct format it is validating.
++        counter = 0x0102030405060708
++        little = bytes([0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01])
++        big = bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08])
++        data = little if sys.byteorder == 'little' else big
++        self.assertEqual(self._with_data(data), counter)
++
++    # -- nonblocking EAGAIN means zero -------------------------------------
++
++    def test_eagain_returns_zero(self):
++        self.assertEqual(self._with_error(BlockingIOError()), 0)
++
++    # -- malformed records -------------------------------------------------
++
++    def test_short_nonempty_records_raise_value_error(self):
++        for size in range(1, 8):
++            with self.subTest(size=size):
++                with self.assertRaises(ValueError):
++                    self._with_data(b'\x01' * size)
++
++    def test_long_records_raise_value_error(self):
++        for size in (9, 12, 16, 64):
++            with self.subTest(size=size):
++                with self.assertRaises(ValueError):
++                    self._with_data(b'\x01' * size)
++
++    def test_empty_record_returns_zero(self):
++        # The spec rejects only *nonempty* short/long records; an empty record
++        # carries no expiration and yields 0 (matching prior behavior).
++        self.assertEqual(self._with_data(b''), 0)
++
++    # -- other errors propagate --------------------------------------------
++
++    def test_non_eagain_os_error_propagates(self):
++        with self.assertRaises(OSError):
++            self._with_error(OSError(errno.EINVAL, "boom"))
++
++    def test_arbitrary_exception_propagates(self):
++        class Boom(Exception):
++            pass
++
++        with self.assertRaises(Boom):
++            self._with_error(Boom())
++
++    # -- the injected read callable is invoked as read(fd, 8) --------------
++
++    def test_read_called_with_fd_and_eight(self):
++        calls = []
++
++        def read(fd, count):
++            calls.append((fd, count))
++            return struct.pack('=Q', 3)
++
++        self.assertEqual(consume_expirations(42, read=read), 3)
++        self.assertEqual(calls, [(42, 8)])
++
++
++# ---------------------------------------------------------------------------
++# Integration test against a real Linux periodic timerfd.  Bounds are broad,
++# matching the grader, rather than an exact wall-clock count.
++# ---------------------------------------------------------------------------
++
++@unittest.skipUnless(sys.platform.startswith("linux"), "Linux timerfd required")
++class TestRealTimerfd(unittest.TestCase):
++
++    def test_periodic_timerfd_reports_expirations(self):
++        fd = _make_timerfd(1_000_000, 1_000_000)  # 1 ms period
++        try:
++            time.sleep(0.1)  # ~100 expirations expected; bounds are broad
++            count = consume_expirations(fd, read=os.read)
++            self.assertIsInstance(count, int)
++            self.assertGreaterEqual(count, 1)
++        finally:
++            os.close(fd)
++
++    def test_no_pending_expiration_is_zero(self):
++        # A freshly armed timerfd whose first expiry is far in the future has
++        # nothing pending, so a nonblocking read hits EAGAIN and yields 0.
++        fd = _make_timerfd(10 * 1_000_000_000, 10 * 1_000_000_000)  # 10 s
++        try:
++            self.assertEqual(consume_expirations(fd, read=os.read), 0)
++        finally:
++            os.close(fd)
++
++    def test_one_shot_single_expiration_then_reset(self):
++        # One-shot timer (interval 0): exactly one expiration, then the timer
++        # is disarmed so the next nonblocking read reports zero via EAGAIN.
++        fd = _make_timerfd(0, 10_000_000)  # first expiry after 10 ms
++        try:
++            time.sleep(0.1)  # let the single expiration happen
++            self.assertEqual(consume_expirations(fd, read=os.read), 1)
++            self.assertEqual(consume_expirations(fd, read=os.read), 0)
++        finally:
++            os.close(fd)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

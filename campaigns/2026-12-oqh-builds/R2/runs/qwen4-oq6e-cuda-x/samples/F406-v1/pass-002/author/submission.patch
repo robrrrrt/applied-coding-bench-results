@@ -1,0 +1,233 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..0156eaa 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,18 @@
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    """Index regular files under *directory* as {relative POSIX path: bytes}.
++
++    Path identity is preserved exactly as the filesystem reports it: names are
++    never lowercased or casefolded, so on a case-sensitive volume ``Readme``
++    and ``README`` remain distinct entries (including in nested directories).
++    Symlinks (to files, directories, or broken targets) are excluded; only
++    regular files are indexed.
++    """
++    root = Path(directory)
++    return {
++        p.relative_to(root).as_posix(): p.read_bytes()
++        for p in root.rglob("*")
++        if p.is_file() and not p.is_symlink()
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ab24f51
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,201 @@
++"""Regression tests for ``solution.index_files``.
++
++These tests guard the case-sensitive file-indexing contract:
++
++* keys are relative POSIX paths with case preserved exactly (no
++  lowercasing / casefolding), so ``Readme`` and ``README`` stay distinct;
++* only regular files are indexed;
++* symlinks (to files, to directories, and broken ones) are excluded.
++
++The case-collision tests require a case-sensitive volume. When the default
++volume is not case-sensitive they create a temporary case-sensitive APFS
++disk image, and skip cleanly if such a volume cannot be provisioned.
++
++Run with::
++
++    python3 -I -m unittest test_solution -v
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++
++# Make the module under test importable regardless of how the tests are
++# invoked (including ``python3 -I``, which does not add the script directory
++# to ``sys.path``).
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from solution import index_files
++
++
++def _volume_is_case_sensitive(directory):
++    """Return True if *directory* lives on a case-sensitive volume."""
++    d = Path(directory)
++    a = d / "CaseProbe_Aa1"
++    b = d / "caseprobe_aa1"
++    try:
++        a.write_bytes(b"1")
++        b.write_bytes(b"2")
++        return a.read_bytes() == b"1" and b.read_bytes() == b"2"
++    except OSError:
++        return False
++    finally:
++        for p in (a, b):
++            try:
++                p.unlink()
++            except OSError:
++                pass
++
++
++def _mount_case_sensitive_image():
++    """Create and mount a case-sensitive APFS disk image.
++
++    Returns ``(dmg_path, mount_point)``. Raises ``RuntimeError`` on failure.
++    """
++    if sys.platform != "darwin":
++        raise RuntimeError("case-sensitive disk images require macOS")
++    volname = "idxcase" + os.urandom(4).hex()
++    dmg = os.path.join(tempfile.gettempdir(), volname + ".dmg")
++    try:
++        subprocess.run(
++            ["hdiutil", "create", "-size", "64m",
++             "-fs", "Case-sensitive APFS", "-volname", volname, dmg],
++            check=True, capture_output=True,
++        )
++        subprocess.run(
++            ["hdiutil", "attach", dmg, "-nobrowse"],
++            check=True, capture_output=True, text=True,
++        )
++    except (subprocess.CalledProcessError, FileNotFoundError, OSError) as exc:
++        if os.path.exists(dmg):
++            try:
++                os.unlink(dmg)
++            except OSError:
++                pass
++        raise RuntimeError(f"hdiutil failed: {exc}") from exc
++    mount_point = f"/Volumes/{volname}"
++    for _ in range(50):  # hdiutil attach is synchronous; poll just in case
++        if os.path.isdir(mount_point):
++            return dmg, mount_point
++        time.sleep(0.1)
++    subprocess.run(["hdiutil", "detach", mount_point], capture_output=True)
++    raise RuntimeError(f"case-sensitive volume did not mount at {mount_point}")
++
++
++def _detach_image(dmg, mount_point):
++    subprocess.run(["hdiutil", "detach", mount_point], capture_output=True)
++    if os.path.exists(dmg):
++        try:
++            os.unlink(dmg)
++        except OSError:
++            pass
++
++
++class IndexFilesTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++
++    def _write(self, relpath, data=b""):
++        p = self.root / relpath
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_bytes(data)
++        return p
++
++    # --- behavior that holds on any volume -------------------------------
++
++    def test_indexes_regular_files_with_relative_posix_paths(self):
++        self._write("a.txt", b"A")
++        self._write("sub/b.txt", b"B")
++        self._write("sub/deep/c.txt", b"C")
++        self.assertEqual(
++            index_files(self.root),
++            {"a.txt": b"A", "sub/b.txt": b"B", "sub/deep/c.txt": b"C"},
++        )
++
++    def test_preserves_file_name_case(self):
++        # Regression: the buggy implementation casefolded keys, turning
++        # "Readme.txt" into "readme.txt" and "MiXeD/NoTe" into "mixed/note".
++        self._write("Readme.txt", b"x")
++        self._write("MiXeD/NoTe", b"y")
++        result = index_files(self.root)
++        self.assertEqual(set(result), {"Readme.txt", "MiXeD/NoTe"})
++
++    def test_excludes_symlink_to_file(self):
++        self._write("real.txt", b"R")
++        os.symlink(self.root / "real.txt", self.root / "link.txt")
++        self.assertEqual(index_files(self.root), {"real.txt": b"R"})
++
++    def test_excludes_symlink_to_directory(self):
++        self._write("realdir/inner.txt", b"I")
++        os.symlink(self.root / "realdir", self.root / "linkdir")
++        result = index_files(self.root)
++        self.assertEqual(result, {"realdir/inner.txt": b"I"})
++        self.assertNotIn("linkdir/inner.txt", result)
++
++    def test_excludes_broken_symlink(self):
++        os.symlink(self.root / "does-not-exist", self.root / "broken")
++        self._write("ok.txt", b"O")
++        self.assertEqual(index_files(self.root), {"ok.txt": b"O"})
++
++    def test_includes_hidden_files(self):
++        self._write(".hidden", b"H")
++        self._write("sub/.dotfile", b"D")
++        self.assertEqual(
++            index_files(self.root),
++            {".hidden": b"H", "sub/.dotfile": b"D"},
++        )
++
++    def test_excludes_non_regular_files(self):
++        self._write("regular.txt", b"R")
++        os.mkfifo(self.root / "a_fifo")
++        self.assertEqual(index_files(self.root), {"regular.txt": b"R"})
++
++    def test_empty_directory_returns_empty_dict(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_accepts_str_and_path(self):
++        self._write("a.txt", b"A")
++        self.assertEqual(index_files(str(self.root)), index_files(self.root))
++
++    # --- behavior that needs a case-sensitive volume ---------------------
++
++    def _case_sensitive_root(self):
++        """Return a directory on a case-sensitive volume, or skip the test."""
++        if _volume_is_case_sensitive(self.root):
++            return self.root
++        try:
++            dmg, mount = _mount_case_sensitive_image()
++        except RuntimeError as exc:
++            self.skipTest(f"no case-sensitive volume available: {exc}")
++        self.addCleanup(_detach_image, dmg, mount)
++        if not _volume_is_case_sensitive(mount):
++            self.skipTest("provisioned volume is not case-sensitive")
++        return Path(mount)
++
++    def test_case_collisions_are_distinct_files(self):
++        root = self._case_sensitive_root()
++        (root / "Readme").write_bytes(b"mixed")
++        (root / "README").write_bytes(b"upper")
++        (root / "readme").write_bytes(b"lower")
++        self.assertEqual(
++            index_files(root),
++            {"Readme": b"mixed", "README": b"upper", "readme": b"lower"},
++        )
++
++    def test_case_collisions_in_nested_directories(self):
++        root = self._case_sensitive_root()
++        sub = root / "Sub"
++        sub.mkdir()
++        (sub / "Note").write_bytes(b"1")
++        (sub / "NOTE").write_bytes(b"2")
++        self.assertEqual(index_files(root), {"Sub/Note": b"1", "Sub/NOTE": b"2"})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

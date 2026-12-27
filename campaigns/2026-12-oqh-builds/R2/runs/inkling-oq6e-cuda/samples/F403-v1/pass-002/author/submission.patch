@@ -1,0 +1,167 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..0a4e57d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,40 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    old_timeout = sock.gettimeout()
++    old_blocking = sock.getblocking()
++    sock.setblocking(False)
++    out = []
+     try:
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(sock.fileno(), filter=select.KQ_FILTER_READ,
++                                 flags=select.KQ_EV_ADD)
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                eof = False
++                try:
++                    while True:
++                        data = sock.recv(4096)
++                        if not data:
++                            eof = True
++                            break
++                        out.append(data)
++                except BlockingIOError:
++                    pass
++                if eof:
++                    return b''.join(out)
++                remain = deadline - time.monotonic()
++                if remain <= 0:
++                    raise TimeoutError()
++                events = queue.control(None, 1, remain)
++                if not events:
++                    raise TimeoutError()
++    finally:
++        if old_timeout is None:
++            sock.setblocking(old_blocking)
++        else:
++            sock.settimeout(old_timeout)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..277cfbc
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,101 @@
++import socket
++import threading
++import unittest
++
++from solution import read_to_eof
++
++
++def _send_in_background(peer, payload):
++    """Send payload then shut down the peer's write side, in a thread.
++
++    The kernel buffer is smaller than the payload, so sendall would block
++    until the reader drains; sending from a thread avoids that deadlock.
++    """
++    def _send():
++        try:
++            peer.sendall(payload)
++        finally:
++            try:
++                peer.shutdown(socket.SHUT_WR)
++            except OSError:
++                pass
++
++    thread = threading.Thread(target=_send, daemon=True)
++    thread.start()
++    return thread
++
++
++class ReadToEofTests(unittest.TestCase):
++    def setUp(self):
++        self.sock, self.peer = socket.socketpair()
++
++    def tearDown(self):
++        for s in (self.sock, self.peer):
++            try:
++                s.close()
++            except OSError:
++                pass
++
++    def test_returns_all_bytes_before_eof(self):
++        payload = b'x' * 100000
++        thread = _send_in_background(self.peer, payload)
++        self.assertEqual(read_to_eof(self.sock, timeout=5), payload)
++        thread.join(timeout=5)
++
++    def test_ev_eof_with_buffered_data_returns_all_bytes(self):
++        # Regression: EV_EOF can arrive alongside unread buffered bytes;
++        # those bytes must not be discarded.
++        payload = b'y' * 65536
++        thread = _send_in_background(self.peer, payload)
++        self.assertEqual(read_to_eof(self.sock, timeout=5), payload)
++        thread.join(timeout=5)
++
++    def test_empty_stream_returns_empty_bytes(self):
++        self.peer.shutdown(socket.SHUT_WR)
++        self.assertEqual(read_to_eof(self.sock, timeout=5), b'')
++
++    def test_timeout_raises_when_peer_stays_open(self):
++        with self.assertRaises(TimeoutError):
++            read_to_eof(self.sock, timeout=0.2)
++
++    def test_socket_remains_open_after_eof(self):
++        thread = _send_in_background(self.peer, b'data')
++        read_to_eof(self.sock, timeout=5)
++        thread.join(timeout=5)
++        self.assertNotEqual(self.sock.fileno(), -1)
++
++    def test_restores_blocking_mode_and_timeout_on_success(self):
++        self.sock.settimeout(0.5)
++        thread = _send_in_background(self.peer, b'data')
++        read_to_eof(self.sock, timeout=5)
++        thread.join(timeout=5)
++        self.assertEqual(self.sock.gettimeout(), 0.5)
++
++    def test_restores_nonblocking_mode_on_success(self):
++        self.sock.setblocking(False)
++        thread = _send_in_background(self.peer, b'data')
++        read_to_eof(self.sock, timeout=5)
++        thread.join(timeout=5)
++        self.assertEqual(self.sock.gettimeout(), 0.0)
++
++    def test_restores_blocking_mode_and_timeout_on_timeout(self):
++        self.sock.settimeout(0.5)
++        with self.assertRaises(TimeoutError):
++            read_to_eof(self.sock, timeout=0.2)
++        self.assertEqual(self.sock.gettimeout(), 0.5)
++
++    def test_restores_nonblocking_mode_on_timeout(self):
++        self.sock.setblocking(False)
++        with self.assertRaises(TimeoutError):
++            read_to_eof(self.sock, timeout=0.2)
++        self.assertEqual(self.sock.gettimeout(), 0.0)
++
++    def test_default_blocking_socket_restored(self):
++        thread = _send_in_background(self.peer, b'data')
++        read_to_eof(self.sock, timeout=5)
++        thread.join(timeout=5)
++        self.assertIsNone(self.sock.gettimeout())
++
++
++if __name__ == '__main__':
++    unittest.main()

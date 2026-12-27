@@ -1,0 +1,272 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..2325e27 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,81 @@
+ import zlib
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    data = b''.join(chunks)
++    n = len(data)
++    pos = 0
++    out = []
++
++    while pos < n:
++        rest = data[pos:]
++        if not rest:
++            break
++        # Zero padding is permitted only at the very end.
++        if rest.count(b'\x00') == len(rest):
++            break
++
++        # --- fixed header ---
++        if len(rest) < 10:
++            raise ValueError('truncated gzip header')
++        if rest[0] != 0x1f or rest[1] != 0x8b:
++            raise ValueError('invalid gzip magic')
++        method = rest[2]
++        flags = rest[3]
++        if method != 8:
++            raise ValueError('unsupported compression method')
++        if flags & 0xE0:
++            raise ValueError('reserved flag bits set')
++        p = 10  # magic(2) method(1) flags(1) mtime(4) xfl(1) os(1)
++
++        # --- optional fields ---
++        if flags & 0x04:  # FEXTRA
++            if len(rest) < p + 2:
++                raise ValueError('truncated FEXTRA field')
++            xlen = rest[p] | (rest[p + 1] << 8)
++            p += 2
++            if len(rest) < p + xlen:
++                raise ValueError('truncated FEXTRA field')
++            p += xlen
++        if flags & 0x08:  # FNAME
++            end = rest.find(b'\x00', p)
++            if end == -1:
++                raise ValueError('truncated FNAME field')
++            p = end + 1
++        if flags & 0x10:  # FCOMMENT
++            end = rest.find(b'\x00', p)
++            if end == -1:
++                raise ValueError('truncated FCOMMENT field')
++            p = end + 1
++        if flags & 0x02:  # FHCRC
++            if len(rest) < p + 2:
++                raise ValueError('truncated FHCRC field')
++            header_crc = rest[p] | (rest[p + 1] << 8)
++            if (zlib.crc32(rest[:p]) & 0xffff) != header_crc:
++                raise ValueError('header CRC mismatch')
++            p += 2
++
++        # --- deflate payload ---
++        decompressor = zlib.decompressobj(-15)
++        try:
++            payload = decompressor.decompress(rest[p:])
++        except zlib.error as e:
++            raise ValueError('corrupt deflate payload') from e
++        if not decompressor.eof:
++            raise ValueError('truncated deflate payload')
++        tail = decompressor.unused_data
++
++        # --- trailer: CRC32 + ISIZE ---
++        if len(tail) < 8:
++            raise ValueError('truncated trailer')
++        crc = tail[0] | (tail[1] << 8) | (tail[2] << 16) | (tail[3] << 24)
++        isize = tail[4] | (tail[5] << 8) | (tail[6] << 16) | (tail[7] << 24)
++        if zlib.crc32(payload) & 0xffffffff != crc:
++            raise ValueError('CRC mismatch')
++        if len(payload) & 0xffffffff != isize:
++            raise ValueError('ISIZE mismatch')
++
++        out.append(payload)
++        pos = n - len(tail) + 8
++
++    return b''.join(out)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..4fc1697
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,178 @@
++import unittest
++import zlib
++
++from solution import decode_gzip
++
++
++def make_gzip(payload, *, extra=None, fname=None, comment=None, fhcrc=False,
++              mtime=0, xfl=0, os=0):
++    flags = 0
++    if extra is not None:
++        flags |= 0x04
++    if fname is not None:
++        flags |= 0x08
++    if comment is not None:
++        flags |= 0x10
++    if fhcrc:
++        flags |= 0x02
++    header = (b'\x1f\x8b' + b'\x08' + bytes([flags])
++              + mtime.to_bytes(4, 'little') + bytes([xfl, os]))
++    if extra is not None:
++        header += len(extra).to_bytes(2, 'little') + extra
++    if fname is not None:
++        header += fname + b'\x00'
++    if comment is not None:
++        header += comment + b'\x00'
++    if fhcrc:
++        header += (zlib.crc32(header) & 0xffff).to_bytes(2, 'little')
++    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
++    deflated = compressor.compress(payload) + compressor.flush()
++    trailer = (zlib.crc32(payload) & 0xffffffff).to_bytes(4, 'little') \
++        + (len(payload) & 0xffffffff).to_bytes(4, 'little')
++    return header + deflated + trailer
++
++
++class TestDecodeGzip(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b'')
++        self.assertEqual(decode_gzip([b'']), b'')
++        self.assertEqual(decode_gzip([b'', b'', b'']), b'')
++
++    def test_single_member(self):
++        payload = b'hello world'
++        self.assertEqual(decode_gzip([make_gzip(payload)]), payload)
++
++    def test_split_chunks_single_bytes(self):
++        payload = b'hello world'
++        member = make_gzip(payload)
++        self.assertEqual(
++            decode_gzip([member[i:i + 1] for i in range(len(member))]), payload)
++
++    def test_split_chunks_at_every_point(self):
++        payload = b'hello world'
++        member = make_gzip(payload)
++        for i in range(len(member) + 1):
++            self.assertEqual(
++                decode_gzip([member[:i], member[i:]]), payload)
++
++    def test_concatenated_members(self):
++        p1, p2, p3 = b'first', b'second', b'third'
++        member = make_gzip(p1) + make_gzip(p2) + make_gzip(p3)
++        self.assertEqual(decode_gzip([member]), p1 + p2 + p3)
++
++    def test_empty_member(self):
++        self.assertEqual(decode_gzip([make_gzip(b'')]), b'')
++
++    def test_empty_member_between_members(self):
++        member = make_gzip(b'a') + make_gzip(b'') + make_gzip(b'b')
++        self.assertEqual(decode_gzip([member]), b'ab')
++
++    def test_concatenated_members_split_across_chunks(self):
++        p1, p2 = b'one', b'two'
++        member = make_gzip(p1) + make_gzip(p2)
++        # split at every point across chunk boundary
++        for i in range(len(member) + 1):
++            self.assertEqual(
++                decode_gzip([member[:i], member[i:]]), p1 + p2)
++
++    def test_zero_padding_at_end(self):
++        member = make_gzip(b'hello')
++        self.assertEqual(decode_gzip([member + b'\x00' * 100]), b'hello')
++
++    def test_zero_padding_only(self):
++        self.assertEqual(decode_gzip([b'\x00' * 50]), b'')
++
++    def test_concatenated_members_with_padding(self):
++        member = make_gzip(b'one') + make_gzip(b'two') + b'\x00' * 10
++        self.assertEqual(decode_gzip([member]), b'onetwo')
++
++    def test_corrupt_crc(self):
++        member = make_gzip(b'hello')
++        bad = member[:-8] + bytes([member[-8] ^ 0xff]) + member[-7:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_bad_isize(self):
++        member = make_gzip(b'hello')
++        bad = member[:-4] + b'\x00\x00\x00\x00'
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_truncated_header(self):
++        member = make_gzip(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:5]])
++
++    def test_truncated_deflate_payload(self):
++        payload = b'hello' * 100
++        member = make_gzip(payload)
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:15]])
++
++    def test_truncated_trailer(self):
++        member = make_gzip(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:-4]])
++
++    def test_nonzero_trailing_garbage(self):
++        member = make_gzip(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([member + b'\x01\x02'])
++
++    def test_nonzero_garbage_between_members(self):
++        member = make_gzip(b'one') + b'\x01\x02' + make_gzip(b'two')
++        with self.assertRaises(ValueError):
++            decode_gzip([member])
++
++    def test_invalid_magic(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b'\x00\x00\x08' + b'\x00' * 10])
++
++    def test_bad_method(self):
++        member = make_gzip(b'hello')
++        bad = member[:2] + b'\x09' + member[3:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_reserved_flags(self):
++        member = make_gzip(b'hello')
++        bad = member[:3] + bytes([member[3] | 0xE0]) + member[4:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_fextra(self):
++        member = make_gzip(b'hello', extra=b'\x01\x02\x03\x04')
++        self.assertEqual(decode_gzip([member]), b'hello')
++
++    def test_fname(self):
++        member = make_gzip(b'hello', fname=b'original.txt')
++        self.assertEqual(decode_gzip([member]), b'hello')
++
++    def test_fcomment(self):
++        member = make_gzip(b'hello', comment=b'a comment')
++        self.assertEqual(decode_gzip([member]), b'hello')
++
++    def test_fhcrc(self):
++        member = make_gzip(b'hello', fhcrc=True)
++        self.assertEqual(decode_gzip([member]), b'hello')
++
++    def test_fhcrc_corrupt(self):
++        member = make_gzip(b'hello', fhcrc=True)
++        # fixed header is 10 bytes; the 2-byte CRC follows it
++        bad = member[:10] + b'\xff\xff' + member[12:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_all_optional_fields(self):
++        member = make_gzip(b'hello', extra=b'\xde\xad', fname=b'f.txt',
++                           comment=b'note', fhcrc=True)
++        self.assertEqual(decode_gzip([member]), b'hello')
++
++    def test_large_payload(self):
++        payload = b'x' * 100000
++        member = make_gzip(payload)
++        self.assertEqual(decode_gzip([member]), payload)
++
++
++if __name__ == '__main__':
++    unittest.main()

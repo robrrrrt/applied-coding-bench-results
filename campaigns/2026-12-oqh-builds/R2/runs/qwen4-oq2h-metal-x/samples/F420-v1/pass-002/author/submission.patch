@@ -1,0 +1,287 @@
+diff --git a/solution.go b/solution.go
+index bcc4630..d7e779e 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,27 @@
+ package reader
++
+ import "io"
++
++// ReadAll reads from r until an error or EOF and returns the data read.
++//
++// A Read call may legitimately return both n > 0 and a non-nil error, so the
++// bytes are always appended before the error is examined. io.EOF ends the read
++// successfully; any other error returns the data collected so far together with
++// that same error. Short reads and occasional (0, nil) reads are handled as
++// normal progress and never terminate the loop early.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }
+diff --git a/solution_test.go b/solution_test.go
+new file mode 100644
+index 0000000..9ec67a3
+--- /dev/null
++++ b/solution_test.go
+@@ -0,0 +1,239 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"strings"
++	"testing"
++)
++
++// chunk is one Read response: the bytes to deliver plus the error to report
++// alongside them. A non-nil err paired with len(data) > 0 is the case the
++// regression tests below exercise.
++type chunk struct {
++	data []byte
++	err  error
++}
++
++// stepReader is a hand-written io.Reader that replays a fixed sequence of Read
++// responses, including short reads, (0, nil) reads, and reads that return
++// bytes together with an error. It deliberately does not rely on any particular
++// reader implementation.
++type stepReader struct {
++	chunks []chunk
++	i      int
++}
++
++func (s *stepReader) Read(p []byte) (int, error) {
++	if s.i >= len(s.chunks) {
++		return 0, io.EOF
++	}
++	c := s.chunks[s.i]
++	s.i++
++	n := copy(p, c.data)
++	return n, c.err
++}
++
++// errBoom is a non-EOF error used to check that ReadAll returns the very same
++// error value it received.
++var errBoom = errors.New("boom")
++
++func TestReadAllPreservesBytesReturnedWithEOF(t *testing.T) {
++	// One Read that delivers all data and io.EOF together. The old code
++	// discarded these bytes because it checked err before appending.
++	r := &stepReader{chunks: []chunk{{data: []byte("hello"), err: io.EOF}}}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "hello" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "hello")
++	}
++}
++
++func TestReadAllPreservesBytesReturnedWithEOFAfterEarlierReads(t *testing.T) {
++	r := &stepReader{chunks: []chunk{
++		{data: []byte("abc")},
++		{data: []byte("def"), err: io.EOF},
++	}}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "abcdef" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "abcdef")
++	}
++}
++
++func TestReadAllPreservesBytesReturnedWithNonEOFError(t *testing.T) {
++	// Partial data plus a real error: the bytes must survive and the same
++	// error must be returned.
++	r := &stepReader{chunks: []chunk{
++		{data: []byte("abc")},
++		{data: []byte("def"), err: errBoom},
++	}}
++
++	got, err := ReadAll(r)
++	if err != errBoom {
++		t.Fatalf("ReadAll() error = %v, want %v", err, errBoom)
++	}
++	if string(got) != "abcdef" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "abcdef")
++	}
++}
++
++func TestReadAllShortReads(t *testing.T) {
++	// Reader that delivers one byte per call, far below the internal buffer.
++	data := strings.Repeat("x", 200)
++	r := &stepReader{chunks: splitChunks(data, 1)}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != data {
++		t.Fatalf("ReadAll() length = %d, want %d", len(got), len(data))
++	}
++}
++
++func TestReadAllOccasionalZeroNilReads(t *testing.T) {
++	// (0, nil) is a valid Read result and must not terminate the loop or
++	// corrupt progress.
++	r := &stepReader{chunks: []chunk{
++		{data: nil},
++		{data: nil},
++		{data: []byte("abc")},
++		{data: nil},
++		{data: []byte("def")},
++		{data: nil, err: io.EOF},
++	}}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "abcdef" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "abcdef")
++	}
++}
++
++func TestReadAllZeroNilReadsThenEOF(t *testing.T) {
++	r := &stepReader{chunks: []chunk{
++		{data: nil},
++		{data: nil},
++		{data: nil, err: io.EOF},
++	}}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll() = %q, want empty", string(got))
++	}
++}
++
++func TestReadAllEmptyReader(t *testing.T) {
++	got, err := ReadAll(strings.NewReader(""))
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll() = %q, want empty", string(got))
++	}
++}
++
++func TestReadAllBytesReader(t *testing.T) {
++	want := "the quick brown fox jumps over the lazy dog"
++	got, err := ReadAll(bytes.NewReader([]byte(want)))
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != want {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), want)
++	}
++}
++
++func TestReadAllLargeData(t *testing.T) {
++	// Data far larger than the internal buffer, so accumulation across many
++	// iterations must be complete.
++	want := bytes.Repeat([]byte("abcdefghij"), 500)
++	got, err := ReadAll(bytes.NewReader(want))
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll() length = %d, want %d", len(got), len(want))
++	}
++}
++
++func TestReadAllEOFExactlyAtBufferBoundary(t *testing.T) {
++	// Exactly one full buffer of bytes delivered together with io.EOF.
++	want := bytes.Repeat([]byte("z"), 64)
++	r := &stepReader{chunks: []chunk{{data: want, err: io.EOF}}}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), string(want))
++	}
++}
++
++func TestReadAllMixedShortReadsWithEOFAfterBuffer(t *testing.T) {
++	// Several short reads fill past the buffer boundary, then a final read
++	// returns bytes together with io.EOF.
++	chunks := []chunk{
++		{data: []byte("abc")},
++		{data: []byte("defgh")},
++		{data: []byte("ijklmnop"), err: io.EOF},
++	}
++	r := &stepReader{chunks: chunks}
++
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "abcdefghijklmnop" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "abcdefghijklmnop")
++	}
++}
++
++func TestReadAllNonEOFErrorIdentity(t *testing.T) {
++	// The returned error must be the exact value the reader produced.
++	custom := &customError{msg: "custom failure"}
++	r := &stepReader{chunks: []chunk{
++		{data: []byte("partial"), err: custom},
++	}}
++
++	got, err := ReadAll(r)
++	if err != custom {
++		t.Fatalf("ReadAll() error = %v, want %v", err, custom)
++	}
++	if string(got) != "partial" {
++		t.Fatalf("ReadAll() = %q, want %q", string(got), "partial")
++	}
++}
++
++type customError struct{ msg string }
++
++func (e *customError) Error() string { return e.msg }
++
++// splitChunks breaks s into pieces of size n, with io.EOF attached to the last
++// piece so the reader terminates cleanly.
++func splitChunks(s string, n int) []chunk {
++	var chunks []chunk
++	for i := 0; i < len(s); i += n {
++		end := i + n
++		if end > len(s) {
++			end = len(s)
++		}
++		chunks = append(chunks, chunk{data: []byte(s[i:end])})
++	}
++	chunks = append(chunks, chunk{data: nil, err: io.EOF})
++	return chunks
++}

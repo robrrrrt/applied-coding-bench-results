@@ -1,0 +1,167 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..117beca 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,32 @@
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    leaf_path = Path(leaf).resolve()
++    mount_path = Path(mount).resolve()
++    if leaf_path != mount_path and mount_path not in leaf_path.parents:
++        raise ValueError(f"leaf {leaf} is not within mount {mount}")
++
++    cpu = host_cpus
++    memory = host_memory
++
++    current = leaf_path
++    while True:
++        cpu_file = current / 'cpu.max'
++        if cpu_file.exists():
++            parts = cpu_file.read_text().split()
++            quota, period = parts[0], parts[1]
++            if quota != 'max':
++                cpu = min(cpu, int(quota) / int(period))
++
++        memory_file = current / 'memory.max'
++        if memory_file.exists():
++            value = memory_file.read_text().strip()
++            if value != 'max':
++                memory = min(memory, int(value))
++
++        if current == mount_path:
++            break
++        current = current.parent
++
++    return cpu, memory
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..25bc5c7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,115 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def make_tree(self, spec):
++        """spec: {relative_dir: {'cpu.max': 'quota period', 'memory.max': value}}"""
++        for rel, files in spec.items():
++            d = self.root / rel
++            d.mkdir(parents=True, exist_ok=True)
++            for name, content in files.items():
++                (d / name).write_text(content)
++        return self.root
++
++    def test_leaf_only_limits(self):
++        self.make_tree({
++            'mount/leaf': {'cpu.max': '200000 100000', 'memory.max': '500'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 4.0, 1000)
++        self.assertEqual(cpu, 2.0)
++        self.assertEqual(memory, 500)
++
++    def test_ancestor_limits_apply(self):
++        self.make_tree({
++            'mount': {'cpu.max': '100000 100000', 'memory.max': '800'},
++            'mount/parent': {'cpu.max': '300000 100000', 'memory.max': '600'},
++            'mount/parent/leaf': {'cpu.max': '500000 100000', 'memory.max': '700'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/parent/leaf', self.root / 'mount', 8.0, 1000)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 600)
++
++    def test_fractional_cpu_kept(self):
++        self.make_tree({
++            'mount/leaf': {'cpu.max': '150000 100000'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 4.0, 1000)
++        self.assertEqual(cpu, 1.5)
++        self.assertEqual(memory, 1000)
++
++    def test_max_values_impose_no_limit(self):
++        self.make_tree({
++            'mount': {'cpu.max': 'max 100000', 'memory.max': 'max'},
++            'mount/leaf': {'cpu.max': 'max 100000', 'memory.max': 'max'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 2.5, 400)
++        self.assertEqual(cpu, 2.5)
++        self.assertEqual(memory, 400)
++
++    def test_missing_files_impose_no_limit(self):
++        self.make_tree({
++            'mount': {'cpu.max': '100000 100000'},
++            'mount/leaf': {},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 4.0, 1000)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 1000)
++
++    def test_host_limits_apply_when_no_ancestor_limits(self):
++        self.make_tree({'mount/leaf': {}})
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 3.0, 256)
++        self.assertEqual(cpu, 3.0)
++        self.assertEqual(memory, 256)
++
++    def test_leaf_equal_to_mount_allowed(self):
++        self.make_tree({
++            'mount': {'cpu.max': '100000 100000', 'memory.max': '128'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount', self.root / 'mount', 4.0, 1000)
++        self.assertEqual(cpu, 1.0)
++        self.assertEqual(memory, 128)
++
++    def test_leaf_outside_mount_raises(self):
++        self.make_tree({
++            'mount/leaf': {},
++            'other': {},
++        })
++        with self.assertRaises(ValueError):
++            effective_limits(self.root / 'other', self.root / 'mount', 4.0, 1000)
++
++    def test_mount_outside_leaf_raises(self):
++        self.make_tree({
++            'mount/leaf': {},
++        })
++        with self.assertRaises(ValueError):
++            effective_limits(self.root / 'mount/leaf', self.root / 'mount/leaf/child', 4.0, 1000)
++
++    def test_zero_memory_limit(self):
++        self.make_tree({
++            'mount/leaf': {'memory.max': '0'},
++        })
++        cpu, memory = effective_limits(
++            self.root / 'mount/leaf', self.root / 'mount', 4.0, 1000)
++        self.assertEqual(memory, 0)
++
++
++if __name__ == '__main__':
++    unittest.main()

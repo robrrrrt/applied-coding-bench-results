@@ -1,0 +1,173 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..b716248 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,31 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    # Route through exactly one alias lookup.
++    resolved = aliases.get(requested, requested)
++    served = resolved
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        # Only Unavailable activates fallback; any other error propagates.
++        # Errors raised here (including Unavailable from the fallback
++        # engine) propagate out of complete().
++        served = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if served != resolved:
++        # Fell back to a different actual engine: identify the serving
++        # model in the body and headers. Ordinary alias resolution must
++        # not add these fields.
++        body['serving_model_id'] = served
++        headers['x-serving-model'] = served
++
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': served, 'tokens': tokens},
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f5f563a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,124 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class StubEngine:
++    """Test double for an engine: returns (text, tokens) or raises error."""
++
++    def __init__(self, text='generated', tokens=7, error=None, fail_times=1):
++        self.text = text
++        self.tokens = tokens
++        self.error = error
++        self.fail_times = fail_times
++        self.calls = 0
++        self.last_prompt = None
++
++    def generate(self, prompt):
++        self.calls += 1
++        self.last_prompt = prompt
++        if self.error is not None and self.calls <= self.fail_times:
++            raise self.error
++        return self.text, self.tokens
++
++
++class RoutingTests(unittest.TestCase):
++    def test_routes_to_requested_engine_without_aliases(self):
++        engine = StubEngine(text='hello', tokens=5)
++        result = complete('m', {}, {'m': engine}, 'm', 'p')
++        self.assertEqual(result['body'], {'model': 'm', 'text': 'hello', 'tokens': 5})
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting'], {'engine': 'm', 'tokens': 5})
++        self.assertEqual(engine.calls, 1)
++        self.assertEqual(engine.last_prompt, 'p')
++
++    def test_alias_resolution_keeps_public_model_and_actual_engine(self):
++        engine = StubEngine(text='hi', tokens=3)
++        result = complete('public', {'public': 'actual'}, {'actual': engine}, 'backup', 'p')
++        # Public model stays the requested name; no serving fields added.
++        self.assertEqual(result['body'], {'model': 'public', 'text': 'hi', 'tokens': 3})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        # Accounting records the actual engine, not the requested name.
++        self.assertEqual(result['accounting'], {'engine': 'actual', 'tokens': 3})
++
++    def test_only_one_alias_lookup_is_performed(self):
++        b = StubEngine(text='from-b', tokens=2)
++        c = StubEngine(text='from-c', tokens=4)
++        result = complete('a', {'a': 'b', 'b': 'c'}, {'b': b, 'c': c}, 'b', 'p')
++        self.assertEqual(result['body']['text'], 'from-b')
++        self.assertEqual(result['accounting']['engine'], 'b')
++        self.assertEqual(b.calls, 1)
++        self.assertEqual(c.calls, 0)
++
++
++class FallbackTests(unittest.TestCase):
++    def test_fallback_to_different_engine_marks_serving_model(self):
++        primary = StubEngine(error=Unavailable())
++        backup = StubEngine(text='fb', tokens=9)
++        result = complete('primary', {}, {'primary': primary, 'backup': backup}, 'backup', 'p')
++        # Public model remains the requested name.
++        self.assertEqual(result['body']['model'], 'primary')
++        # Text and token counts come from the engine that actually served.
++        self.assertEqual(result['body']['text'], 'fb')
++        self.assertEqual(result['body']['tokens'], 9)
++        # Fallback to a different actual engine adds serving identity.
++        self.assertEqual(result['body']['serving_model_id'], 'backup')
++        self.assertEqual(result['headers'], {'x-serving-model': 'backup'})
++        self.assertEqual(result['accounting'], {'engine': 'backup', 'tokens': 9})
++        self.assertEqual(primary.calls, 1)
++        self.assertEqual(backup.calls, 1)
++
++    def test_fallback_after_alias_resolution(self):
++        primary = StubEngine(error=Unavailable())
++        backup = StubEngine(text='x', tokens=1)
++        result = complete('public', {'public': 'primary'}, {'primary': primary, 'backup': backup}, 'backup', 'p')
++        self.assertEqual(result['body']['model'], 'public')
++        self.assertEqual(result['body']['serving_model_id'], 'backup')
++        self.assertEqual(result['headers']['x-serving-model'], 'backup')
++        self.assertEqual(result['accounting']['engine'], 'backup')
++
++    def test_fallback_engine_not_called_when_primary_succeeds(self):
++        primary = StubEngine(text='ok', tokens=1)
++        backup = StubEngine(error=AssertionError('should not be called'))
++        result = complete('primary', {}, {'primary': primary, 'backup': backup}, 'backup', 'p')
++        self.assertEqual(result['body']['text'], 'ok')
++        self.assertEqual(result['headers'], {})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(backup.calls, 0)
++
++    def test_fallback_error_propagates(self):
++        primary = StubEngine(error=Unavailable())
++        backup = StubEngine(error=Unavailable())
++        with self.assertRaises(Unavailable):
++            complete('primary', {}, {'primary': primary, 'backup': backup}, 'backup', 'p')
++        # The fallback was attempted before its error propagated.
++        self.assertEqual(backup.calls, 1)
++
++    def test_non_unavailable_error_propagates_without_fallback(self):
++        primary = StubEngine(error=RuntimeError('boom'))
++        backup = StubEngine()
++        with self.assertRaises(RuntimeError):
++            complete('primary', {}, {'primary': primary, 'backup': backup}, 'backup', 'p')
++        self.assertEqual(backup.calls, 0)
++
++    def test_fallback_to_same_engine_adds_no_serving_fields(self):
++        # Stateful engine: fails once, then succeeds. Fallback is the same
++        # engine, so the actual engine did not change — no serving fields.
++        engine = StubEngine(text='second', tokens=2, error=Unavailable(), fail_times=1)
++        result = complete('m', {}, {'m': engine}, 'm', 'p')
++        self.assertEqual(result['body'], {'model': 'm', 'text': 'second', 'tokens': 2})
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting'], {'engine': 'm', 'tokens': 2})
++        self.assertEqual(engine.calls, 2)
++
++
++class ReturnShapeTests(unittest.TestCase):
++    def test_result_has_body_headers_accounting(self):
++        result = complete('m', {}, {'m': StubEngine()}, 'm', 'p')
++        self.assertEqual(set(result), {'body', 'headers', 'accounting'})
++        self.assertEqual(set(result['accounting']), {'engine', 'tokens'})
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,161 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..e9bd72c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,45 @@
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Reads a nonblocking socket via real Linux epoll in edge-triggered mode.
++
++    The socket is registered with EPOLLIN | EPOLLET. Because edge-triggered
++    epoll reports one edge per readiness transition, a single edge can cover
++    more than one receive buffer: when an event arrives, read_ready() must
++    drain everything currently buffered (until EAGAIN or EOF) instead of
++    waiting for a second edge.
++    """
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        """Wait up to ``timeout`` seconds for readability.
++
++        Returns every byte currently available, draining the socket until
++        EAGAIN (buffer empty) or EOF (peer closed). If no event arrives
++        within the timeout, returns empty bytes.
++        """
++        if not self.poller.poll(timeout):
++            return b''
++        chunks = []
++        while True:
++            try:
++                data = self.sock.recv(4096)
++            except BlockingIOError:
++                break  # EAGAIN: everything currently buffered has been drained
++            if not data:
++                break  # EOF: peer closed the connection
++            chunks.append(data)
++        return b''.join(chunks)
++
++    def close(self):
++        """Close the epoll object, keeping the socket open and restoring
++        its original timeout."""
++        self.poller.close()
++        self.sock.settimeout(self.old)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ec2e408
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,96 @@
++"""Regression tests for EdgeReader (real Linux epoll, edge-triggered).
++
++Uses real sockets and select.epoll — no mocks, no third-party packages.
++"""
++import socket
++import select
++import unittest
++
++from solution import EdgeReader
++
++
++class EdgeReaderTest(unittest.TestCase):
++    def setUp(self):
++        self.peer_a, self.peer_b = socket.socketpair()
++        self.addCleanup(self.peer_a.close)
++        self.addCleanup(self.peer_b.close)
++
++    def test_init_sets_socket_nonblocking(self):
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.assertEqual(self.peer_a.gettimeout(), 0)
++
++    def test_uses_real_epoll(self):
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.assertIsInstance(reader.poller, select.epoll)
++
++    def test_single_edge_drains_multiple_buffers(self):
++        # Regression: one edge-triggered event can cover more than one
++        # receive buffer. Three 4KB writes coalesce into the buffer before
++        # the first edge; read_ready must drain all of them in a single
++        # call instead of returning one chunk and waiting for a second edge.
++        chunk = b'y' * 4096
++        for _ in range(3):
++            self.peer_b.send(chunk)
++        payload = chunk * 3
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.assertEqual(reader.read_ready(1.0), payload)
++
++    def test_large_write_after_registration(self):
++        # The edge fires on the write itself; everything buffered at that
++        # moment must be drained in the same call.
++        payload = b'z' * (8 * 1024)
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.peer_b.send(payload)
++        self.assertEqual(reader.read_ready(1.0), payload)
++
++    def test_timeout_returns_empty_bytes(self):
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.assertEqual(reader.read_ready(0.05), b'')
++
++    def test_rearms_after_drain(self):
++        # After draining to EAGAIN, a new write produces a new edge.
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.peer_b.send(b'first')
++        self.assertEqual(reader.read_ready(1.0), b'first')
++        self.peer_b.send(b'second')
++        self.assertEqual(reader.read_ready(1.0), b'second')
++
++    def test_eof_stops_drain(self):
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.peer_b.send(b'payload')
++        self.peer_b.shutdown(socket.SHUT_WR)
++        self.assertEqual(reader.read_ready(1.0), b'payload')
++
++    def test_eof_without_data(self):
++        reader = EdgeReader(self.peer_a)
++        self.addCleanup(reader.close)
++        self.peer_b.close()
++        self.assertEqual(reader.read_ready(1.0), b'')
++
++    def test_close_keeps_socket_open_and_restores_timeout(self):
++        self.peer_a.settimeout(0.75)
++        reader = EdgeReader(self.peer_a)
++        self.assertEqual(self.peer_a.gettimeout(), 0)  # nonblocking while registered
++        reader.close()
++        self.assertEqual(self.peer_a.gettimeout(), 0.75)  # original timeout restored
++        # The socket is still open and usable after close().
++        self.peer_b.send(b'after')
++        self.assertEqual(self.peer_a.recv(8), b'after')
++
++    def test_close_restores_blocking_mode(self):
++        # socketpair() defaults to blocking (timeout None).
++        reader = EdgeReader(self.peer_a)
++        self.assertEqual(self.peer_a.gettimeout(), 0)
++        reader.close()
++        self.assertEqual(self.peer_a.gettimeout(), None)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

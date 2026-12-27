@@ -1,0 +1,243 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..ee6efa8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,27 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++"""Normalize text through a model's tokenizer, optionally one token at a time."""
++
++
++def refine(model, text, trust_remote_code, factory, stream=False):
++    """Return the normalized form of ``text`` for ``model``.
++
++    The tokenizer is obtained from the injected ``factory`` boundary, which is
++    called exactly once and always receives the caller's ``trust_remote_code``
++    value verbatim -- streaming must not silently downgrade it to ``False``.
++
++    With ``stream=False`` the normalized text is returned as a string.  With
++    ``stream=True`` an iterator is returned that yields the normalized text one
++    token at a time, so concatenating the yielded strings reproduces the
++    non-streaming result exactly.  Each piece is produced by decoding that token
++    on its own: a single token may map to several Unicode characters, so the
++    normalized text cannot be split at fixed per-token offsets.
++    """
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    if not stream:
++        return tokenizer.decode(tokens)
++
++    def _stream():
++        for token in tokens:
++            yield tokenizer.decode([token])
++
++    return _stream()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ed1d5da
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,200 @@
++"""Regression tests for tokenizer settings in streamed refinement.
++
++Run with:  python3 -m unittest test_solution -v
++"""
++
++import sys
++import unittest
++from collections.abc import Iterator
++
++from solution import refine
++
++
++# A vocabulary where several tokens decode to more than one Unicode character.
++VOCAB = {
++    10: "un",
++    11: "believable",
++    12: " ",
++    13: "résumé",  # decomposed accents: many code points per token
++    14: "!",
++}
++
++# One token that decodes to a base character plus a combining mark.
++COMBINING_VOCAB = {
++    1: "é",  # two code points, one grapheme
++    2: "x",
++}
++
++TEXT = "unbelievable résumé!"
++
++
++class FakeTokenizer:
++    """Minimal tokenizer stub. Decoding is a plain concatenation of the
++    per-token strings, and no remote code is ever involved."""
++
++    def __init__(self, vocab, trust_remote_code=False):
++        self.vocab = vocab
++        self.trust_remote_code = trust_remote_code
++        self._by_piece = {piece: token_id for token_id, piece in vocab.items()}
++        self.encode_calls = 0
++        self.decode_calls = 0
++        self.decoded_batches = []
++
++    def encode(self, text):
++        self.encode_calls += 1
++        token_ids = []
++        pos = 0
++        while pos < len(text):
++            for size in range(len(text) - pos, 0, -1):
++                token_id = self._by_piece.get(text[pos : pos + size])
++                if token_id is not None:
++                    token_ids.append(token_id)
++                    pos += size
++                    break
++            else:
++                raise ValueError("no token for %r" % text[pos:])
++        return token_ids
++
++    def decode(self, token_ids):
++        self.decode_calls += 1
++        self.decoded_batches.append(tuple(token_ids))
++        return "".join(self.vocab[token_id] for token_id in token_ids)
++
++
++def make_factory(vocab=VOCAB):
++    """Return a factory that records every call it receives and every
++    tokenizer it hands out."""
++    calls = []
++    tokenizers = []
++
++    def factory(model, trust_remote_code):
++        calls.append((model, trust_remote_code))
++        tokenizer = FakeTokenizer(vocab, trust_remote_code)
++        tokenizers.append(tokenizer)
++        return tokenizer
++
++    return factory, calls, tokenizers
++
++
++class RefineTests(unittest.TestCase):
++    def setUp(self):
++        self.factory, self.calls, self.tokenizers = make_factory()
++
++    # -- trust_remote_code is forwarded unchanged -------------------------
++
++    def test_trust_remote_code_true_forwarded_when_not_streaming(self):
++        refine("model-x", TEXT, True, self.factory)
++        self.assertEqual(self.calls, [("model-x", True)])
++
++    def test_trust_remote_code_false_forwarded_when_not_streaming(self):
++        refine("model-x", TEXT, False, self.factory)
++        self.assertEqual(self.calls, [("model-x", False)])
++
++    def test_trust_remote_code_true_forwarded_when_streaming(self):
++        # Regression: streaming used to force trust_remote_code=False.
++        list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(self.calls, [("model-x", True)])
++
++    def test_trust_remote_code_false_forwarded_when_streaming(self):
++        list(refine("model-x", TEXT, False, self.factory, stream=True))
++        self.assertEqual(self.calls, [("model-x", False)])
++
++    def test_trust_remote_code_passed_as_keyword(self):
++        # The boundary contract is factory(model, trust_remote_code=...).
++        seen = {}
++
++        def factory(model, trust_remote_code):
++            seen["model"] = model
++            seen["trust_remote_code"] = trust_remote_code
++            return FakeTokenizer(VOCAB)
++
++        refine("model-x", TEXT, True, factory, stream=True)
++        self.assertEqual(seen, {"model": "model-x", "trust_remote_code": True})
++
++    # -- the tokenizer is loaded exactly once -----------------------------
++
++    def test_factory_called_once_when_not_streaming(self):
++        refine("model-x", TEXT, True, self.factory)
++        self.assertEqual(len(self.calls), 1)
++
++    def test_factory_called_once_when_streaming(self):
++        list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(len(self.calls), 1)
++
++    def test_encode_and_decode_use_the_same_tokenizer(self):
++        # The stream is lazy, so consume it before asserting on decode.
++        pieces = list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(len(self.tokenizers), 1)
++        tokenizer = self.tokenizers[0]
++        self.assertEqual(tokenizer.encode_calls, 1)
++        self.assertGreaterEqual(tokenizer.decode_calls, 1)
++        self.assertEqual("".join(pieces), TEXT)
++
++    # -- ordinary refinement ----------------------------------------------
++
++    def test_ordinary_returns_normalized_text(self):
++        self.assertEqual(refine("model-x", TEXT, True, self.factory), TEXT)
++
++    def test_ordinary_decodes_the_whole_token_sequence(self):
++        refine("model-x", TEXT, True, self.factory)
++        self.assertEqual(
++            self.tokenizers[0].decoded_batches, [(10, 11, 12, 13, 14)]
++        )
++
++    # -- streamed refinement ----------------------------------------------
++
++    def test_streaming_returns_an_iterator(self):
++        stream = refine("model-x", TEXT, True, self.factory, stream=True)
++        self.assertIsInstance(stream, Iterator)
++        self.assertNotIsInstance(stream, str)
++
++    def test_streaming_concatenation_equals_ordinary_result(self):
++        ordinary = refine("model-x", TEXT, True, self.factory)
++        streamed = "".join(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(streamed, ordinary)
++
++    def test_streaming_yields_one_piece_per_token(self):
++        pieces = list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(pieces, ["un", "believable", " ", "résumé", "!"])
++
++    def test_streaming_piece_may_span_many_characters(self):
++        # Regression: the stream used to be iter(normalized), i.e. one piece
++        # per character rather than one piece per token.
++        pieces = list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertIn("believable", pieces)
++        self.assertEqual(len(pieces), 5)
++        self.assertNotIn("b", pieces)
++
++    def test_streaming_preserves_multi_codepoint_token(self):
++        # One token decodes to two code points (a base character plus a
++        # combining mark); it must stay a single piece.
++        factory, _, _ = make_factory(COMBINING_VOCAB)
++        text = "éx"
++        pieces = list(refine("model-x", text, True, factory, stream=True))
++        self.assertEqual(pieces, ["é", "x"])
++        self.assertEqual([len(piece) for piece in pieces], [2, 1])
++        self.assertEqual("".join(pieces), refine("model-x", text, True, factory))
++
++    def test_streaming_is_consumable_once(self):
++        stream = refine("model-x", TEXT, True, self.factory, stream=True)
++        self.assertEqual(next(stream), "un")
++        self.assertEqual("".join(stream), TEXT[len("un") :])
++
++    def test_streaming_empty_text_yields_nothing(self):
++        stream = refine("model-x", "", True, self.factory, stream=True)
++        self.assertEqual(list(stream), [])
++        self.assertEqual(refine("model-x", "", True, self.factory), "")
++
++    # -- no remote code is executed ---------------------------------------
++
++    def test_refine_imports_nothing(self):
++        # factory is the injected boundary; refine must not reach for a real
++        # tokenizer implementation of its own accord.
++        refine("model-x", TEXT, True, self.factory)  # warm up
++        before = set(sys.modules)
++        list(refine("model-x", TEXT, True, self.factory, stream=True))
++        self.assertEqual(set(sys.modules), before)
++
++
++if __name__ == "__main__":
++    unittest.main()

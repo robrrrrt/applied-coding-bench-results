@@ -1,0 +1,220 @@
+diff --git a/solution.py b/solution.py
+index 6019100..57aae0c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,32 @@
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++
++def run_child(interpreter, script, environment):
++    """Run ``script`` with the absolute ``interpreter`` and return its stdout as text.
++
++    The host application's environment may carry ``PYTHONHOME`` and
++    ``PYTHONPATH`` overrides that point at a *different* bundled interpreter.
++    Those two entries are stripped from a private copy of ``environment`` so the
++    child uses its own standard library and its normal import path. Every
++    unrelated environment entry is preserved and the supplied ``environment``
++    mapping is never mutated.
++
++    Raises ``subprocess.CalledProcessError`` if the child exits non-zero and
++    ``subprocess.TimeoutExpired`` if it does not finish within 10 seconds.
++    """
++    # Copy first: the caller's mapping must not be mutated, and the child must
++    # not inherit the host's bundled-interpreter overrides.
++    child_env = dict(environment)
++    child_env.pop("PYTHONHOME", None)
++    child_env.pop("PYTHONPATH", None)
++
++    # Passing the interpreter and script as a list element keeps paths that
++    # contain spaces intact (no shell splitting).
++    return subprocess.run(
++        [interpreter, script],
++        env=child_env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a989991
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,173 @@
++"""Regression tests for ``solution.run_child``.
++
++Run with either:
++    python -m unittest test_solution -v
++    python -m unittest discover -v
++"""
++
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++import solution
++
++
++class RunChildSubprocessContractTests(unittest.TestCase):
++    """Inspect exactly what ``run_child`` hands to ``subprocess.run``.
++
++    These are fast, deterministic checks of the call contract: which command is
++    built, how the environment is sanitized, and which subprocess options are
++    set. They do not spawn a real interpreter.
++    """
++
++    def test_strips_bundled_overrides_and_preserves_everything_else(self):
++        environment = {
++            "PYTHONHOME": "/opt/bundled/home",
++            "PYTHONPATH": "/opt/bundled/path",
++            "PATH": "/usr/bin:/bin",
++            "APP_CONFIG": "keep-me",
++            "EMPTY_VAR": "",
++        }
++        snapshot = dict(environment)
++
++        with mock.patch.object(solution.subprocess, "run") as run:
++            run.return_value = mock.Mock(stdout="child-ok")
++            result = solution.run_child(
++                "/usr/bin/python3", "/tmp/some script.py", environment
++            )
++
++        self.assertEqual(result, "child-ok")
++        args, kwargs = run.call_args
++
++        # The interpreter and script are passed as list elements so a script
++        # path containing spaces is never split by a shell.
++        self.assertEqual(args[0], ["/usr/bin/python3", "/tmp/some script.py"])
++
++        child_env = kwargs["env"]
++        self.assertNotIn("PYTHONHOME", child_env)
++        self.assertNotIn("PYTHONPATH", child_env)
++        # Unrelated entries survive verbatim.
++        self.assertEqual(child_env.get("PATH"), "/usr/bin:/bin")
++        self.assertEqual(child_env.get("APP_CONFIG"), "keep-me")
++        self.assertEqual(child_env.get("EMPTY_VAR"), "")
++
++        # The caller's mapping must not be mutated.
++        self.assertEqual(environment, snapshot)
++
++        # Failure raising, text capture and the 10s bound are all in place.
++        self.assertTrue(kwargs["check"])
++        self.assertTrue(kwargs["capture_output"])
++        self.assertTrue(kwargs["text"])
++        self.assertEqual(kwargs["timeout"], 10)
++
++    def test_missing_overrides_are_not_an_error(self):
++        environment = {"PATH": "/usr/bin"}
++        with mock.patch.object(solution.subprocess, "run") as run:
++            run.return_value = mock.Mock(stdout="")
++            solution.run_child("/usr/bin/python3", "/tmp/x.py", environment)
++
++        args, kwargs = run.call_args
++        # pop(..., None) must not invent the keys, and must not touch the rest.
++        self.assertEqual(kwargs["env"], {"PATH": "/usr/bin"})
++
++
++class RunChildIntegrationTests(unittest.TestCase):
++    """End-to-end tests that actually spawn the interpreter."""
++
++    def setUp(self):
++        self.interpreter = sys.executable
++        self._tmp = tempfile.TemporaryDirectory()
++        self.tmpdir = self._tmp.name
++        self.addCleanup(self._tmp.cleanup)
++
++    def _write(self, name, content, subdir=None):
++        directory = self.tmpdir if subdir is None else os.path.join(self.tmpdir, subdir)
++        os.makedirs(directory, exist_ok=True)
++        path = os.path.join(directory, name)
++        with open(path, "w", encoding="utf-8") as fh:
++            fh.write(content)
++        return path
++
++    def test_returns_stdout_as_text(self):
++        script = self._write("hello.py", "print('hello world')")
++        out = solution.run_child(self.interpreter, script, {})
++        self.assertIsInstance(out, str)
++        self.assertEqual(out, "hello world\n")
++
++    def test_child_does_not_inherit_pythonpath(self):
++        script = self._write(
++            "probe_path.py",
++            "import os; print(os.environ.get('PYTHONPATH', '<unset>'))",
++        )
++        out = solution.run_child(
++            self.interpreter, script, {"PYTHONPATH": "/sentinel/path"}
++        )
++        self.assertEqual(out, "<unset>\n")
++
++    def test_child_does_not_inherit_pythonhome(self):
++        # A PYTHONHOME pointing at a non-existent 'bundled' interpreter would
++        # break the child's stdlib if it were inherited. Stripping it lets the
++        # child run and report the override as unset.
++        bogus_home = os.path.join(self.tmpdir, "no_such_bundled_home")
++        script = self._write(
++            "probe_home.py",
++            "import os; print(os.environ.get('PYTHONHOME', '<unset>'))",
++        )
++        out = solution.run_child(self.interpreter, script, {"PYTHONHOME": bogus_home})
++        self.assertEqual(out, "<unset>\n")
++
++    def test_child_uses_its_own_stdlib_under_bundled_overrides(self):
++        # With host overrides present, the child still imports its own stdlib
++        # and uses its normal import path.
++        bogus_home = os.path.join(self.tmpdir, "no_such_bundled_home")
++        script = self._write(
++            "import_stdlib.py",
++            "import json, os, sys; print('ok', json.dumps({'a': 1}))",
++        )
++        out = solution.run_child(
++            self.interpreter,
++            script,
++            {"PYTHONHOME": bogus_home, "PYTHONPATH": "/nope"},
++        )
++        self.assertEqual(out, 'ok {"a": 1}\n')
++
++    def test_unrelated_entries_reach_the_child(self):
++        script = self._write(
++            "probe_keep.py",
++            "import os; print(os.environ.get('MY_VAR', '<unset>'))",
++        )
++        out = solution.run_child(
++            self.interpreter, script, {"MY_VAR": "custom-value", "PYTHONPATH": "/x"}
++        )
++        self.assertEqual(out, "custom-value\n")
++
++    def test_caller_mapping_is_not_mutated(self):
++        script = self._write("noop.py", "pass")
++        environment = {
++            "PYTHONHOME": "/bundled/home",
++            "PYTHONPATH": "/bundled/path",
++            "KEEP": "1",
++        }
++        snapshot = dict(environment)
++        solution.run_child(self.interpreter, script, environment)
++        self.assertEqual(environment, snapshot)
++
++    def test_script_path_with_spaces(self):
++        script = self._write(
++            "my script.py", "print('spaced ok')", subdir="dir with spaces"
++        )
++        out = solution.run_child(self.interpreter, script, {})
++        self.assertEqual(out, "spaced ok\n")
++
++    def test_raises_on_nonzero_exit(self):
++        script = self._write("fail.py", "import sys; sys.exit(3)")
++        with self.assertRaises(subprocess.CalledProcessError) as ctx:
++            solution.run_child(self.interpreter, script, {})
++        self.assertEqual(ctx.exception.returncode, 3)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,135 @@
+diff --git a/solution.py b/solution.py
+index a781184..68a2bdd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,36 @@
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Return generation tokens/second for a batch of requests.
++
++    The measured window runs from the latest first-token time to the
++    latest completion time.  Only increments that occur strictly after the
++    window start are counted: the boundary token belongs to prefill, and
++    requests that completed before the window started (earlier waves)
++    contribute zero.  Returns 0.0 for an empty batch or a zero-duration
++    window.  The input is never modified.
++    """
++    if not requests:
++        return 0.0
++
++    start = max(r['first'] for r in requests)
++    end = max(r['end'] for r in requests)
++    if end <= start:
++        return 0.0
++
++    total = 0
++    for r in requests:
++        timeline = r['timeline']
++        if not timeline:
++            continue
++        # Cumulative count at the last timeline entry at or before the
++        # window start.  Timelines are sorted by time, so everything up to
++        # and including that entry is prefill (the boundary token is prefill
++        # too) and is excluded from the count.
++        prefill = 0
++        for t, c in timeline:
++            if t <= start:
++                prefill = c
++            else:
++                break
++        total += timeline[-1][1] - prefill
++
++    return total / (end - start)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..44a0de3
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,83 @@
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++class GenerationRateTest(unittest.TestCase):
++    def test_empty_batch_returns_zero(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_zero_duration_window_returns_zero(self):
++        # All requests are instantaneous, so the window has zero duration.
++        requests = [
++            {'first': 3.0, 'end': 3.0, 'timeline': [(3.0, 5)]},
++            {'first': 3.0, 'end': 3.0, 'timeline': [(3.0, 7)]},
++        ]
++        self.assertEqual(generation_rate(requests), 0.0)
++
++    def test_single_request_excludes_boundary_token(self):
++        # The first token sits exactly at the window start (the boundary),
++        # so it belongs to prefill and must not be counted.
++        requests = [
++            {'first': 2.0, 'end': 6.0, 'timeline': [(2.0, 1), (6.0, 21)]},
++        ]
++        # 21 total tokens - 1 boundary token = 20 counted over 4.0s.
++        self.assertEqual(generation_rate(requests), 5.0)
++
++    def test_wave_admission_does_not_inflate_throughput(self):
++        # Wave 1 completes before the window starts; it must contribute zero.
++        wave1 = {'first': 0.0, 'end': 4.0, 'timeline': [(0.0, 1), (4.0, 30)]}
++        wave2 = {'first': 5.0, 'end': 9.0, 'timeline': [(5.0, 1), (9.0, 41)]}
++        # Window: [5.0, 9.0], duration 4.0.
++        # Wave 1: every token is at/before 5.0 -> 0 counted.
++        # Wave 2: 41 total - 1 boundary token = 40 counted.
++        # Rate = 40 / 4 = 10.0 (the buggy code reported 71 / 4 = 17.75).
++        self.assertEqual(generation_rate([wave1, wave2]), 10.0)
++
++    def test_earlier_completed_wave_contributes_zero(self):
++        # A large earlier wave must not add anything to the numerator.
++        early = {'first': 0.0, 'end': 2.0, 'timeline': [(0.0, 1), (2.0, 1000)]}
++        late = {'first': 5.0, 'end': 9.0, 'timeline': [(5.0, 1), (9.0, 9)]}
++        # Window [5.0, 9.0]: early contributes 0; late contributes 9 - 1 = 8.
++        # Rate = 8 / 4 = 2.0.
++        self.assertEqual(generation_rate([early, late]), 2.0)
++
++    def test_request_spanning_window_start_counts_only_post_start(self):
++        # A request that started before the window but is still generating
++        # contributes only the increments that occur after the window start.
++        spanning = {'first': 0.0, 'end': 10.0,
++                    'timeline': [(0.0, 1), (5.0, 10), (10.0, 30)]}
++        late = {'first': 5.0, 'end': 10.0, 'timeline': [(5.0, 1), (10.0, 20)]}
++        # Window [5.0, 10.0], duration 5.0.
++        # spanning: 30 total - 10 at/before 5.0 = 20 counted.
++        # late: 20 total - 1 boundary token = 19 counted.
++        # Rate = 39 / 5 = 7.8.
++        self.assertEqual(generation_rate([spanning, late]), 7.8)
++
++    def test_empty_timeline_contributes_zero(self):
++        empty = {'first': 0.0, 'end': 4.0, 'timeline': []}
++        full = {'first': 0.0, 'end': 4.0, 'timeline': [(0.0, 1), (4.0, 20)]}
++        # Both share the window [0.0, 4.0].
++        # empty contributes 0; full contributes 20 - 1 = 19.
++        # Rate = 19 / 4 = 4.75.
++        self.assertEqual(generation_rate([empty, full]), 4.75)
++
++    def test_integer_timestamps_and_counts(self):
++        # The calculation must not assume float inputs.
++        wave1 = {'first': 0, 'end': 4, 'timeline': [(0, 1), (4, 30)]}
++        wave2 = {'first': 5, 'end': 9, 'timeline': [(5, 1), (9, 41)]}
++        self.assertEqual(generation_rate([wave1, wave2]), 10.0)
++
++    def test_inputs_are_not_mutated(self):
++        requests = [
++            {'first': 0.0, 'end': 4.0, 'timeline': [(0.0, 1), (4.0, 30)]},
++            {'first': 5.0, 'end': 9.0, 'timeline': [(5.0, 1), (9.0, 41)]},
++        ]
++        snapshot = copy.deepcopy(requests)
++        generation_rate(requests)
++        self.assertEqual(requests, snapshot)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

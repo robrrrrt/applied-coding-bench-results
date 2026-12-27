@@ -1,0 +1,151 @@
+diff --git a/solution.py b/solution.py
+index 12366df..3ed776c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,27 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        self._task = None
++
+     async def close(self):
+-        if self.closed:return
+-        await self.release()
+-        self.closed=True
++        task = self._task
++        if task is None:
++            task = asyncio.create_task(self.release())
++            self._task = task
++            task.add_done_callback(self._on_task_done)
++        # Shield the shared release task so that a cancelled waiter does not
++        # cancel the release; every waiter observes the same outcome.
++        await asyncio.shield(task)
++        self.closed = True
++        return None
++
++    def _on_task_done(self, task):
++        if task.cancelled():
++            return
++        # Retrieve the exception (if any) so it is not reported as unretrieved.
++        if task.exception() is None:
++            self.closed = True
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..313c938
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,109 @@
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class ResourceCloseTests(unittest.IsolatedAsyncioTestCase):
++    async def test_concurrent_close_releases_backend_once(self):
++        calls = 0
++        started = asyncio.Event()
++        finish = asyncio.Event()
++
++        async def release():
++            nonlocal calls
++            calls += 1
++            started.set()
++            await finish.wait()
++
++        res = Resource(release)
++        t1 = asyncio.ensure_future(res.close())
++        t2 = asyncio.ensure_future(res.close())
++        await started.wait()
++        finish.set()
++        await asyncio.gather(t1, t2)
++        self.assertEqual(calls, 1)
++        self.assertTrue(res.closed)
++
++    async def test_cancelled_waiter_does_not_cancel_shared_release(self):
++        calls = 0
++        started = asyncio.Event()
++        finish = asyncio.Event()
++
++        async def release():
++            nonlocal calls
++            calls += 1
++            started.set()
++            await finish.wait()
++
++        res = Resource(release)
++        t_a = asyncio.ensure_future(res.close())
++        t_b = asyncio.ensure_future(res.close())
++        await started.wait()
++        t_a.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await t_a
++        finish.set()
++        await t_b
++        self.assertEqual(calls, 1)
++        self.assertTrue(res.closed)
++
++    async def test_release_failure_propagates_to_all_callers(self):
++        calls = 0
++        error = RuntimeError("boom")
++
++        async def release():
++            nonlocal calls
++            calls += 1
++            await asyncio.sleep(0)
++            raise error
++
++        res = Resource(release)
++        t1 = asyncio.ensure_future(res.close())
++        t2 = asyncio.ensure_future(res.close())
++        for t in (t1, t2):
++            with self.assertRaises(RuntimeError):
++                await t
++        with self.assertRaises(RuntimeError):
++            await res.close()
++        self.assertEqual(calls, 1)
++        self.assertFalse(res.closed)
++
++    async def test_close_after_success_is_idempotent(self):
++        calls = 0
++
++        async def release():
++            nonlocal calls
++            calls += 1
++
++        res = Resource(release)
++        await res.close()
++        await res.close()
++        self.assertEqual(calls, 1)
++        self.assertTrue(res.closed)
++
++    async def test_close_after_cancelled_waiter_completes(self):
++        calls = 0
++        started = asyncio.Event()
++        finish = asyncio.Event()
++
++        async def release():
++            nonlocal calls
++            calls += 1
++            started.set()
++            await finish.wait()
++
++        res = Resource(release)
++        t_a = asyncio.ensure_future(res.close())
++        await started.wait()
++        t_a.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await t_a
++        finish.set()
++        await res.close()
++        self.assertEqual(calls, 1)
++        self.assertTrue(res.closed)
++
++
++if __name__ == "__main__":
++    unittest.main()

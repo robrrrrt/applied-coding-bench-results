@@ -1,0 +1,193 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..6dcbddf 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,51 @@
++import errno
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Read a socket using Linux edge-triggered epoll.
++
++    The socket is registered nonblocking with ``EPOLLIN | EPOLLET``.
++    ``read_ready(timeout)`` waits for a readiness event and then drains every
++    byte currently available: a single edge can cover more than one receive
++    buffer, so it keeps reading until ``EAGAIN`` (no more data right now) or
++    EOF (peer closed) instead of waiting for a second edge. When no event
++    arrives within ``timeout`` it returns empty bytes. ``close()`` closes the
++    epoll object and restores the socket's original timeout, leaving the
++    socket itself open.
++    """
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        # Wait for a readiness event. If none arrives within timeout there is
++        # nothing to read.
++        if not self.poller.poll(timeout):
++            return b''
++
++        # Drain all currently available bytes. One edge can span more than one
++        # receive buffer, so loop until EAGAIN (buffer empty for now) or EOF.
++        chunks = []
++        while True:
++            try:
++                data = self.sock.recv(4096)
++            except OSError as exc:
++                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++                    break
++                raise
++            if not data:
++                # EOF: peer closed the connection.
++                break
++            chunks.append(data)
++        return b''.join(chunks)
++
++    def close(self):
++        # Close the epoll object and restore the socket's original timeout.
++        # The socket itself is left open.
++        self.poller.close()
++        self.sock.settimeout(self.old)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..22fb2a2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,122 @@
++"""Regression tests for the edge-triggered epoll EdgeReader.
++
++These exercise real Linux epoll over socketpair connections. The central
++regression is that ``read_ready`` must drain *all* bytes currently available
++in a single call: one edge can cover more than one receive buffer, so waiting
++for a second edge (or doing a single ``recv``) would lose data.
++"""
++
++import socket
++import unittest
++
++from solution import EdgeReader
++
++
++def make_pair():
++    """Create a connected socketpair with buffers large enough for tests."""
++    a, b = socket.socketpair()
++    a.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
++    b.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
++    return a, b
++
++
++class EdgeReaderTests(unittest.TestCase):
++    def setUp(self):
++        self.a, self.b = make_pair()
++        self.addCleanup(self.a.close)
++        self.addCleanup(self.b.close)
++
++    def reader(self):
++        """Build an EdgeReader over self.a and schedule its cleanup."""
++        r = EdgeReader(self.a)
++        self.addCleanup(r.close)
++        return r
++
++    # --- core drain behavior ------------------------------------------------
++
++    def test_drains_multiple_receive_buffers_in_one_call(self):
++        # Regression: a single edge can span more than one receive buffer.
++        # Send well over one 4096-byte recv chunk and require read_ready to
++        # return every byte in a single call.
++        data = bytes(range(256)) * 40  # 10240 bytes -> 3 recv chunks
++        r = self.reader()
++        self.b.sendall(data)
++        self.assertEqual(r.read_ready(2.0), data)
++
++    def test_drains_payload_just_over_one_buffer(self):
++        # Boundary: one byte past a single 4096-byte recv must still be read.
++        data = b'x' * 4097
++        r = self.reader()
++        self.b.sendall(data)
++        self.assertEqual(r.read_ready(2.0), data)
++
++    def test_returns_all_available_bytes_small_payload(self):
++        r = self.reader()
++        self.b.sendall(b'hello world')
++        self.assertEqual(r.read_ready(2.0), b'hello world')
++
++    def test_sequential_reads_get_new_edges(self):
++        # After draining to EAGAIN the buffer is empty; a later send must
++        # raise a fresh edge that read_ready observes.
++        r = self.reader()
++        self.b.sendall(b'first')
++        self.assertEqual(r.read_ready(2.0), b'first')
++        self.b.sendall(b'second')
++        self.assertEqual(r.read_ready(2.0), b'second')
++
++    # --- no-event and EOF behavior -----------------------------------------
++
++    def test_no_event_returns_empty_bytes(self):
++        # No data sent and timeout=0: poll sees no event, return b''.
++        r = self.reader()
++        self.assertEqual(r.read_ready(0), b'')
++
++    def test_no_event_within_timeout_returns_empty_bytes(self):
++        r = self.reader()
++        self.assertEqual(r.read_ready(0.05), b'')
++
++    def test_eof_returns_empty_bytes(self):
++        # Peer closed -> EOF; read_ready must return b'' rather than block.
++        r = self.reader()
++        self.b.close()
++        self.assertEqual(r.read_ready(2.0), b'')
++
++    def test_reads_buffered_data_then_stops_at_eof(self):
++        # Data arrives, then the peer closes: drain the data and stop at EOF.
++        r = self.reader()
++        self.b.sendall(b'data')
++        self.b.close()
++        self.assertEqual(r.read_ready(2.0), b'data')
++
++    # --- close() behavior ---------------------------------------------------
++
++    def test_socket_is_nonblocking_while_wrapped(self):
++        self.a.settimeout(5.0)
++        r = EdgeReader(self.a)  # captures old timeout, then sets blocking False
++        self.assertEqual(self.a.gettimeout(), 0)
++        r.close()
++
++    def test_close_restores_original_timeout(self):
++        self.a.settimeout(5.0)
++        r = EdgeReader(self.a)
++        r.close()
++        self.assertEqual(self.a.gettimeout(), 5.0)
++
++    def test_close_restores_blocking_mode(self):
++        # Default socket is blocking; gettimeout() is None before wrapping.
++        self.assertIsNone(self.a.gettimeout())
++        r = EdgeReader(self.a)
++        r.close()
++        self.assertIsNone(self.a.gettimeout())
++
++    def test_close_keeps_socket_open_and_usable(self):
++        r = EdgeReader(self.a)
++        r.close()
++        # The socket itself must remain open: valid fileno and data can flow.
++        self.assertGreaterEqual(self.a.fileno(), 0)
++        self.b.sendall(b'ping')
++        self.assertEqual(self.a.recv(100), b'ping')
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

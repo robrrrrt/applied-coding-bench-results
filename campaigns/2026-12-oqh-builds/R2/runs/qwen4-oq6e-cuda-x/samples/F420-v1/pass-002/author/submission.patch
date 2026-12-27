@@ -1,0 +1,268 @@
+diff --git a/readall_regression_test.go b/readall_regression_test.go
+new file mode 100644
+index 0000000..c115578
+--- /dev/null
++++ b/readall_regression_test.go
+@@ -0,0 +1,222 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"math/rand"
++	"strings"
++	"testing"
++)
++
++// eofWithDataReader returns all of its data together with io.EOF in a
++// single Read call. This is valid per the io.Reader contract, but breaks
++// implementations that discard the buffer when an error is returned.
++type eofWithDataReader struct {
++	data []byte
++	off  int
++}
++
++func (r *eofWithDataReader) Read(p []byte) (int, error) {
++	if r.off >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data[r.off:])
++	r.off += n
++	return n, io.EOF
++}
++
++// errAfterDataReader returns data together with a non-EOF error.
++type errAfterDataReader struct {
++	data []byte
++	off  int
++	err  error
++}
++
++func (r *errAfterDataReader) Read(p []byte) (int, error) {
++	if r.off >= len(r.data) {
++		return 0, r.err
++	}
++	n := copy(p, r.data[r.off:])
++	r.off += n
++	return n, r.err
++}
++
++// chunkedEOFReader returns data in fixed-size chunks; the final chunk is
++// returned together with io.EOF in the same call.
++type chunkedEOFReader struct {
++	data []byte
++	off  int
++	size int
++}
++
++func (r *chunkedEOFReader) Read(p []byte) (int, error) {
++	if r.off >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := r.size
++	if n > len(p) {
++		n = len(p)
++	}
++	if rem := len(r.data) - r.off; n > rem {
++		n = rem
++	}
++	copy(p, r.data[r.off:r.off+n])
++	r.off += n
++	if r.off >= len(r.data) {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++// shortChunkReader returns at most chunkSize bytes per call with a nil
++// error, and (0, io.EOF) once exhausted.
++type shortChunkReader struct {
++	data      []byte
++	off       int
++	chunkSize int
++}
++
++func (r *shortChunkReader) Read(p []byte) (int, error) {
++	if r.off >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := r.chunkSize
++	if n > len(p) {
++		n = len(p)
++	}
++	if rem := len(r.data) - r.off; n > rem {
++		n = rem
++	}
++	copy(p, r.data[r.off:r.off+n])
++	r.off += n
++	return n, nil
++}
++
++// zeroNilReader returns (0, nil) a fixed number of times before
++// delegating to an inner reader, exercising readers that make no
++// progress on some calls.
++type zeroNilReader struct {
++	inner    io.Reader
++	zeroLeft int
++}
++
++func (r *zeroNilReader) Read(p []byte) (int, error) {
++	if r.zeroLeft > 0 {
++		r.zeroLeft--
++		return 0, nil
++	}
++	return r.inner.Read(p)
++}
++
++func TestRegressionBytesReturnedWithEOF(t *testing.T) {
++	want := []byte("hello world, final chunk with EOF")
++	got, err := ReadAll(&eofWithDataReader{data: want})
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll = %q, want %q", got, want)
++	}
++}
++
++func TestRegressionBytesReturnedWithNonEOFError(t *testing.T) {
++	wantData := []byte("partial data before failure")
++	sentinel := errors.New("boom")
++	got, err := ReadAll(&errAfterDataReader{data: wantData, err: sentinel})
++	if err != sentinel {
++		t.Fatalf("ReadAll error = %v, want the same error %v", err, sentinel)
++	}
++	if !bytes.Equal(got, wantData) {
++		t.Fatalf("ReadAll = %q, want %q", got, wantData)
++	}
++}
++
++func TestRegressionFinalChunkWithEOFSpansBuffer(t *testing.T) {
++	// 200 bytes > the 64-byte internal buffer, so several Read calls are
++	// needed and the last one carries both bytes and io.EOF.
++	want := bytes.Repeat([]byte("0123456789"), 20)
++	for _, size := range []int{1, 7, 64, 65, 200} {
++		got, err := ReadAll(&chunkedEOFReader{data: want, size: size})
++		if err != nil {
++			t.Fatalf("chunk size %d: ReadAll returned error %v, want nil", size, err)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("chunk size %d: ReadAll = %q, want %q", size, got, want)
++		}
++	}
++}
++
++func TestRegressionShortReads(t *testing.T) {
++	want := []byte(strings.Repeat("abcdefghij", 50)) // 500 bytes
++	got, err := ReadAll(&shortChunkReader{data: want, chunkSize: 7})
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll = %q, want %q", got, want)
++	}
++}
++
++func TestRegressionZeroNilReadsBeforeData(t *testing.T) {
++	want := []byte("data after some empty reads")
++	r := &zeroNilReader{inner: strings.NewReader(string(want)), zeroLeft: 3}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll = %q, want %q", got, want)
++	}
++}
++
++func TestRegressionEmptyReader(t *testing.T) {
++	got, err := ReadAll(strings.NewReader(""))
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll = %q, want empty", got)
++	}
++}
++
++func TestRegressionImmediateEOF(t *testing.T) {
++	got, err := ReadAll(&eofWithDataReader{data: nil})
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll = %q, want empty", got)
++	}
++}
++
++// TestRegressionMatchesIOReadAll cross-checks ReadAll against the
++// standard library over random inputs with varied chunk sizes.
++func TestRegressionMatchesIOReadAll(t *testing.T) {
++	rng := rand.New(rand.NewSource(42))
++	for i := 0; i < 25; i++ {
++		data := make([]byte, rng.Intn(1000))
++		for j := range data {
++			data[j] = byte(rng.Intn(256))
++		}
++		chunk := 1 + rng.Intn(200)
++
++		got, gotErr := ReadAll(&shortChunkReader{data: data, chunkSize: chunk})
++		want, wantErr := io.ReadAll(&shortChunkReader{data: data, chunkSize: chunk})
++		if !errors.Is(gotErr, wantErr) || (gotErr != nil) != (wantErr != nil) {
++			t.Fatalf("case %d: error = %v, want %v", i, gotErr, wantErr)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("case %d: ReadAll = %d bytes, want %d bytes", i, len(got), len(want))
++		}
++
++		got, gotErr = ReadAll(&chunkedEOFReader{data: data, size: chunk})
++		want, wantErr = io.ReadAll(&chunkedEOFReader{data: data, size: chunk})
++		if !errors.Is(gotErr, wantErr) || (gotErr != nil) != (wantErr != nil) {
++			t.Fatalf("case %d (chunked EOF): error = %v, want %v", i, gotErr, wantErr)
++		}
++		if !bytes.Equal(got, want) {
++			t.Fatalf("case %d (chunked EOF): ReadAll = %d bytes, want %d bytes", i, len(got), len(want))
++		}
++	}
++}
+diff --git a/solution.go b/solution.go
+index bcc4630..944cddc 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,25 @@
+ package reader
++
+ import "io"
++
++// ReadAll reads from r until an error or EOF and returns the data read.
++//
++// A Read call is allowed to return both data (n > 0) and an error at the
++// same time. Any such bytes are preserved before the error is handled:
++// io.EOF ends the read successfully, while any other error is returned
++// together with the data read up to that point. Short reads and
++// occasional (0, nil) reads are tolerated; the loop simply continues.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		out = append(out, buf[:n]...)
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }

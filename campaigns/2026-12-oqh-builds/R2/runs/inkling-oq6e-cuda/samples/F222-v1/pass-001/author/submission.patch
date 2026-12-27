@@ -1,0 +1,233 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..0da799a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,70 @@
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++_REQUIRED_FIELDS = ('implementation', 'cache_tag', 'version', 'extension_suffix')
++
++
++def _normalize_version(value):
++    """Return a (major, minor) tuple if value is exactly two integer components, else None."""
++    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
++        return None
++    if len(value) != 2:
++        return None
++    components = []
++    for item in value:
++        if isinstance(item, bool) or not isinstance(item, int):
++            return None
++        components.append(item)
++    return tuple(components)
++
++
++def _check_descriptor(name, descriptor):
++    if not isinstance(descriptor, dict):
++        raise ValueError(f'{name} descriptor must be a mapping')
++    for field in _REQUIRED_FIELDS:
++        if field not in descriptor:
++            raise ValueError(f'{name} descriptor missing field: {field}')
++    implementation = descriptor['implementation']
++    cache_tag = descriptor['cache_tag']
++    extension_suffix = descriptor['extension_suffix']
++    if not isinstance(implementation, str) or not implementation.strip():
++        raise ValueError(f'{name} descriptor has empty implementation')
++    if not isinstance(cache_tag, str) or not cache_tag.strip():
++        raise ValueError(f'{name} descriptor has empty cache_tag')
++    if not isinstance(extension_suffix, str) or not extension_suffix.strip():
++        raise ValueError(f'{name} descriptor has empty extension_suffix')
++    if implementation != 'cpython':
++        raise ValueError(f'{name} descriptor is not a CPython descriptor')
++    if _normalize_version(descriptor['version']) is None:
++        raise ValueError(f'{name} descriptor has invalid version')
++
++
++def validate(build, donor, directory):
++    _check_descriptor('build', build)
++    _check_descriptor('donor', donor)
++
++    if build['implementation'] != donor['implementation']:
++        raise ValueError('different implementation')
++    if build['cache_tag'] != donor['cache_tag']:
++        raise ValueError('different cache_tag')
++    if _normalize_version(build['version']) != _normalize_version(donor['version']):
++        raise ValueError('different version')
++    if build['extension_suffix'] != donor['extension_suffix']:
++        raise ValueError('different extension_suffix')
++
++    try:
++        path = Path(directory)
++    except TypeError:
++        raise ValueError('staged directory must be a path')
++    if not path.is_dir():
++        raise ValueError('staged directory does not exist')
++
++    matches = list(path.rglob('_ext*.so'))
++    if not matches:
++        raise ValueError('missing extensions')
++
++    expected = '_ext' + donor['extension_suffix']
++    for match in matches:
++        if match.name != expected:
++            raise ValueError(f'unexpected extension filename: {match.name}')
++
++    return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..844a39e
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,149 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import validate
++
++SUFFIX = '.cpython-312-x86_64-linux-gnu.so'
++EXPECTED = '_ext' + SUFFIX
++
++
++def make_descriptor(**overrides):
++    descriptor = {
++        'implementation': 'cpython',
++        'cache_tag': 'cpython-312',
++        'version': (3, 12),
++        'extension_suffix': SUFFIX,
++    }
++    descriptor.update(overrides)
++    return descriptor
++
++
++class ValidateTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.dir = Path(self.tmp.name)
++
++    def write_extension(self, name, subdir=None):
++        target = self.dir / subdir if subdir else self.dir
++        target.mkdir(parents=True, exist_ok=True)
++        path = target / name
++        path.write_bytes(b'\x00')
++        return path
++
++    def test_valid_returns_none(self):
++        self.write_extension(EXPECTED)
++        self.assertIsNone(validate(make_descriptor(), make_descriptor(), self.dir))
++
++    def test_valid_nested_extension(self):
++        self.write_extension(EXPECTED, subdir='pkg/sub')
++        self.assertIsNone(validate(make_descriptor(), make_descriptor(), self.dir))
++
++    def test_unrelated_files_ignored(self):
++        self.write_extension(EXPECTED)
++        (self.dir / 'README.txt').write_text('hi')
++        (self.dir / '_other.so').write_bytes(b'\x00')
++        (self.dir / '_ext.txt').write_text('hi')
++        self.assertIsNone(validate(make_descriptor(), make_descriptor(), self.dir))
++
++    def test_stale_mismatched_file_fails_alongside_matching_file(self):
++        self.write_extension(EXPECTED)
++        self.write_extension('_ext.cpython-311-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(), self.dir)
++
++    def test_stale_mismatched_file_in_nested_dir_fails(self):
++        self.write_extension(EXPECTED)
++        self.write_extension('_ext.cpython-311-x86_64-linux-gnu.so', subdir='pkg')
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(), self.dir)
++
++    def test_missing_directory_fails(self):
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(), self.dir / 'nope')
++
++    def test_directory_path_is_file_fails(self):
++        file_path = self.dir / 'file.txt'
++        file_path.write_text('hi')
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(), file_path)
++
++    def test_empty_directory_fails(self):
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(), self.dir)
++
++    def test_different_cache_tag_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(cache_tag='cpython-311'), make_descriptor(), self.dir)
++
++    def test_different_extension_suffix_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(extension_suffix='.cpython-311-x86_64-linux-gnu.so'),
++                     make_descriptor(), self.dir)
++
++    def test_non_cpython_implementation_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(implementation='pypy'), make_descriptor(), self.dir)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), make_descriptor(implementation='pypy'), self.dir)
++
++    def test_missing_field_fails(self):
++        self.write_extension(EXPECTED)
++        for field in ('implementation', 'cache_tag', 'version', 'extension_suffix'):
++            with self.subTest(field=field):
++                descriptor = make_descriptor()
++                del descriptor[field]
++                with self.assertRaises(ValueError):
++                    validate(descriptor, make_descriptor(), self.dir)
++
++    def test_empty_field_fails(self):
++        self.write_extension(EXPECTED)
++        for field in ('implementation', 'cache_tag', 'extension_suffix'):
++            with self.subTest(field=field):
++                with self.assertRaises(ValueError):
++                    validate(make_descriptor(**{field: ''}), make_descriptor(), self.dir)
++
++    def test_version_wrong_length_fails(self):
++        self.write_extension(EXPECTED)
++        for bad in ((3,), (3, 12, 0), ()):
++            with self.subTest(bad=bad):
++                with self.assertRaises(ValueError):
++                    validate(make_descriptor(version=bad), make_descriptor(), self.dir)
++
++    def test_version_non_integer_fails(self):
++        self.write_extension(EXPECTED)
++        for bad in ((3.0, 12), (3, '12'), (True, 12), ('3', 12)):
++            with self.subTest(bad=bad):
++                with self.assertRaises(ValueError):
++                    validate(make_descriptor(version=bad), make_descriptor(), self.dir)
++
++    def test_version_string_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(version='3.12'), make_descriptor(), self.dir)
++
++    def test_version_mismatch_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(version=(3, 11)), make_descriptor(version=(3, 12)), self.dir)
++
++    def test_version_list_matches_tuple(self):
++        self.write_extension(EXPECTED)
++        self.assertIsNone(
++            validate(make_descriptor(version=(3, 12)), make_descriptor(version=[3, 12]), self.dir)
++        )
++
++    def test_non_dict_descriptor_fails(self):
++        self.write_extension(EXPECTED)
++        with self.assertRaises(ValueError):
++            validate(None, make_descriptor(), self.dir)
++        with self.assertRaises(ValueError):
++            validate(make_descriptor(), ['not', 'a', 'dict'], self.dir)
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,116 @@
+diff --git a/solution.py b/solution.py
+index 2517c5b..ae5130e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,11 @@
+ def admit(current,estimated_new,hot_bytes,cached_tokens,bytes_per_token,limit):
+-    credit=max(0,hot_bytes-estimated_new)
+-    projected=max(0,current+estimated_new-credit)
+-    return {'credit':credit,'projected':projected,'allowed':projected<=limit}
++    # Only the already-cached prefix of the incoming prompt is protected from
++    # reclamation. The new prefill allocation is already counted in
++    # estimated_new and must not also be protected as cached memory.
++    protected = cached_tokens * bytes_per_token
++    releasable = max(0, hot_bytes - protected)
++    # Credit the remaining hot bytes against the demand, bounded so the
++    # projected byte count cannot become negative.
++    credit = min(releasable, current + estimated_new)
++    projected = max(0, current + estimated_new - credit)
++    return {'credit': credit, 'projected': projected, 'allowed': projected <= limit}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3ee728b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,90 @@
++import unittest
++
++from solution import admit
++
++
++class TestAdmit(unittest.TestCase):
++    def test_unrelated_hot_blocks_are_credited(self):
++        # Regression: the old code protected estimated_new from reclamation,
++        # under-crediting hot bytes and denying a prompt that should fit.
++        # cached prefix is 0, so all 15 hot bytes are releasable; demand is
++        # 0 + 10 = 10, so credit is capped at 10 and projected is 0.
++        result = admit(current=0, estimated_new=10, hot_bytes=15,
++                       cached_tokens=0, bytes_per_token=1, limit=4)
++        self.assertEqual(result, {'credit': 10, 'projected': 0, 'allowed': True})
++
++    def test_cached_prefix_is_protected_from_reclamation(self):
++        # protected = 20 * 2 = 40; releasable = 100 - 40 = 60.
++        result = admit(current=100, estimated_new=50, hot_bytes=100,
++                       cached_tokens=20, bytes_per_token=2, limit=200)
++        self.assertEqual(result['credit'], 60)
++        self.assertEqual(result['projected'], 90)
++        self.assertTrue(result['allowed'])
++
++    def test_protected_prefix_blocks_admission_when_needed(self):
++        # Same as above but limit=89: projected 90 must be denied.
++        result = admit(current=100, estimated_new=50, hot_bytes=100,
++                       cached_tokens=20, bytes_per_token=2, limit=89)
++        self.assertEqual(result['credit'], 60)
++        self.assertEqual(result['projected'], 90)
++        self.assertFalse(result['allowed'])
++
++    def test_credit_capped_by_demand_so_projected_never_negative(self):
++        # Huge hot cache: credit is capped at current + estimated_new.
++        result = admit(current=5, estimated_new=5, hot_bytes=1000,
++                       cached_tokens=0, bytes_per_token=1, limit=0)
++        self.assertEqual(result['credit'], 10)
++        self.assertEqual(result['projected'], 0)
++        self.assertTrue(result['allowed'])
++        self.assertGreaterEqual(result['projected'], 0)
++
++    def test_cached_prefix_at_least_hot_bytes_leaves_nothing_to_credit(self):
++        # protected = 10 * 10 = 100 >= hot_bytes -> no releasable bytes.
++        result = admit(current=30, estimated_new=20, hot_bytes=100,
++                       cached_tokens=10, bytes_per_token=10, limit=1000)
++        self.assertEqual(result['credit'], 0)
++        self.assertEqual(result['projected'], 50)
++        self.assertTrue(result['allowed'])
++
++    def test_admission_at_exactly_limit_succeeds(self):
++        # projected == limit must be allowed.
++        result = admit(current=100, estimated_new=50, hot_bytes=100,
++                       cached_tokens=20, bytes_per_token=2, limit=90)
++        self.assertEqual(result['projected'], 90)
++        self.assertTrue(result['allowed'])
++
++    def test_estimated_new_not_double_protected(self):
++        # estimated_new must not reduce the creditable hot bytes when the
++        # cached prefix is zero; credit stays at the full hot_bytes even as
++        # estimated_new grows (it only affects demand/projection).
++        r1 = admit(current=100, estimated_new=1, hot_bytes=50,
++                   cached_tokens=0, bytes_per_token=1, limit=1000)
++        r2 = admit(current=100, estimated_new=1000, hot_bytes=50,
++                   cached_tokens=0, bytes_per_token=1, limit=10000)
++        self.assertEqual(r1['credit'], 50)
++        self.assertEqual(r2['credit'], 50)
++        self.assertEqual(r1['projected'], 51)
++        self.assertEqual(r2['projected'], 1050)
++
++    def test_all_zero_inputs(self):
++        result = admit(current=0, estimated_new=0, hot_bytes=0,
++                       cached_tokens=0, bytes_per_token=0, limit=0)
++        self.assertEqual(result, {'credit': 0, 'projected': 0, 'allowed': True})
++
++    def test_no_hot_cache_no_credit(self):
++        result = admit(current=10, estimated_new=5, hot_bytes=0,
++                       cached_tokens=0, bytes_per_token=1, limit=100)
++        self.assertEqual(result, {'credit': 0, 'projected': 15, 'allowed': True})
++
++    def test_bytes_per_token_scales_protection(self):
++        # Same token count, larger bytes per token protects more.
++        small = admit(current=100, estimated_new=0, hot_bytes=100,
++                      cached_tokens=10, bytes_per_token=1, limit=1000)
++        large = admit(current=100, estimated_new=0, hot_bytes=100,
++                      cached_tokens=10, bytes_per_token=20, limit=1000)
++        self.assertEqual(small['credit'], 90)
++        self.assertEqual(large['credit'], 0)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,198 @@
+diff --git a/solution.c b/solution.c
+index 92685c6..a9c3012 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,27 @@
+ #include <stdint.h>
++
++/*
++ * Convert Mach-style clock ticks to nanoseconds using the supplied timebase.
++ *
++ * Returns floor(ticks * numer / denom).
++ *
++ * The exact result is guaranteed to fit in uint64_t, but the intermediate
++ * product ticks * numer may exceed 64 bits, so the multiplication is split
++ * across the division instead:
++ *
++ *     ticks = q * denom + r          (q = ticks / denom, r = ticks % denom)
++ *     floor(ticks * numer / denom) = q * numer + floor(r * numer / denom)
++ *
++ * Neither partial product can overflow:
++ *   - r < denom <= UINT32_MAX and numer <= UINT32_MAX, so
++ *     r * numer <= (2^32 - 1)^2 < 2^64.
++ *   - q * numer <= floor(ticks * numer / denom), i.e. it is bounded by the
++ *     final result, which fits in uint64_t by assumption.
++ *
++ * Pure integer arithmetic; no floating point.
++ */
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
+-}
++    uint64_t q = ticks / denom;
++    uint64_t r = ticks % denom;
++    return q * (uint64_t)numer + (r * (uint64_t)numer) / denom;
++}
+\ No newline at end of file
+diff --git a/tests/test_solution.c b/tests/test_solution.c
+new file mode 100644
+index 0000000..c192792
+--- /dev/null
++++ b/tests/test_solution.c
+@@ -0,0 +1,156 @@
++/*
++ * Regression tests for ticks_to_ns() (see ../solution.c).
++ *
++ * Build and run from the repository root:
++ *     cc -O2 -Wall -Wextra -o test_solution tests/test_solution.c solution.c
++ *     ./test_solution
++ *
++ * The suite checks floor(ticks * numer / denom) against
++ *   (a) hand-computed edge cases, including inputs where the naive
++ *       ticks * numer product overflows 64 bits (the original bug), and
++ *   (b) a randomized cross-check against an independent reference that
++ *       expands the product into 96 bits and divides bit by bit.
++ * The reference uses only portable C (no __int128, no floating point),
++ * so it is independent of the implementation's split-multiply trick.
++ */
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++static unsigned long checks_run;
++static unsigned long checks_failed;
++
++static void expect_eq(uint64_t ticks, uint32_t numer, uint32_t denom,
++                      uint64_t want, const char *what) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    ++checks_run;
++    if (got != want) {
++        ++checks_failed;
++        printf("FAIL [%s]: ticks_to_ns(%" PRIu64 ", %" PRIu32 ", %" PRIu32 ")"
++               " = %" PRIu64 ", want %" PRIu64 "\n",
++               what, ticks, numer, denom, got, want);
++    }
++}
++
++/*
++ * Reference: floor(ticks * numer / denom) computed exactly.
++ *
++ * The 96-bit product ticks * numer is assembled from 32-bit limbs
++ * (ticks splits into two 32-bit halves, each multiplied by the 32-bit
++ * numer), then divided by denom with bit-by-bit long division. The
++ * remainder stays below denom < 2^32, so every intermediate fits uint64_t.
++ * Callers must only pass inputs whose exact result fits uint64_t; the
++ * quotient would silently truncate otherwise.
++ */
++static uint64_t ref_floor_div(uint64_t ticks, uint32_t numer, uint32_t denom) {
++    uint32_t limb[3];
++    uint64_t p0 = (ticks & 0xFFFFFFFFULL) * (uint64_t)numer; /* low  half */
++    uint64_t p1 = (ticks >> 32) * (uint64_t)numer;           /* high half */
++    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL);        /* bits 32..63 + carry */
++
++    limb[0] = (uint32_t)(p0 & 0xFFFFFFFFULL);
++    limb[1] = (uint32_t)(mid & 0xFFFFFFFFULL);
++    limb[2] = (uint32_t)((mid >> 32) + (p1 >> 32)); /* < 2^32 for valid inputs */
++
++    uint64_t q = 0;
++    uint64_t rem = 0;
++    int i;
++    for (i = 95; i >= 0; --i) {
++        uint32_t bit = (limb[i >> 5] >> (i & 31)) & 1u;
++        rem = (rem << 1) | bit; /* rem < denom < 2^32, so rem << 1 | bit < 2^33 */
++        q <<= 1;
++        if (rem >= denom) {
++            rem -= denom;
++            q |= 1;
++        }
++    }
++    return q;
++}
++
++/* Deterministic xorshift64* PRNG so failures are reproducible. */
++static uint64_t rng_state = 0x123456789ABCDEFULL;
++static uint64_t rnd64(void) {
++    rng_state ^= rng_state >> 12;
++    rng_state ^= rng_state << 25;
++    rng_state ^= rng_state >> 27;
++    return rng_state * 2685821657736338717ULL;
++}
++
++int main(void) {
++    /* --- Basic behavior and unit timebase ------------------------------- */
++    expect_eq(0, 1, 1, 0, "zero ticks");
++    expect_eq(0, 12345, 67890, 0, "zero ticks, non-unit timebase");
++    expect_eq(1, 1, 1, 1, "one tick");
++    expect_eq(12345, 1, 1, 12345, "unit timebase identity");
++    expect_eq(3000, 1, 3, 1000, "1/3 timebase");
++
++    /* --- Exact and inexact division (floor semantics) -------------------- */
++    expect_eq(9, 2, 3, 6, "exact division");
++    expect_eq(3, 1, 2, 1, "floor(1.5)");
++    expect_eq(1, 1, 3, 0, "floor(1/3)");
++    expect_eq(5, 2, 3, 3, "floor(10/3)");
++    expect_eq(7, 3, 2, 10, "numer > denom, floor(10.5)");
++
++    /* --- Overflow regressions: naive ticks*numer wraps, result still fits - */
++    expect_eq(1ULL << 33, UINT32_MAX, UINT32_MAX, 1ULL << 33,
++              "product 2^65-ish wraps; equal ratio");
++    expect_eq(1ULL << 40, 1ULL << 24, 1ULL << 24, 1ULL << 40,
++              "product exactly 2^64 wraps to 0");
++    expect_eq(UINT64_MAX, 2, 2, UINT64_MAX, "max ticks, equal ratio");
++    expect_eq(UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT64_MAX,
++              "max ticks, max 32-bit ratio");
++    expect_eq(UINT64_MAX, 1, 2, 9223372036854775807ULL,
++              "max ticks halved (2^63 - 1)");
++    expect_eq(UINT64_MAX, 1, 3, 6148914691236517205ULL,
++              "max ticks in thirds");
++    expect_eq(UINT64_MAX, 3, 4, 13835058055282163711ULL,
++              "max ticks * 3/4");
++
++    /* --- Randomized cross-check against the independent reference -------- */
++    {
++        const long kRounds = 200000;
++        long i;
++        for (i = 0; i < kRounds; ++i) {
++            uint64_t ticks, want;
++            uint32_t numer, denom;
++
++            if (i & 1) {
++                /* numer <= denom: result <= ticks < 2^64 always fits, even
++                 * for ticks near UINT64_MAX where the product overflows. */
++                denom = 1u + (uint32_t)(rnd64() % 0xFFFFFFFFULL);
++                numer = 1u + (uint32_t)(rnd64() % denom);
++                ticks = rnd64();
++            } else {
++                /* Keep the product itself within 64 bits as well. */
++                numer = 1u + (uint32_t)(rnd64() % 0xFFFFFFFFULL);
++                denom = 1u + (uint32_t)(rnd64() % 0xFFFFFFFFULL);
++                if (numer == 1) {
++                    ticks = rnd64(); /* product == ticks, always fits */
++                } else {
++                    uint64_t max_ticks = UINT64_MAX / numer;
++                    ticks = rnd64() % (max_ticks + 1);
++                }
++            }
++            want = ref_floor_div(ticks, numer, denom);
++            ++checks_run;
++            if (ticks_to_ns(ticks, numer, denom) != want) {
++                ++checks_failed;
++                if (checks_failed <= 10) {
++                    printf("FAIL [random #%ld]: ticks_to_ns(%" PRIu64 ", %" PRIu32
++                           ", %" PRIu32 ") = %" PRIu64 ", want %" PRIu64 "\n",
++                           i, ticks, numer, denom,
++                           ticks_to_ns(ticks, numer, denom), want);
++                }
++            }
++        }
++    }
++
++    if (checks_failed != 0) {
++        printf("%lu of %lu checks FAILED\n", checks_failed, checks_run);
++        return 1;
++    }
++    printf("OK: %lu checks passed\n", checks_run);
++    return 0;
++}
+\ No newline at end of file

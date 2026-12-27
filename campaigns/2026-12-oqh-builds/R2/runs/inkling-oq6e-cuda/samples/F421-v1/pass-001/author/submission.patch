@@ -1,0 +1,271 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..251b51c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,76 @@
+ import zlib
++
++
++def _all_zeros(data, pos):
++    for i in range(pos, len(data)):
++        if data[i]:
++            return False
++    return True
++
++
++def _skip_cstr(data, pos, n):
++    idx = data.find(b'\x00', pos)
++    if idx == -1:
++        raise ValueError('truncated FNAME/FCOMMENT')
++    return idx + 1
++
++
++def _decode_member(data, pos):
++    n = len(data)
++    if n - pos < 10:
++        raise ValueError('truncated gzip header')
++    if data[pos] != 0x1f or data[pos + 1] != 0x8b:
++        raise ValueError('invalid gzip magic')
++    method = data[pos + 2]
++    if method != 8:
++        raise ValueError('unsupported compression method %d' % method)
++    flags = data[pos + 3]
++    if flags & 0xe0:
++        raise ValueError('reserved flags set')
++    # mtime (4), XFL (1), OS (1)
++    p = pos + 10
++    if flags & 0x04:  # FEXTRA
++        if n - p < 2:
++            raise ValueError('truncated FEXTRA')
++        xlen = data[p] | (data[p + 1] << 8)
++        p += 2
++        if n - p < xlen:
++            raise ValueError('truncated FEXTRA')
++        p += xlen
++    if flags & 0x08:  # FNAME
++        p = _skip_cstr(data, p, n)
++    if flags & 0x10:  # FCOMMENT
++        p = _skip_cstr(data, p, n)
++    if flags & 0x02:  # FHCRC
++        if n - p < 2:
++            raise ValueError('truncated FHCRC')
++        p += 2
++    d = zlib.decompressobj(-15)
++    try:
++        payload = d.decompress(data[p:])
++    except zlib.error as e:
++        raise ValueError('corrupt deflate payload: %s' % e) from e
++    consumed = len(data) - len(d.unused_data) - p
++    q = p + consumed
++    if n - q < 8:
++        raise ValueError('truncated gzip trailer')
++    crc = data[q] | (data[q + 1] << 8) | (data[q + 2] << 16) | (data[q + 3] << 24)
++    isize = data[q + 4] | (data[q + 5] << 8) | (data[q + 6] << 16) | (data[q + 7] << 24)
++    if crc != (zlib.crc32(payload) & 0xffffffff):
++        raise ValueError('CRC mismatch')
++    if isize != (len(payload) & 0xffffffff):
++        raise ValueError('ISIZE mismatch')
++    return q + 8, payload
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    data = b''.join(chunks)
++    out = bytearray()
++    pos = 0
++    n = len(data)
++    while pos < n:
++        if _all_zeros(data, pos):
++            break
++        pos, payload = _decode_member(data, pos)
++        out += payload
++    return bytes(out)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..144cca8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,182 @@
++import struct
++import unittest
++import zlib
++
++from solution import decode_gzip
++
++
++def deflate(payload):
++    c = zlib.compressobj(9, zlib.DEFLATED, -15)
++    return c.compress(payload) + c.flush()
++
++
++def make_member(payload, extra=b'', flags=0, mtime=0, crc=None, isize=None):
++    crc = (zlib.crc32(payload) & 0xffffffff) if crc is None else crc
++    isize = (len(payload) & 0xffffffff) if isize is None else isize
++    header = b'\x1f\x8b' + b'\x08' + bytes([flags]) + struct.pack('<I', mtime) + b'\x00\x03'
++    return header + extra + deflate(payload) + struct.pack('<II', crc, isize)
++
++
++def make_fextra_member(payload, extra_data, mtime=0):
++    extra = struct.pack('<H', len(extra_data)) + extra_data
++    return make_member(payload, extra=extra, flags=0x04, mtime=mtime)
++
++
++def make_fname_member(payload, name, mtime=0):
++    return make_member(payload, extra=name + b'\x00', flags=0x08, mtime=mtime)
++
++
++def make_fcomment_member(payload, comment, mtime=0):
++    return make_member(payload, extra=comment + b'\x00', flags=0x10, mtime=mtime)
++
++
++def make_fhcrc_member(payload, mtime=0):
++    # FHCRC: 2-byte CRC of the header (magic..OS). The decoder does not verify it.
++    header = b'\x1f\x8b' + b'\x08' + bytes([0x02]) + struct.pack('<I', mtime) + b'\x00\x03'
++    extra = struct.pack('<H', zlib.crc32(header) & 0xffff)
++    crc = zlib.crc32(payload) & 0xffffffff
++    isize = len(payload) & 0xffffffff
++    return header + extra + deflate(payload) + struct.pack('<II', crc, isize)
++
++
++class DecodeGzipTest(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b'')
++
++    def test_single_member(self):
++        payload = b'hello world'
++        self.assertEqual(decode_gzip([make_member(payload)]), payload)
++
++    def test_concatenated_members(self):
++        m1 = make_member(b'hello')
++        m2 = make_member(b'world')
++        m3 = make_member(b'!')
++        self.assertEqual(decode_gzip([m1, m2, m3]), b'helloworld!')
++
++    def test_empty_members(self):
++        m1 = make_member(b'')
++        m2 = make_member(b'world')
++        m3 = make_member(b'')
++        self.assertEqual(decode_gzip([m1, m2, m3]), b'world')
++
++    def test_only_empty_members(self):
++        self.assertEqual(decode_gzip([make_member(b''), make_member(b'')]), b'')
++
++    def test_zero_padding_at_end(self):
++        blob = make_member(b'hello') + b'\x00' * 17
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_zero_padding_between_members_is_garbage(self):
++        blob = make_member(b'a') + b'\x00\x00' + make_member(b'b')
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_arbitrary_chunk_boundaries(self):
++        blob = make_member(b'hello') + make_member(b'') + make_member(b'world') + b'\x00' * 3
++        for split in range(len(blob) + 1):
++            self.assertEqual(decode_gzip([blob[:split], blob[split:]]), b'helloworld')
++
++    def test_one_byte_chunks(self):
++        blob = make_member(b'hello') + make_member(b'world')
++        chunks = [bytes([b]) for b in blob]
++        self.assertEqual(decode_gzip(chunks), b'helloworld')
++
++    def test_empty_chunks_are_ignored(self):
++        blob = make_member(b'hello')
++        self.assertEqual(decode_gzip([b'', blob, b'']), b'hello')
++
++    def test_corrupt_crc(self):
++        blob = make_member(b'hello', crc=0xdeadbeef)
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_corrupt_isize(self):
++        blob = make_member(b'hello', isize=12345)
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_truncated_header(self):
++        blob = make_member(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([blob[:5]])
++
++    def test_truncated_payload(self):
++        blob = make_member(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([blob[:-3]])
++
++    def test_truncated_trailer(self):
++        blob = make_member(b'hello')
++        with self.assertRaises(ValueError):
++            decode_gzip([blob[:-4]])
++
++    def test_nonzero_trailing_garbage(self):
++        blob = make_member(b'hello') + b'\x01\x02\x03'
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_invalid_magic(self):
++        blob = make_member(b'hello')
++        bad = b'\x00\x00' + blob[2:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_unsupported_method(self):
++        blob = make_member(b'hello')
++        bad = blob[:2] + b'\x07' + blob[3:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_reserved_flags(self):
++        blob = make_member(b'hello')
++        bad = blob[:3] + bytes([blob[3] | 0x80]) + blob[4:]
++        with self.assertRaises(ValueError):
++            decode_gzip([bad])
++
++    def test_fextra_flag(self):
++        blob = make_fextra_member(b'hello', b'\x04\x00\xde\xad\xbe\xef')
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_fname_flag(self):
++        blob = make_fname_member(b'hello', b'filename.txt')
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_fcomment_flag(self):
++        blob = make_fcomment_member(b'hello', b'a comment')
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_fhcrc_flag(self):
++        blob = make_fhcrc_member(b'hello')
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_all_flags_combined(self):
++        flags = 0x04 | 0x08 | 0x10 | 0x02
++        header = b'\x1f\x8b' + b'\x08' + bytes([flags]) + struct.pack('<I', 0) + b'\x00\x03'
++        extra_data = b'\x04\x00\xde\xad\xbe\xef'
++        extra = struct.pack('<H', len(extra_data)) + extra_data
++        extra += b'name\x00'
++        extra += b'comment\x00'
++        extra += struct.pack('<H', zlib.crc32(header) & 0xffff)
++        crc = zlib.crc32(b'hello') & 0xffffffff
++        isize = len(b'hello') & 0xffffffff
++        blob = header + extra + deflate(b'hello') + struct.pack('<II', crc, isize)
++        self.assertEqual(decode_gzip([blob]), b'hello')
++
++    def test_truncated_fextra(self):
++        extra = struct.pack('<H', 100) + b'\x00' * 10
++        blob = make_member(b'hello', extra=extra, flags=0x04)
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_truncated_fname(self):
++        blob = make_member(b'hello', extra=b'name-without-nul', flags=0x08)
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_concatenated_with_padding_and_empty_member(self):
++        blob = make_member(b'a') + make_member(b'') + make_member(b'b') + b'\x00' * 5
++        self.assertEqual(decode_gzip([blob]), b'ab')
++
++
++if __name__ == '__main__':
++    unittest.main()

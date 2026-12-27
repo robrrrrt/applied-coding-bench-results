@@ -1,0 +1,176 @@
+diff --git a/solution.py b/solution.py
+index c5f635a..bca0775 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,7 +1,42 @@
+ import json
+-def select_server_pid(owners,health_body):
++
++_VALID_STATUSES = ("healthy", "loading")
++_REQUIRED_KEYS = ("default_model", "engine_pool", "mcp")
++
++
++def select_server_pid(owners, health_body):
++    """Identify the server's own PID from a health response.
++
++    ``health_body`` is a JSON health payload. Its ``pid`` is returned only when
++    the payload is well formed -- ``status`` is ``healthy`` or ``loading``, the
++    ``default_model``, ``engine_pool`` and ``mcp`` keys are present, and ``pid``
++    is a positive integer -- and that ``pid`` appears among ``owners``. Missing,
++    malformed or unrelated payloads yield ``None``.
++
++    This function only validates identity; it never signals or adopts a process.
++    """
+     try:
+-        data=json.loads(health_body)
+-        if data.get('status') in ('healthy','loading') and owners:return owners[0]
+-    except (ValueError,TypeError,AttributeError):pass
+-    return None
++        data = json.loads(health_body)
++    except (TypeError, ValueError):
++        return None
++
++    if not isinstance(data, dict):
++        return None
++
++    if data.get("status") not in _VALID_STATUSES:
++        return None
++
++    if any(key not in data for key in _REQUIRED_KEYS):
++        return None
++
++    pid = data.get("pid")
++    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
++        return None
++
++    if not isinstance(owners, (list, tuple)):
++        return None
++
++    if pid not in owners:
++        return None
++
++    return pid
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..bc145af
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,116 @@
++import json
++import unittest
++from unittest import mock
++
++from solution import select_server_pid
++
++
++def health_body(**overrides):
++    """Build a valid health payload, optionally overriding fields."""
++    payload = {
++        "status": "healthy",
++        "default_model": "claude",
++        "engine_pool": ["engine-a", "engine-b"],
++        "mcp": {"servers": ["local"]},
++        "pid": 4242,
++    }
++    payload.update(overrides)
++    return json.dumps(payload)
++
++
++def payload_without(*keys):
++    """Build a health payload with the given keys removed."""
++    payload = {
++        "status": "healthy",
++        "default_model": "claude",
++        "engine_pool": ["engine-a"],
++        "mcp": {"servers": []},
++        "pid": 4242,
++    }
++    for key in keys:
++        payload.pop(key, None)
++    return json.dumps(payload)
++
++
++class SelectServerPidTests(unittest.TestCase):
++    def test_valid_healthy_response_returns_pid(self):
++        self.assertEqual(select_server_pid([101, 4242, 303], health_body()), 4242)
++
++    def test_loading_status_is_accepted(self):
++        self.assertEqual(select_server_pid([4242], health_body(status="loading")), 4242)
++
++    def test_healthy_response_with_unrelated_pid_returns_none(self):
++        # Regression: the broken implementation returned owners[0] whenever a
++        # health response was healthy, ignoring the actual pid.
++        self.assertIsNone(select_server_pid([101, 202, 303], health_body(pid=999)))
++
++    def test_missing_required_keys_return_none(self):
++        for missing in ("default_model", "engine_pool", "mcp"):
++            with self.subTest(missing=missing):
++                self.assertIsNone(select_server_pid([4242], payload_without(missing)))
++
++    def test_missing_pid_returns_none(self):
++        self.assertIsNone(select_server_pid([4242], payload_without("pid")))
++
++    def test_missing_status_returns_none(self):
++        self.assertIsNone(select_server_pid([4242], payload_without("status")))
++
++    def test_invalid_status_returns_none(self):
++        for status in ("error", "starting", "ready", "", None):
++            with self.subTest(status=status):
++                self.assertIsNone(select_server_pid([4242], health_body(status=status)))
++
++    def test_malformed_json_returns_none(self):
++        for body in ("not json", "", "{", "null,"):
++            with self.subTest(body=body):
++                self.assertIsNone(select_server_pid([4242], body))
++
++    def test_non_object_json_returns_none(self):
++        for body in ('[1, 2]', '"healthy"', '42', 'null', 'true'):
++            with self.subTest(body=body):
++                self.assertIsNone(select_server_pid([4242], body))
++
++    def test_non_string_health_body_returns_none(self):
++        for body in (None, 42, {"status": "healthy"}, ["healthy"]):
++            with self.subTest(body=body):
++                self.assertIsNone(select_server_pid([4242], body))
++
++    def test_boolean_pid_returns_none(self):
++        for pid in (True, False):
++            with self.subTest(pid=pid):
++                self.assertIsNone(select_server_pid([4242], health_body(pid=pid)))
++
++    def test_non_integer_pid_returns_none(self):
++        for pid in (4242.0, "4242", None):
++            with self.subTest(pid=pid):
++                self.assertIsNone(select_server_pid([4242], health_body(pid=pid)))
++
++    def test_non_positive_pid_returns_none(self):
++        for pid in (0, -1, -4242):
++            with self.subTest(pid=pid):
++                self.assertIsNone(select_server_pid([4242], health_body(pid=pid)))
++
++    def test_empty_owners_returns_none(self):
++        self.assertIsNone(select_server_pid([], health_body()))
++
++    def test_owners_not_a_sequence_returns_none(self):
++        for owners in (None, "4242", {"pid": 4242}, 4242):
++            with self.subTest(owners=owners):
++                self.assertIsNone(select_server_pid(owners, health_body()))
++
++    def test_owners_tuple_is_supported(self):
++        self.assertEqual(select_server_pid((101, 4242), health_body()), 4242)
++
++    def test_does_not_signal_or_adopt_processes(self):
++        with mock.patch("os.kill") as kill, \
++             mock.patch("subprocess.Popen") as popen, \
++             mock.patch("subprocess.run") as run:
++            result = select_server_pid([4242], health_body())
++        self.assertEqual(result, 4242)
++        kill.assert_not_called()
++        popen.assert_not_called()
++        run.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

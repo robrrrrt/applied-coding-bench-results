@@ -1,0 +1,165 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..992d2a8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,19 @@
+ class Unavailable(Exception): pass
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    resolved = aliases.get(requested, requested)
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++        actual = resolved
++        used_fallback = False
++    except Unavailable:
++        text, tokens = engines[fallback].generate(prompt)
++        actual = fallback
++        used_fallback = True
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if used_fallback and actual != resolved:
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++    accounting = {'engine': actual, 'tokens': tokens}
++    return {'body': body, 'headers': headers, 'accounting': accounting}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ac7e963
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,131 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class FakeEngine:
++    def __init__(self, text='generated', tokens=None, error=None, fail_times=None):
++        self.text = text
++        self.tokens = tokens if tokens is not None else {'input': 1, 'output': 2}
++        self.error = error
++        self.fail_times = fail_times
++        self.calls = 0
++
++    def generate(self, prompt):
++        self.calls += 1
++        if self.error is not None:
++            if self.fail_times is None:
++                raise self.error
++            if self.fail_times > 0:
++                self.fail_times -= 1
++                raise self.error
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_routing_no_alias(self):
++        engine = FakeEngine(text='hello', tokens={'input': 3, 'output': 4})
++        result = complete('engine-a', {}, {'engine-a': engine}, 'engine-b', 'p')
++        self.assertEqual(result['body']['model'], 'engine-a')
++        self.assertEqual(result['body']['text'], 'hello')
++        self.assertEqual(result['body']['tokens'], {'input': 3, 'output': 4})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting']['engine'], 'engine-a')
++        self.assertEqual(result['accounting']['tokens'], {'input': 3, 'output': 4})
++
++    def test_alias_resolution_keeps_requested_model(self):
++        engine = FakeEngine(text='aliased', tokens={'input': 5, 'output': 6})
++        result = complete('alias', {'alias': 'engine-a'}, {'engine-a': engine}, 'engine-b', 'p')
++        self.assertEqual(result['body']['model'], 'alias')
++        self.assertEqual(result['body']['text'], 'aliased')
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting']['engine'], 'engine-a')
++        self.assertEqual(result['accounting']['tokens'], {'input': 5, 'output': 6})
++
++    def test_alias_lookup_is_one_level_only(self):
++        primary = FakeEngine(text='primary')
++        other = FakeEngine(text='other')
++        result = complete(
++            'a',
++            {'a': 'b', 'b': 'c'},
++            {'b': primary, 'c': other},
++            'engine-b',
++            'p',
++        )
++        self.assertEqual(result['body']['text'], 'primary')
++        self.assertEqual(result['accounting']['engine'], 'b')
++        self.assertEqual(primary.calls, 1)
++        self.assertEqual(other.calls, 0)
++
++    def test_fallback_on_unavailable(self):
++        primary = FakeEngine(error=Unavailable())
++        fallback_engine = FakeEngine(text='fallback-text', tokens={'input': 7, 'output': 8})
++        result = complete(
++            'engine-a', {}, {'engine-a': primary, 'engine-b': fallback_engine}, 'engine-b', 'p'
++        )
++        self.assertEqual(result['body']['model'], 'engine-a')
++        self.assertEqual(result['body']['text'], 'fallback-text')
++        self.assertEqual(result['body']['tokens'], {'input': 7, 'output': 8})
++        self.assertEqual(result['body']['serving_model_id'], 'engine-b')
++        self.assertEqual(result['headers']['x-serving-model'], 'engine-b')
++        self.assertEqual(result['accounting']['engine'], 'engine-b')
++        self.assertEqual(result['accounting']['tokens'], {'input': 7, 'output': 8})
++
++    def test_fallback_with_alias_keeps_requested_model(self):
++        primary = FakeEngine(error=Unavailable())
++        fallback_engine = FakeEngine(text='fallback-text', tokens={'input': 9, 'output': 10})
++        result = complete(
++            'alias',
++            {'alias': 'engine-a'},
++            {'engine-a': primary, 'engine-b': fallback_engine},
++            'engine-b',
++            'p',
++        )
++        self.assertEqual(result['body']['model'], 'alias')
++        self.assertEqual(result['body']['serving_model_id'], 'engine-b')
++        self.assertEqual(result['headers']['x-serving-model'], 'engine-b')
++        self.assertEqual(result['accounting']['engine'], 'engine-b')
++
++    def test_fallback_to_same_actual_engine_omits_serving_model(self):
++        engine = FakeEngine(text='recovered', tokens={'input': 11, 'output': 12},
++                            error=Unavailable(), fail_times=1)
++        result = complete('engine-a', {}, {'engine-a': engine}, 'engine-a', 'p')
++        self.assertEqual(result['body']['model'], 'engine-a')
++        self.assertEqual(result['body']['text'], 'recovered')
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting']['engine'], 'engine-a')
++        self.assertEqual(result['accounting']['tokens'], {'input': 11, 'output': 12})
++
++    def test_non_unavailable_error_does_not_trigger_fallback(self):
++        primary = FakeEngine(error=ValueError('boom'))
++        fallback_engine = FakeEngine(text='fallback-text')
++        with self.assertRaises(ValueError):
++            complete('engine-a', {}, {'engine-a': primary, 'engine-b': fallback_engine}, 'engine-b', 'p')
++        self.assertEqual(fallback_engine.calls, 0)
++
++    def test_fallback_unavailable_propagates(self):
++        primary = FakeEngine(error=Unavailable())
++        fallback_engine = FakeEngine(error=Unavailable())
++        with self.assertRaises(Unavailable):
++            complete('engine-a', {}, {'engine-a': primary, 'engine-b': fallback_engine}, 'engine-b', 'p')
++
++    def test_fallback_other_error_propagates(self):
++        primary = FakeEngine(error=Unavailable())
++        fallback_engine = FakeEngine(error=RuntimeError('fallback boom'))
++        with self.assertRaises(RuntimeError):
++            complete('engine-a', {}, {'engine-a': primary, 'engine-b': fallback_engine}, 'engine-b', 'p')
++
++    def test_all_generated_text_and_token_counts_preserved(self):
++        tokens = {'input': 100, 'output': 200, 'cached': 50, 'reasoning': 10}
++        engine = FakeEngine(text='long multi-line\ntext', tokens=tokens)
++        result = complete('engine-a', {}, {'engine-a': engine}, 'engine-b', 'p')
++        self.assertEqual(result['body']['text'], 'long multi-line\ntext')
++        self.assertEqual(result['body']['tokens'], tokens)
++        self.assertEqual(result['accounting']['tokens'], tokens)
++
++
++if __name__ == '__main__':
++    unittest.main()

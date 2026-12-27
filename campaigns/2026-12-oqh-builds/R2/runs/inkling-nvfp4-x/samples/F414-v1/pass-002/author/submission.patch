@@ -1,0 +1,131 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..7424090 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,40 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++
++def capture(command, timeout):
++    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    stdout_chunks = []
++    stderr_chunks = []
++
++    def reader(stream, chunks):
++        while True:
++            data = stream.read(65536)
++            if not data:
++                break
++            chunks.append(data)
++
++    out_thread = threading.Thread(target=reader, args=(p.stdout, stdout_chunks))
++    err_thread = threading.Thread(target=reader, args=(p.stderr, stderr_chunks))
++    out_thread.start()
++    err_thread.start()
++
++    timed_out = False
+     try:
+         p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        p.kill()
++        p.wait()
++
++    out_thread.join()
++    err_thread.join()
++    p.stdout.close()
++    p.stderr.close()
++
++    return {
++        'stdout': b''.join(stdout_chunks),
++        'stderr': b''.join(stderr_chunks),
++        'returncode': p.returncode,
++        'timed_out': timed_out,
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..671fe7e
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,75 @@
++import subprocess
++import sys
++import time
++import unittest
++
++from solution import capture
++
++
++def py_child(code):
++    return [sys.executable, '-c', code]
++
++
++class CaptureTests(unittest.TestCase):
++    def test_large_output_both_streams_no_deadlock(self):
++        # 4 MB on each stream, far beyond pipe buffer; must not deadlock.
++        code = (
++            "import sys; sys.stdout.write('o' * (4 * 1024 * 1024)); sys.stdout.flush(); "
++            "sys.stderr.write('e' * (4 * 1024 * 1024)); sys.stderr.flush()"
++        )
++        result = capture(py_child(code), timeout=30)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['stdout'], b'o' * (4 * 1024 * 1024))
++        self.assertEqual(result['stderr'], b'e' * (4 * 1024 * 1024))
++        self.assertEqual(result['returncode'], 0)
++
++    def test_nonzero_exit_status_preserved(self):
++        result = capture(py_child("import sys; sys.exit(3)"), timeout=10)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['returncode'], 3)
++
++    def test_timeout_kills_child_and_retains_bytes(self):
++        code = (
++            "import sys, time; "
++            "sys.stdout.write('hello-out'); sys.stdout.flush(); "
++            "sys.stderr.write('hello-err'); sys.stderr.flush(); "
++            "time.sleep(30)"
++        )
++        start = time.monotonic()
++        result = capture(py_child(code), timeout=1.0)
++        elapsed = time.monotonic() - start
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'hello-out')
++        self.assertEqual(result['stderr'], b'hello-err')
++        self.assertLess(elapsed, 10)
++        self.assertNotEqual(result['returncode'], 0)
++
++    def test_timeout_with_large_partial_output(self):
++        # Child writes a lot, then sleeps; bytes already written must be retained.
++        code = (
++            "import sys, time; "
++            "sys.stdout.write('x' * (2 * 1024 * 1024)); sys.stdout.flush(); "
++            "time.sleep(30)"
++        )
++        result = capture(py_child(code), timeout=1.0)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'x' * (2 * 1024 * 1024))
++
++    def test_empty_output_and_zero_exit(self):
++        result = capture(py_child("pass"), timeout=10)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['stdout'], b'')
++        self.assertEqual(result['stderr'], b'')
++        self.assertEqual(result['returncode'], 0)
++
++    def test_child_does_not_leak_after_timeout(self):
++        # After timeout kill, capture must return promptly (child reaped).
++        start = time.monotonic()
++        result = capture(py_child("import time; time.sleep(30)"), timeout=0.5)
++        elapsed = time.monotonic() - start
++        self.assertTrue(result['timed_out'])
++        self.assertLess(elapsed, 10)
++
++
++if __name__ == '__main__':
++    unittest.main()

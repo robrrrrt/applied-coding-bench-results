@@ -1,0 +1,220 @@
+diff --git a/accounting.py b/accounting.py
+index 96dc4ef..796f337 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -22,12 +22,17 @@ class Accounting:
+     def begin_query(self, tile):
+         token = self.next_query
+         self.next_query += 1
+-        self.pending[token] = tile
++        # Capture the frame and pair identity at begin time so a delayed
++        # end_query is attributed correctly even after the pair is replaced
++        # or a later frame begins. Pair IDs are immutable strings, so the
++        # captured value keeps the original identity.
++        self.pending[token] = (self.frame, self.current_pair, tile)
+         return token
+ 
+     def end_query(self, token, hits):
+-        tile = self.pending.pop(token)
+-        row = {"frame": self.frame, "pair": self.current_pair, "tile": tile, "hits": hits}
++        # pop without a default: unknown or already-finished tokens raise KeyError
++        frame, pair, tile = self.pending.pop(token)
++        row = {"frame": frame, "pair": pair, "tile": tile, "hits": hits}
+         self.records.append(row)
+         return row
+ 
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..f18c213
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "In the original accounting.py, begin_query stored only the tile in self.pending[token], while end_query built its record row from self.frame and self.current_pair read at completion time. Reproduced: begin_frame('f1') + select_pair('p1') + begin_query('tile1'), then select_pair('p2') and begin_frame('f2'), then end_query returned {'frame': 'f2', 'pair': 'p2', ...} instead of ('f1', 'p1'); replacing the pair within one frame misattributed the pair the same way. Fixed by having begin_query capture (self.frame, self.current_pair, tile) into self.pending[token] and end_query unpack that tuple, so the row keeps the begin-time frame/pair/tile. Pair IDs are immutable strings, so the captured string preserves the original pair identity after select_pair replaces it. Preserved: unique tokens via next_query, out-of-order completion via the token-keyed pending dict, and KeyError on unknown/already-finished tokens via self.pending.pop(token) with no default."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "begin_frame sets self.before = self.planner_wall at frame start, and end_frame returns self.planner_wall - self.before, which is exactly all planner_work recorded since begin_frame. Reproduced: begin_frame('f1'), planner_work(3), planner_work(4), end_frame() returned 7 (same-frame work included, not omitted as 3); a pair loop of three planner_work(2) calls totaled 6; the next frame returned 10, not 17, so earlier frames' work is excluded; interleaving begin_query/end_query left the total at 7, so queries and planner accounting do not interfere. No code path re-saves self.before mid-frame, and begin_query/end_query never touch planner_wall or before. The claim's premise that begin_frame saved an 'earlier total' that end_frame then subtracts is false: self.before is the snapshot at begin_frame time and end_frame subtracts precisely that snapshot."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index e925f81..28d367e 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -4,3 +4,172 @@ from accounting import Accounting
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+         a = Accounting(); a.begin_frame(1); a.planner_work(3); self.assertEqual(a.end_frame(), 3)
++
++
++class DelayedQueryAttribution(unittest.TestCase):
++    """A query must retain the frame, pair and tile selected at begin_query,
++    even if end_query runs after another pair is selected or a later frame begins."""
++
++    def test_retains_frame_and_pair_across_pair_change(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("tile-a")
++        a.select_pair("p2")  # pair replaced while query is in flight
++        row = a.end_query(token, 3)
++        self.assertEqual(row, {"frame": "f1", "pair": "p1", "tile": "tile-a", "hits": 3})
++
++    def test_retains_frame_and_pair_across_new_frame(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("tile-a")
++        a.begin_frame("f2")  # later frame begins before the query finishes
++        a.select_pair("p9")
++        row = a.end_query(token, 1)
++        self.assertEqual(row["frame"], "f1")
++        self.assertEqual(row["pair"], "p1")
++        self.assertEqual(row["tile"], "tile-a")
++        self.assertEqual(row["hits"], 1)
++
++    def test_out_of_order_completion_keeps_each_begin_context(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        t1 = a.begin_query("t1")
++        a.select_pair("p2")
++        t2 = a.begin_query("t2")
++        a.begin_frame("f2")
++        a.select_pair("p3")
++        t3 = a.begin_query("t3")
++        # finish out of order: t3, t1, t2
++        r3 = a.end_query(t3, 30)
++        r1 = a.end_query(t1, 10)
++        r2 = a.end_query(t2, 20)
++        self.assertEqual((r1["frame"], r1["pair"], r1["tile"], r1["hits"]), ("f1", "p1", "t1", 10))
++        self.assertEqual((r2["frame"], r2["pair"], r2["tile"], r2["hits"]), ("f1", "p2", "t2", 20))
++        self.assertEqual((r3["frame"], r3["pair"], r3["tile"], r3["hits"]), ("f2", "p3", "t3", 30))
++        # records are appended in completion order; out-of-order completion
++        # is allowed, so just require every row to be recorded exactly once
++        self.assertEqual(len(a.records), 3)
++        for r in (r1, r2, r3):
++            self.assertIn(r, a.records)
++
++    def test_callback_pair_identity_survives_replacement(self):
++        # pair IDs are immutable strings; replacing the selection must not
++        # change the identity a query was begun under
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("alpha")
++        token = a.begin_query("tile")
++        a.select_pair("beta")
++        a.select_pair("gamma")
++        row = a.end_query(token, 7)
++        self.assertEqual(row["pair"], "alpha")
++
++    def test_tokens_are_unique(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        tokens = [a.begin_query("t%d" % i) for i in range(5)]
++        self.assertEqual(len(set(tokens)), 5)
++        for token in tokens:
++            a.end_query(token, 1)
++
++    def test_unknown_token_raises_keyerror(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        with self.assertRaises(KeyError):
++            a.end_query(999, 0)
++
++    def test_already_finished_token_raises_keyerror(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        token = a.begin_query("t")
++        a.end_query(token, 1)
++        with self.assertRaises(KeyError):
++            a.end_query(token, 1)
++        # and the failed retry must not duplicate the record
++        self.assertEqual(len(a.records), 1)
++
++    def test_records_appended_and_row_returned(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("tile")
++        row = a.end_query(token, 4)
++        self.assertIs(a.records[-1], row)
++        self.assertEqual(row["hits"], 4)
++
++
++class FramePlannerTotals(unittest.TestCase):
++    """end_frame reports all planner_work recorded since begin_frame,
++    including work in the current frame's pair loop, without earlier frames' work."""
++
++    def test_same_frame_work_included(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(3)
++        a.planner_work(4)
++        self.assertEqual(a.end_frame(), 7)
++
++    def test_earlier_frames_work_excluded(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(3)
++        self.assertEqual(a.end_frame(), 3)
++        a.begin_frame("f2")
++        a.planner_work(10)
++        self.assertEqual(a.end_frame(), 10)  # not 13
++        self.assertEqual(a.frame_planner, {"f1": 3, "f2": 10})
++
++    def test_work_in_pair_loop_included(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        for pair in ("p1", "p2", "p3"):
++            a.select_pair(pair)
++            a.planner_work(2)
++        self.assertEqual(a.end_frame(), 6)
++
++    def test_empty_frame_reports_zero(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(5)
++        a.end_frame()
++        a.begin_frame("f2")
++        self.assertEqual(a.end_frame(), 0)
++
++
++class QueriesAndPlannerDoNotInterfere(unittest.TestCase):
++    def test_queries_do_not_disturb_frame_totals(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(5)
++        token = a.begin_query("t")
++        a.planner_work(2)
++        a.end_query(token, 1)
++        self.assertEqual(a.end_frame(), 7)
++
++    def test_planner_work_does_not_disturb_delayed_query_attribution(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("tile")
++        a.planner_work(4)
++        a.begin_frame("f2")
++        a.select_pair("p2")
++        a.planner_work(6)
++        row = a.end_query(token, 2)
++        self.assertEqual((row["frame"], row["pair"]), ("f1", "p1"))
++        self.assertEqual(a.end_frame(), 6)  # only f2's work
++        self.assertEqual(a.frame_planner, {"f2": 6})
++
++    def test_pending_query_does_not_affect_planner_state(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.begin_query("t")  # never finished
++        a.planner_work(3)
++        self.assertEqual(a.end_frame(), 3)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,212 @@
+diff --git a/solution.py b/solution.py
+index 2c786f6..fb3542f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,17 @@
+-def load_weights(config,weights,text_sanitize,vision_sanitize):
+-    return vision_sanitize(weights)
++def load_weights(config, weights, text_sanitize, vision_sanitize):
++    """Sanitize exported weights with the sanitizer matching the export type.
++
++    A text-only export has no ``vision_config`` or has ``vision_config=None``
++    and must be sanitized with ``text_sanitize``.  A vision export has a
++    present ``vision_config`` dictionary -- including an empty one -- and must
++    be sanitized with ``vision_sanitize``.
++
++    ``weights`` is passed through unchanged to the selected callable and its
++    result is returned.  Exactly one sanitizer is invoked, and neither
++    ``config`` nor ``weights`` is altered.  A missing optional vision
++    configuration is valid, not an error.
++    """
++    vision_config = config.get("vision_config") if config is not None else None
++    if vision_config is not None:
++        return vision_sanitize(weights)
++    return text_sanitize(weights)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..70caea9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,180 @@
++"""Regression tests for load_weights sanitizer selection."""
++
++import copy
++import unittest
++
++from solution import load_weights
++
++
++class RecordingSanitize:
++    """Callable stand-in that records what it was called with."""
++
++    def __init__(self, result=None):
++        self.result = result
++        self.calls = []
++
++    def __call__(self, weights):
++        self.calls.append(weights)
++        return self.result
++
++
++class SanitizerSelectionTests(unittest.TestCase):
++    """The sanitizer must match the export type described by config."""
++
++    def test_missing_vision_config_selects_text_sanitize(self):
++        config = {"model_type": "text-model", "hidden_size": 8}
++        text = RecordingSanitize("text-result")
++        vision = RecordingSanitize("vision-result")
++
++        result = load_weights(config, {"w": 1}, text, vision)
++
++        self.assertEqual(result, "text-result")
++        self.assertEqual(len(text.calls), 1)
++        self.assertEqual(vision.calls, [])
++
++    def test_none_vision_config_selects_text_sanitize(self):
++        config = {"model_type": "text-model", "vision_config": None}
++        text = RecordingSanitize("text-result")
++        vision = RecordingSanitize("vision-result")
++
++        result = load_weights(config, {"w": 1}, text, vision)
++
++        self.assertEqual(result, "text-result")
++        self.assertEqual(len(text.calls), 1)
++        self.assertEqual(vision.calls, [])
++
++    def test_empty_dict_vision_config_selects_vision_sanitize(self):
++        # Regression: an empty dict is falsy, but a present dict denotes a
++        # vision export and must not fall back to the text sanitizer.
++        config = {"model_type": "multimodal", "vision_config": {}}
++        text = RecordingSanitize("text-result")
++        vision = RecordingSanitize("vision-result")
++
++        result = load_weights(config, {"w": 1}, text, vision)
++
++        self.assertEqual(result, "vision-result")
++        self.assertEqual(len(vision.calls), 1)
++        self.assertEqual(text.calls, [])
++
++    def test_populated_dict_vision_config_selects_vision_sanitize(self):
++        config = {"vision_config": {"hidden_size": 16, "layers": 4}}
++        text = RecordingSanitize("text-result")
++        vision = RecordingSanitize("vision-result")
++
++        result = load_weights(config, {"w": 1}, text, vision)
++
++        self.assertEqual(result, "vision-result")
++        self.assertEqual(len(vision.calls), 1)
++        self.assertEqual(text.calls, [])
++
++    def test_missing_vision_config_is_not_an_error(self):
++        # A text-only export with no vision_config key at all is valid input.
++        config = {}
++        result = load_weights(
++            config, {"w": 1}, RecordingSanitize("ok"), RecordingSanitize("no")
++        )
++        self.assertEqual(result, "ok")
++
++
++class PassThroughTests(unittest.TestCase):
++    """weights must reach the selected callable unchanged; result returned."""
++
++    def test_weights_passed_to_selected_sanitizer_unchanged(self):
++        weights = {"tok.embed": [0.1, 0.2], "head.weight": [[1, 2], [3, 4]]}
++        cases = [
++            ({"vision_config": None}, "text"),
++            ({}, "text"),
++            ({"vision_config": {}}, "vision"),
++            ({"vision_config": {"layers": 2}}, "vision"),
++        ]
++        for config, expected in cases:
++            with self.subTest(config=config):
++                text = RecordingSanitize()
++                vision = RecordingSanitize()
++                load_weights(config, weights, text, vision)
++                selected = text if expected == "text" else vision
++                other = vision if selected is text else text
++                self.assertEqual(other.calls, [])
++                self.assertEqual(len(selected.calls), 1)
++                self.assertIs(selected.calls[0], weights)
++
++    def test_result_of_selected_sanitizer_is_returned(self):
++        sentinel = object()
++        text = RecordingSanitize(sentinel)
++        vision = RecordingSanitize(sentinel)
++
++        text_result = load_weights({"vision_config": None}, None, text, vision)
++        vision_result = load_weights({"vision_config": {}}, None, text, vision)
++
++        self.assertIs(text_result, sentinel)
++        self.assertIs(vision_result, sentinel)
++        self.assertIsNone(text.calls[0])
++        self.assertIsNone(vision.calls[0])
++
++    def test_none_weights_is_passed_through(self):
++        text = RecordingSanitize("text-result")
++        vision = RecordingSanitize("vision-result")
++
++        result = load_weights({"vision_config": {}}, None, text, vision)
++
++        self.assertEqual(result, "vision-result")
++        self.assertEqual(text.calls, [])
++        self.assertEqual(len(vision.calls), 1)
++        self.assertIsNone(vision.calls[0])
++
++    def test_plain_functions_work_as_sanitizers(self):
++        seen = []
++
++        def text_sanitize(weights):
++            seen.append(("text", weights))
++            return "T"
++
++        def vision_sanitize(weights):
++            seen.append(("vision", weights))
++            return "V"
++
++        self.assertEqual(load_weights({}, "w", text_sanitize, vision_sanitize), "T")
++        self.assertEqual(
++            load_weights({"vision_config": {}}, "w", text_sanitize, vision_sanitize),
++            "V",
++        )
++        self.assertEqual(seen, [("text", "w"), ("vision", "w")])
++
++
++class InvariantTests(unittest.TestCase):
++    """Exactly one sanitizer runs; config and weights are never altered."""
++
++    def test_exactly_one_sanitizer_is_invoked(self):
++        configs = [
++            {},
++            {"model_type": "text-model"},
++            {"vision_config": None},
++            {"vision_config": {}},
++            {"vision_config": {"layers": 2}},
++            {"text_config": {"layers": 2}, "vision_config": None},
++        ]
++        for config in configs:
++            with self.subTest(config=config):
++                text = RecordingSanitize()
++                vision = RecordingSanitize()
++                load_weights(config, {"w": 0}, text, vision)
++                self.assertEqual(len(text.calls) + len(vision.calls), 1)
++
++    def test_config_and_weights_are_not_mutated(self):
++        config = {
++            "model_type": "multimodal",
++            "text_config": {"layers": 2, "tags": ["a", "b"]},
++            "vision_config": {"layers": 4, "tags": ["c"]},
++        }
++        weights = {"tok.embed": [0.1, 0.2], "vis.proj": {"w": [[1, 2]]}}
++        config_before = copy.deepcopy(config)
++        weights_before = copy.deepcopy(weights)
++
++        load_weights(config, weights, RecordingSanitize(), RecordingSanitize())
++
++        self.assertEqual(config, config_before)
++        self.assertEqual(weights, weights_before)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,130 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..cb242a8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,41 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++
++def capture(command, timeout):
++    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    stdout_chunks = []
++    stderr_chunks = []
++
++    def drain(stream, chunks):
++        while True:
++            chunk = stream.read(4096)
++            if not chunk:
++                break
++            chunks.append(chunk)
++
++    out_thread = threading.Thread(target=drain, args=(p.stdout, stdout_chunks))
++    err_thread = threading.Thread(target=drain, args=(p.stderr, stderr_chunks))
++    out_thread.start()
++    err_thread.start()
++
++    timed_out = False
+     try:
+         p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        p.kill()
++        p.wait()
++
++    out_thread.join()
++    err_thread.join()
++
++    p.stdout.close()
++    p.stderr.close()
++
++    return {
++        'stdout': b''.join(stdout_chunks),
++        'stderr': b''.join(stderr_chunks),
++        'returncode': p.returncode,
++        'timed_out': timed_out,
++    }
+diff --git a/test_capture.py b/test_capture.py
+new file mode 100644
+index 0000000..52a473c
+--- /dev/null
++++ b/test_capture.py
+@@ -0,0 +1,73 @@
++import os
++import sys
++import tempfile
++import unittest
++
++from solution import capture
++
++
++def run_py(code, timeout=10):
++    return capture([sys.executable, '-c', code], timeout)
++
++
++class CaptureTest(unittest.TestCase):
++    def test_large_output_both_streams_no_deadlock(self):
++        # Output larger than either pipe buffer must not deadlock.
++        code = "import sys; sys.stdout.write('x' * 200000); sys.stderr.write('y' * 200000)"
++        result = run_py(code, timeout=10)
++        self.assertEqual(result['stdout'], b'x' * 200000)
++        self.assertEqual(result['stderr'], b'y' * 200000)
++        self.assertEqual(result['returncode'], 0)
++        self.assertFalse(result['timed_out'])
++
++    def test_nonzero_exit_status_preserved(self):
++        code = "import sys; sys.stderr.write('err'); sys.exit(3)"
++        result = run_py(code, timeout=10)
++        self.assertEqual(result['returncode'], 3)
++        self.assertEqual(result['stderr'], b'err')
++        self.assertFalse(result['timed_out'])
++
++    def test_timeout_retains_partial_output(self):
++        code = "import sys, time; sys.stdout.write('partial'); sys.stdout.flush(); time.sleep(30)"
++        result = run_py(code, timeout=1)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'partial')
++        self.assertNotEqual(result['returncode'], 0)
++
++    def test_timeout_retains_large_output(self):
++        code = "import sys, time; sys.stdout.write('x' * 200000); sys.stdout.flush(); time.sleep(30)"
++        result = run_py(code, timeout=5)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'x' * 200000)
++
++    def test_timeout_no_output(self):
++        code = "import time; time.sleep(30)"
++        result = run_py(code, timeout=1)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'')
++        self.assertEqual(result['stderr'], b'')
++
++    def test_no_zombie_after_timeout(self):
++        with tempfile.TemporaryDirectory() as d:
++            pidfile = os.path.join(d, 'pid')
++            code = (
++                "import os, sys, time; "
++                "open(sys.argv[1], 'w').write(str(os.getpid())); "
++                "time.sleep(30)"
++            )
++            result = capture([sys.executable, '-c', code, pidfile], 1)
++            self.assertTrue(result['timed_out'])
++            with open(pidfile) as f:
++                pid = int(f.read().strip())
++            self.assertFalse(os.path.exists('/proc/%d' % pid))
++
++    def test_normal_completion_no_timeout(self):
++        code = "import sys; sys.stdout.write('hello')"
++        result = run_py(code, timeout=10)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['stdout'], b'hello')
++        self.assertEqual(result['returncode'], 0)
++
++
++if __name__ == '__main__':
++    unittest.main()

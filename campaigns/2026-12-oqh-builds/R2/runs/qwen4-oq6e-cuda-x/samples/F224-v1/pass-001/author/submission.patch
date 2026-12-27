@@ -1,0 +1,259 @@
+diff --git a/solution.py b/solution.py
+index 8971343..2f06811 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,18 +1,53 @@
+-import json,threading
++import json
++import threading
+ from pathlib import Path
+-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++
++
+ class Handler(BaseHTTPRequestHandler):
+     def do_GET(self):
+-        body=b'ok';self.send_response(200);self.end_headers();self.wfile.write(body)
+-    def log_message(self,*args):pass
++        body = b'ok'
++        self.send_response(200)
++        self.end_headers()
++        self.wfile.write(body)
++
++    def log_message(self, *args):
++        pass
++
++
+ class Service:
+-    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
++    def __init__(self, path):
++        self.path = Path(path)
++        self.config = json.loads(self.path.read_text())
++        self.server = None
++        self.thread = None
++
+     def start(self):
+-        self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+-        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
++        self.server = ThreadingHTTPServer(('127.0.0.1', self.config['port']), Handler)
++        self.thread = threading.Thread(
++            target=self.server.serve_forever,
++            kwargs={'poll_interval': 0.01},
++            daemon=True,
++        )
++        self.thread.start()
+         return self.server.server_port
++
+     def stop(self):
+-        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
+-    def change_port(self,port):
+-        data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
+-        if self.server:self.stop();return self.start()
++        if self.server is not None:
++            self.server.shutdown()
++            self.server.server_close()
++            self.thread.join()
++            self.server = None
++            self.thread = None
++
++    def change_port(self, port):
++        # Persist only the port field; unrelated settings on disk are kept.
++        data = json.loads(self.path.read_text())
++        data['port'] = port
++        self.path.write_text(json.dumps(data))
++        # Keep the active configuration in sync, otherwise start() would
++        # rebind the old port after a restart.
++        self.config = data
++        if self.server is not None:
++            self.stop()
++            return self.start()
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2908e4d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,182 @@
++"""Regression tests for Service port persistence (ISSUE.md).
++
++Core regression: change_port() must update the active configuration, so a
++restart (in-process or via a new Service) uses the persisted port instead of
++falling back to the old one.
++"""
++import json
++import socket
++import tempfile
++import unittest
++import urllib.request
++from pathlib import Path
++
++from solution import Service
++
++
++def free_port():
++    """Return a port that is free on loopback right now."""
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++        s.bind(('127.0.0.1', 0))
++        return s.getsockname()[1]
++
++
++def port_listening(port, timeout=0.5):
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
++        s.settimeout(timeout)
++        return s.connect_ex(('127.0.0.1', port)) == 0
++
++
++def http_get(port, timeout=5.0):
++    with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=timeout) as resp:
++        return resp.read()
++
++
++class ServiceTestCase(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.path = Path(tmp.name) / 'settings.json'
++        self._services = []
++
++    def make_service(self, port, **extra):
++        config = {'port': port}
++        config.update(extra)
++        self.path.write_text(json.dumps(config))
++        svc = Service(self.path)
++        self._services.append(svc)
++        return svc
++
++    def tearDown(self):
++        for svc in self._services:
++            svc.stop()  # idempotent; cleans up anything a test left running
++
++
++class TestStart(ServiceTestCase):
++    def test_start_binds_saved_port_and_serves(self):
++        port = free_port()
++        svc = self.make_service(port, name='alpha')
++        self.assertEqual(svc.start(), port)
++        self.assertEqual(http_get(port), b'ok')
++
++    def test_start_with_zero_port_lets_os_allocate(self):
++        svc = self.make_service(0)
++        actual = svc.start()
++        self.assertNotEqual(actual, 0)
++        self.assertEqual(http_get(actual), b'ok')
++        # start() does not persist the allocated port
++        self.assertEqual(json.loads(self.path.read_text())['port'], 0)
++
++    def test_server_binds_loopback_only(self):
++        svc = self.make_service(free_port())
++        svc.start()
++        self.assertEqual(svc.server.server_address[0], '127.0.0.1')
++
++
++class TestChangePortWhileRunning(ServiceTestCase):
++    def test_change_port_restarts_on_new_port(self):
++        # Core regression: with the stale active config this returned the
++        # OLD port and the server never moved.
++        old, new = free_port(), free_port()
++        svc = self.make_service(old)
++        self.assertEqual(svc.start(), old)
++        self.assertEqual(svc.change_port(new), new)
++        self.assertTrue(port_listening(new))
++        self.assertFalse(port_listening(old))
++        self.assertEqual(http_get(new), b'ok')
++
++    def test_change_port_persists_only_port_field(self):
++        old, new = free_port(), free_port()
++        svc = self.make_service(old, name='alpha', retries=3, nested={'a': 1})
++        svc.start()
++        svc.change_port(new)
++        data = json.loads(self.path.read_text())
++        self.assertEqual(data['port'], new)
++        self.assertEqual(data['name'], 'alpha')
++        self.assertEqual(data['retries'], 3)
++        self.assertEqual(data['nested'], {'a': 1})
++
++    def test_change_port_twice_while_running(self):
++        p1, p2, p3 = free_port(), free_port(), free_port()
++        svc = self.make_service(p1)
++        svc.start()
++        svc.change_port(p2)
++        self.assertEqual(svc.change_port(p3), p3)
++        self.assertTrue(port_listening(p3))
++        self.assertFalse(port_listening(p1))
++        self.assertFalse(port_listening(p2))
++        self.assertEqual(http_get(p3), b'ok')
++
++    def test_change_port_to_zero_allocates_new_port(self):
++        old = free_port()
++        svc = self.make_service(old)
++        svc.start()
++        new = svc.change_port(0)
++        self.assertNotEqual(new, 0)
++        self.assertEqual(http_get(new), b'ok')
++        self.assertFalse(port_listening(old))
++
++
++class TestChangePortWhileStopped(ServiceTestCase):
++    def test_change_port_stays_stopped_and_persists(self):
++        old, new = free_port(), free_port()
++        svc = self.make_service(old)
++        self.assertIsNone(svc.change_port(new))  # must not start the server
++        self.assertFalse(port_listening(old))
++        self.assertFalse(port_listening(new))
++        self.assertEqual(json.loads(self.path.read_text())['port'], new)
++
++    def test_start_after_change_port_while_stopped_uses_new_port(self):
++        # Regression: the active config must be updated even when stopped,
++        # otherwise the next start() rebinds the old port.
++        old, new = free_port(), free_port()
++        svc = self.make_service(old)
++        svc.change_port(new)
++        self.assertEqual(svc.start(), new)
++        self.assertEqual(http_get(new), b'ok')
++
++
++class TestRestart(ServiceTestCase):
++    def test_new_service_uses_persisted_port(self):
++        # "A newly created Service must use the persisted value."
++        old, new = free_port(), free_port()
++        svc = self.make_service(old, name='alpha')
++        svc.start()
++        svc.change_port(new)
++        svc.stop()
++
++        svc2 = Service(self.path)
++        self._services.append(svc2)
++        self.assertEqual(svc2.start(), new)
++        self.assertEqual(http_get(new), b'ok')
++        # unrelated settings survive the round trip
++        self.assertEqual(json.loads(self.path.read_text())['name'], 'alpha')
++
++    def test_stop_then_start_same_instance_uses_new_port(self):
++        old, new = free_port(), free_port()
++        svc = self.make_service(old)
++        svc.start()
++        svc.change_port(new)
++        svc.stop()
++        self.assertEqual(svc.start(), new)
++
++
++class TestStop(ServiceTestCase):
++    def test_stop_closes_listener_and_joins_thread(self):
++        svc = self.make_service(free_port())
++        svc.start()
++        thread = svc.thread
++        self.assertTrue(thread.is_alive())
++        svc.stop()
++        self.assertFalse(port_listening(svc.config['port']))
++        self.assertFalse(thread.is_alive())
++        # stopping again is a no-op
++        svc.stop()
++
++    def test_stop_without_start_is_noop(self):
++        svc = self.make_service(free_port())
++        svc.stop()  # must not raise
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

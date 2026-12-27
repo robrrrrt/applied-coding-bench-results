@@ -32,6 +32,18 @@ Builds are described by what they are, read from the checkpoint, not from its na
 
 Every record carries hashes of the harness code (`controller_lock_sha256`), the environment and the fixture source it ran with, and its runtime epoch (`series`). The ACB repository was recreated on December 23, 2026, so ACB commits and tags from before then are no longer on GitHub.
 
+## Per-sample files
+
+Each run folder has `samples/<fixture>/<pass>/` with what one sample left behind, for analysis beyond the tables:
+
+- `author/transcript.jsonl`: the agent session (model messages, reasoning, tool calls and tool results), one JSON object per line. Progress-tick lines (`thinking_tokens`) are removed; nothing else is edited.
+- `author/inference.jsonl`: one line per model request (sampling settings, token counts, timings, status).
+- `author/response-*.sse`: the raw stream of a reply that never finished (a timeout or a watchdog stop). Such a reply is not in the transcript. Finished replies' streams are not kept.
+- `author/submission.patch`, `author/attempt.json`, `result.json`, `policy.json`, and `grade-<platform>/` (grader result and output).
+- For the response fixtures: the `request-*.json` and `raw-*.json` files.
+
+`/Users/admin` and `/home/admin` in these files are the test guests' accounts. Every file is scanned for host paths, names, keys and addresses before it is added. Pushes that only add these files do not rebuild the site.
+
 ## License
 
 Results and campaign data: [CC BY 4.0](LICENSE). The page files in [`web/`](web) started as ACB's site and stay [AGPL-3.0](web/LICENSE), like ACB; nothing else here is ACB code.

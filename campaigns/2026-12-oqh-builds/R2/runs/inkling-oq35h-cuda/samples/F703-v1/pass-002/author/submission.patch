@@ -1,0 +1,184 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..32c9230 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,19 @@
++import errno
+ import os
+-def consume_expirations(fd,read=os.read):
++import struct
++
++
++def consume_expirations(fd, read=os.read):
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, 8)
++    except OSError as e:
++        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++            return 0
++        raise
++    if len(data) == 0:
++        return 0
++    if len(data) != 8:
++        raise ValueError(
++            f"expected an 8-byte timerfd record, got {len(data)} bytes"
++        )
++    return struct.unpack('=Q', data)[0]
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a2e51a2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,150 @@
++import ctypes
++import errno
++import fcntl
++import os
++import struct
++import time
++import unittest
++
++from solution import consume_expirations
++
++
++def _record(value):
++    return struct.pack('=Q', value)
++
++
++class ConsumeExpirationsInjectedReadTests(unittest.TestCase):
++    def test_returns_native_counter(self):
++        data = _record(7)
++        self.assertEqual(consume_expirations(0, read=lambda fd, n: data), 7)
++
++    def test_returns_large_counter(self):
++        data = _record(2**63)
++        self.assertEqual(consume_expirations(0, read=lambda fd, n: data), 2**63)
++
++    def test_empty_record_returns_zero(self):
++        self.assertEqual(consume_expirations(0, read=lambda fd, n: b''), 0)
++
++    def test_short_record_raises_value_error(self):
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=lambda fd, n: b'\x01\x02\x03')
++
++    def test_long_record_raises_value_error(self):
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=lambda fd, n: b'\x01' * 16)
++
++    def test_eagain_returns_zero(self):
++        def raise_eagain(fd, n):
++            raise BlockingIOError(errno.EAGAIN, 'Resource temporarily unavailable')
++
++        self.assertEqual(consume_expirations(0, read=raise_eagain), 0)
++
++    def test_eagain_via_plain_oserror_returns_zero(self):
++        def raise_eagain(fd, n):
++            raise OSError(errno.EAGAIN, 'Resource temporarily unavailable')
++
++        self.assertEqual(consume_expirations(0, read=raise_eagain), 0)
++
++    def test_other_errors_propagate(self):
++        def raise_io(fd, n):
++            raise OSError(errno.EIO, 'Input/output error')
++
++        with self.assertRaises(OSError):
++            consume_expirations(0, read=raise_io)
++
++    def test_non_oserror_propagates(self):
++        def raise_value(fd, n):
++            raise ValueError('boom')
++
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=raise_value)
++
++    def test_read_is_called_with_fd_and_eight_bytes(self):
++        seen = []
++
++        def spy(fd, n):
++            seen.append((fd, n))
++            return _record(3)
++
++        self.assertEqual(consume_expirations(42, read=spy), 3)
++        self.assertEqual(seen, [(42, 8)])
++
++
++class ConsumeExpirationsRealTimerfdTests(unittest.TestCase):
++    """Integration test against a real Linux periodic timerfd."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.libc = ctypes.CDLL(None, use_errno=True)
++        cls.libc.syscall.restype = ctypes.c_long
++
++        class Timespec(ctypes.Structure):
++            _fields_ = [('tv_sec', ctypes.c_int64), ('tv_nsec', ctypes.c_int64)]
++
++        class Itimerspec(ctypes.Structure):
++            _fields_ = [('interval', Timespec), ('value', Timespec)]
++
++        cls.Timespec = Timespec
++        cls.Itimerspec = Itimerspec
++
++        # SYS_timerfd_create / SYS_timerfd_settime on aarch64
++        cls.SYS_timerfd_create = 85
++        cls.SYS_timerfd_settime = 86
++        cls.CLOCK_MONOTONIC = 1
++
++    def _timerfd_create(self):
++        fd = self.libc.syscall(self.SYS_timerfd_create, self.CLOCK_MONOTONIC, 0)
++        if fd < 0:
++            raise OSError(ctypes.get_errno(), 'timerfd_create failed')
++        return fd
++
++    def _timerfd_settime(self, fd, interval_ns, value_ns):
++        spec = self.Itimerspec(
++            interval=self.Timespec(interval_ns // 1_000_000_000, interval_ns % 1_000_000_000),
++            value=self.Timespec(value_ns // 1_000_000_000, value_ns % 1_000_000_000),
++        )
++        rc = self.libc.syscall(
++            self.SYS_timerfd_settime,
++            fd,
++            0,
++            ctypes.cast(ctypes.byref(spec), ctypes.c_void_p),
++            None,
++        )
++        if rc != 0:
++            raise OSError(ctypes.get_errno(), 'timerfd_settime failed')
++
++    def test_periodic_timerfd_reports_expirations(self):
++        try:
++            fd = self._timerfd_create()
++        except OSError as e:
++            self.skipTest(f'timerfd_create unavailable: {e}')
++        try:
++            self._timerfd_settime(fd, 20_000_000, 20_000_000)
++            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
++            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
++
++            # Broad timing bound: wait long enough for several expirations.
++            time.sleep(0.15)
++            count = consume_expirations(fd)
++            self.assertGreaterEqual(count, 1)
++        finally:
++            os.close(fd)
++
++    def test_periodic_timerfd_eagain_when_no_expiration(self):
++        try:
++            fd = self._timerfd_create()
++        except OSError as e:
++            self.skipTest(f'timerfd_create unavailable: {e}')
++        try:
++            # Long interval, no expiration yet.
++            self._timerfd_settime(fd, 10_000_000_000, 10_000_000_000)
++            flags = fcntl.fcntl(fd, fcntl.F_GETFL)
++            fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
++
++            self.assertEqual(consume_expirations(fd), 0)
++        finally:
++            os.close(fd)
++
++
++if __name__ == '__main__':
++    unittest.main()

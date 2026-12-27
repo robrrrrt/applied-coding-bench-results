@@ -1,0 +1,377 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..a31e1d5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,91 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++"""Transcription with audio-length duration.
++
++``transcription(path, backend)`` calls ``backend(path)`` and returns its
++text together with the duration of the audio in seconds.  The duration is
++the audio length -- the frame count of the uncompressed PCM WAV file at
++``path`` divided by its sample rate -- not the backend's execution time.
++"""
++
++import io
++import struct
++
++__all__ = ["transcription"]
++
++
++def transcription(path, backend):
++    """Transcribe the audio at *path* and report its duration.
++
++    *backend* is called as ``backend(path)`` and may return either the
++    transcript string itself or a mapping that carries it under the
++    ``"text"`` key; the text is preserved verbatim, including an empty
++    transcript.
++
++    Returns ``{"text": <transcript>, "duration": <seconds>}``, where
++    *duration* is the audio length in seconds, computed from the actual
++    frame count of the uncompressed PCM WAV file at *path* as
++    ``frames / sample_rate``.  Multichannel audio is not lengthened by
++    its channel count, and a zero-frame WAV has duration 0.
++    """
++    result = backend(path)
++    return {"text": _transcript_text(result), "duration": _wav_duration(path)}
++
++
++def _transcript_text(result):
++    """Extract the transcript text from a backend result."""
++    if isinstance(result, str):
++        return result
++    return result["text"]
++
++
++def _wav_duration(path):
++    """Return the duration of an uncompressed PCM WAV file, in seconds."""
++    with open(path, "rb") as wav:
++        file_size = _file_size(wav)
++        header = wav.read(12)
++        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
++            raise ValueError("%r is not a RIFF WAVE file" % (path,))
++
++        frame_bytes = None
++        sample_rate = None
++        data_bytes = None
++
++        # Walk the chunk list to the end of the file instead of trusting
++        # the RIFF size field, which some writers leave wrong.
++        while True:
++            chunk_header = wav.read(8)
++            if len(chunk_header) < 8:
++                break
++            chunk_id, chunk_size = struct.unpack("<4sI", chunk_header)
++            payload_start = wav.tell()
++            chunk_id = chunk_id.lower()  # RIFF chunk IDs are case-insensitive
++            if chunk_id == b"fmt ":
++                fmt = wav.read(chunk_size)
++                if len(fmt) < 16:
++                    raise ValueError("truncated 'fmt ' chunk in %r" % (path,))
++                _format, channels, rate, _byte_rate, _align, bits = (
++                    struct.unpack("<HHIIHH", fmt[:16]))
++                if channels <= 0 or rate <= 0 or bits < 8:
++                    raise ValueError("invalid 'fmt ' chunk in %r" % (path,))
++                frame_bytes = channels * (bits // 8)
++                sample_rate = rate
++            elif chunk_id == b"data" and data_bytes is None:
++                # Trust the declared chunk size, but clamp it to the bytes
++                # actually present in case the file is truncated.
++                data_bytes = min(chunk_size, max(file_size - payload_start, 0))
++            # Skip the payload, plus the alignment pad byte for odd sizes.
++            wav.seek(payload_start + chunk_size + (chunk_size & 1))
++
++        if frame_bytes is None or sample_rate is None:
++            raise ValueError("missing 'fmt ' chunk in %r" % (path,))
++        if data_bytes is None:
++            raise ValueError("missing 'data' chunk in %r" % (path,))
++        frames = data_bytes // frame_bytes
++        return frames / sample_rate
++
++
++def _file_size(wav):
++    """Return the size of the open file object *wav* and rewind it."""
++    wav.seek(0, io.SEEK_END)
++    size = wav.tell()
++    wav.seek(0, io.SEEK_SET)
++    return size
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d5a6869
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,270 @@
++"""Regression tests for :func:`solution.transcription`.
++
++Duration must be the audio length of the uncompressed PCM WAV file
++(frame count / sample rate), never the backend's execution time.
++"""
++
++import os
++import struct
++import tempfile
++import time
++import unittest
++import wave
++
++from solution import transcription
++
++
++# --- helpers: build WAV bytes by hand ----------------------------------------
++
++def _chunk(chunk_id, payload, declared_size=None):
++    """Encode one RIFF chunk: id, size, payload, alignment pad."""
++    size = len(payload) if declared_size is None else declared_size
++    out = chunk_id + struct.pack("<I", size) + payload
++    if size % 2:
++        out += b"\x00"
++    return out
++
++
++def _fmt_payload(channels, sample_rate, bits, audio_format=1):
++    block_align = channels * (bits // 8)
++    byte_rate = sample_rate * block_align
++    return struct.pack("<HHIIHH", audio_format, channels, sample_rate,
++                       byte_rate, block_align, bits)
++
++
++def build_wav(chunks, riff_size=None):
++    """Assemble a RIFF/WAVE container from encoded chunks."""
++    body = b"WAVE" + b"".join(chunks)
++    if riff_size is None:
++        riff_size = len(body)
++    return b"RIFF" + struct.pack("<I", riff_size) + body
++
++
++def pcm_wav(frames, channels=1, sample_rate=8000, bits=16,
++            declared_data_size=None, extra_chunks=(), riff_size=None,
++            data_first=False):
++    """Build an uncompressed PCM WAV file with the given geometry."""
++    payload = b"\x00" * (frames * channels * (bits // 8))
++    declared = len(payload) if declared_data_size is None else declared_data_size
++    fmt = _chunk(b"fmt ", _fmt_payload(channels, sample_rate, bits))
++    data = _chunk(b"data", payload, declared_size=declared)
++    if data_first:
++        chunks = [data, fmt] + list(extra_chunks)
++    else:
++        chunks = [fmt] + list(extra_chunks) + [data]
++    return build_wav(chunks, riff_size=riff_size)
++
++
++# --- helpers: fake backends ---------------------------------------------------
++
++def dict_backend(text, total_time=9876.5):
++    """Backend returning the legacy mapping shape (text + exec time)."""
++    def backend(path):
++        return {"text": text, "total_time": total_time}
++    return backend
++
++
++def string_backend(text):
++    """Backend returning the transcript string directly."""
++    def backend(path):
++        return text
++    return backend
++
++
++class TranscriptionTest(unittest.TestCase):
++
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.tmp_dir = tmp.name
++
++    def write(self, data, name="audio.wav"):
++        path = os.path.join(self.tmp_dir, name)
++        with open(path, "wb") as handle:
++            handle.write(data)
++        return path
++
++    def run_case(self, wav_bytes, backend, expected_duration, expected_text):
++        result = transcription(self.write(wav_bytes), backend)
++        self.assertEqual(set(result), {"text", "duration"})
++        self.assertEqual(result["text"], expected_text)
++        self.assertEqual(result["duration"], expected_duration)
++        return result
++
++    # --- core duration semantics -------------------------------------------
++
++    def test_mono_one_second(self):
++        wav = pcm_wav(frames=16000, channels=1, sample_rate=16000, bits=16)
++        self.run_case(wav, dict_backend("hello"), 1.0, "hello")
++
++    def test_duration_is_audio_length_not_backend_time(self):
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        result = self.run_case(wav, dict_backend("hi", total_time=123.456),
++                               1.0, "hi")
++        self.assertNotEqual(result["duration"], 123.456)
++
++    def test_duration_ignores_actual_backend_runtime(self):
++        def slow_backend(path):
++            time.sleep(0.03)
++            return {"text": "slow", "total_time": 0.03}
++
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        result = self.run_case(wav, slow_backend, 1.0, "slow")
++        self.assertGreater(result["duration"], 0.5)  # audio, not the ~0.03 s run
++
++    def test_multichannel_samples_are_not_extra_duration(self):
++        for channels in (2, 4, 6):
++            with self.subTest(channels=channels):
++                wav = pcm_wav(frames=44100, channels=channels,
++                              sample_rate=44100, bits=16)
++                self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_zero_frame_wav_has_duration_zero(self):
++        wav = pcm_wav(frames=0, channels=2, sample_rate=44100, bits=16)
++        result = self.run_case(wav, dict_backend("x"), 0, "x")
++        self.assertEqual(result["duration"], 0.0)
++
++    # --- geometry -------------------------------------------------------------
++
++    def test_arbitrary_sample_rates(self):
++        rates = (8000, 11025, 12345, 16000, 22050, 44100, 48000, 96000, 192000)
++        for rate in rates:
++            with self.subTest(rate=rate):
++                wav = pcm_wav(frames=rate, channels=1, sample_rate=rate, bits=16)
++                self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_fractional_duration(self):
++        wav = pcm_wav(frames=1000, channels=1, sample_rate=44100, bits=16)
++        self.run_case(wav, dict_backend("t"), 1000 / 44100, "t")
++
++    def test_sample_widths(self):
++        for bits in (8, 16, 24, 32):
++            with self.subTest(bits=bits):
++                wav = pcm_wav(frames=44100, channels=2,
++                              sample_rate=44100, bits=bits)
++                self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_long_audio(self):
++        wav = pcm_wav(frames=48000 * 60, channels=2, sample_rate=48000, bits=16)
++        self.run_case(wav, dict_backend("t"), 60.0, "t")
++
++    # --- text preservation ------------------------------------------------------
++
++    def test_empty_transcript_is_preserved(self):
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        self.run_case(wav, dict_backend(""), 1.0, "")
++        self.run_case(wav, string_backend(""), 1.0, "")
++
++    def test_text_is_preserved_verbatim(self):
++        text = "  hello\nworld\t— unicode ✓  "
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        self.run_case(wav, dict_backend(text), 1.0, text)
++
++    def test_string_backend(self):
++        wav = pcm_wav(frames=16000, channels=1, sample_rate=16000, bits=16)
++        self.run_case(wav, string_backend("plain"), 1.0, "plain")
++
++    def test_backend_result_without_total_time(self):
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        result = transcription(self.write(wav), lambda path: {"text": "only"})
++        self.assertEqual(result, {"text": "only", "duration": 1.0})
++
++    def test_backend_receives_the_path(self):
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, bits=16)
++        path = self.write(wav)
++        seen = []
++
++        def backend(p):
++            seen.append(p)
++            return "t"
++
++        transcription(path, backend)
++        self.assertEqual(seen, [path])
++
++    # --- files written by the wave module ------------------------------------
++
++    def test_wave_module_written_file(self):
++        path = os.path.join(self.tmp_dir, "real.wav")
++        with wave.open(path, "wb") as wf:
++            wf.setnchannels(2)
++            wf.setsampwidth(3)
++            wf.setframerate(11025)
++            wf.writeframes(b"\x00" * (11025 * 2 * 3))
++        result = transcription(path, dict_backend("real"))
++        self.assertEqual(result, {"text": "real", "duration": 1.0})
++
++    def test_wave_module_zero_frame_file(self):
++        path = os.path.join(self.tmp_dir, "silent.wav")
++        with wave.open(path, "wb") as wf:
++            wf.setnchannels(1)
++            wf.setsampwidth(2)
++            wf.setframerate(8000)
++        result = transcription(path, string_backend(""))
++        self.assertEqual(result, {"text": "", "duration": 0.0})
++
++    # --- container robustness ---------------------------------------------------
++
++    def test_extra_chunks_and_alignment_padding(self):
++        odd_list = _chunk(b"LIST", b"INFO\x00")  # odd payload -> pad byte
++        fact = _chunk(b"fact", struct.pack("<I", 16000))
++        wav = pcm_wav(frames=16000, channels=1, sample_rate=16000,
++                      extra_chunks=(odd_list, fact))
++        self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_riff_size_field_is_ignored(self):
++        for riff_size in (0, 7, 0xFFFFFFFF):
++            with self.subTest(riff_size=riff_size):
++                wav = pcm_wav(frames=8000, channels=1, sample_rate=8000,
++                              riff_size=riff_size)
++                self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_truncated_data_chunk_is_clamped_to_real_bytes(self):
++        # Declares 48000 data bytes but the file only holds 16000.
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000,
++                      declared_data_size=48000)
++        self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_partial_final_frame_is_not_counted(self):
++        fmt = _chunk(b"fmt ", _fmt_payload(1, 8000, 16))
++        data = _chunk(b"data", b"\x01\x00\x02\x00\x03")  # 5 bytes
++        wav = build_wav([fmt, data])
++        self.run_case(wav, dict_backend("t"), 2 / 8000, "t")
++
++    def test_data_chunk_may_precede_fmt(self):
++        wav = pcm_wav(frames=8000, channels=1, sample_rate=8000, data_first=True)
++        self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    def test_uppercase_chunk_ids(self):
++        fmt = _chunk(b"FMT ", _fmt_payload(1, 8000, 16))
++        data = _chunk(b"DATA", b"\x00" * 16000)
++        wav = build_wav([fmt, data])
++        self.run_case(wav, dict_backend("t"), 1.0, "t")
++
++    # --- malformed input ---------------------------------------------------------
++
++    def test_malformed_files_raise_value_error(self):
++        cases = {
++            "empty file": b"",
++            "not riff": b"this is not a wav file at all",
++            "riff but not wave": b"RIFF" + struct.pack("<I", 4) + b"AVI ",
++            "no chunks": b"RIFF" + struct.pack("<I", 4) + b"WAVE",
++            "fmt without data": build_wav(
++                [_chunk(b"fmt ", _fmt_payload(1, 8000, 16))]),
++            "data without fmt": build_wav([_chunk(b"data", b"\x00" * 16)]),
++            "truncated fmt": build_wav([
++                _chunk(b"fmt ", b"\x00" * 8, declared_size=16),
++                _chunk(b"data", b"\x00" * 16),
++            ]),
++            "zero channels": build_wav([
++                _chunk(b"fmt ", _fmt_payload(0, 8000, 16)),
++                _chunk(b"data", b"\x00" * 16),
++            ]),
++        }
++        for name, data in cases.items():
++            with self.subTest(case=name):
++                with self.assertRaises(ValueError):
++                    transcription(self.write(data), dict_backend("t"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

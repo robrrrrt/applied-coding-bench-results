@@ -1,0 +1,242 @@
+diff --git a/solution.py b/solution.py
+index ab4560b..18c8452 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,40 @@
+-import json,os,sys
+-from multiprocessing import get_context
+-def work(value):return value*value,os.getpid()
+-POOL=get_context('spawn').Pool(2)
+-def run_jobs(values):return POOL.map(work,values)
+-if __name__=='__main__':print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
++"""Spawn-safe worker startup.
++
++Importing this module has no side effects: no processes are started until
++run_jobs() is called. run_jobs() uses an explicit 'spawn' start method so
++behavior is identical on macOS and Linux (never fork), and it closes and
++joins its worker pool before returning.
++"""
++
++import json
++import multiprocessing
++import os
++import sys
++
++
++def work(value):
++    """Return (value * value, pid of the worker process that computed it).
++
++    Defined at module level so spawned workers can import it by reference.
++    """
++    return value * value, os.getpid()
++
++
++def run_jobs(values):
++    """Compute work(value) for every value using spawned worker processes.
++
++    Returns a list of (square, worker_pid) pairs in input order. The pool
++    is closed and joined before this function returns, so no worker
++    processes outlive the call.
++    """
++    ctx = multiprocessing.get_context("spawn")
++    pool = ctx.Pool(2)
++    try:
++        return pool.map(work, values)
++    finally:
++        pool.close()
++        pool.join()
++
++
++if __name__ == "__main__":
++    print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..9ef823a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,184 @@
++"""Regression tests for spawn-safe worker startup in solution.py.
++
++Run with either:
++    python test_solution.py
++    python -m unittest test_solution -v
++
++The tests spawn real worker processes, so they exercise the same code path
++the module uses on macOS and Linux. Calls to solution.run_jobs are wrapped
++in a timeout guard: a regressed implementation that hangs (e.g. one whose
++workers die while importing the module) fails these tests quickly instead
++of hanging the whole suite.
++"""
++
++import json
++import multiprocessing
++import os
++import subprocess
++import sys
++import threading
++import unittest
++from pathlib import Path
++
++REPO_DIR = Path(__file__).resolve().parent
++if str(REPO_DIR) not in sys.path:
++    sys.path.insert(0, str(REPO_DIR))
++
++import solution  # noqa: E402  (imported after sys.path setup; must stay importable for spawned workers)
++
++SOLUTION_PATH = REPO_DIR / "solution.py"
++SUBPROCESS_TIMEOUT = 60  # for CLI / fresh-interpreter subprocesses
++CALL_TIMEOUT = 30        # generous bound for one in-process run_jobs call
++
++
++def call_run_jobs(values):
++    """Call solution.run_jobs(values) in a daemon thread with a timeout.
++
++    Returns the result, or fails the calling test if run_jobs raises or
++    does not return within CALL_TIMEOUT seconds.
++    """
++    box = {}
++
++    def runner():
++        try:
++            box["result"] = solution.run_jobs(values)
++        except Exception as exc:  # re-raised in the test thread below
++            box["error"] = exc
++
++    thread = threading.Thread(target=runner, daemon=True, name="run-jobs-guard")
++    thread.start()
++    thread.join(CALL_TIMEOUT)
++    if thread.is_alive():
++        raise AssertionError(
++            f"solution.run_jobs did not return within {CALL_TIMEOUT}s"
++        )
++    if "error" in box:
++        raise box["error"]
++    return box["result"]
++
++
++class ImportInertnessTests(unittest.TestCase):
++    def test_importing_solution_starts_no_processes(self):
++        # A fresh interpreter imports the module; if import had side
++        # effects (e.g. a module-level Pool), active_children() would
++        # report live workers. Under spawn this previously also caused
++        # each worker to re-import the module and create its own pool.
++        code = (
++            "import sys\n"
++            "sys.path.insert(0, %r)\n"
++            "import multiprocessing\n"
++            "import solution\n"
++            "print(len(multiprocessing.active_children()))\n"
++        ) % str(REPO_DIR)
++        proc = subprocess.run(
++            [sys.executable, "-c", code],
++            cwd=str(REPO_DIR),
++            capture_output=True,
++            text=True,
++            timeout=SUBPROCESS_TIMEOUT,
++        )
++        self.assertEqual(proc.returncode, 0, proc.stderr)
++        self.assertEqual(proc.stdout.strip(), "0")
++
++
++class RunJobsTests(unittest.TestCase):
++    def test_work_returns_square_and_caller_pid(self):
++        # work() is part of the module's public surface; called directly
++        # it runs in the caller's process.
++        square, pid = solution.work(7)
++        self.assertEqual(square, 49)
++        self.assertEqual(pid, os.getpid())
++
++    def test_returns_squares_in_input_order(self):
++        values = [5, 3, 9, 1, 7, 2, 8, 4, 6, 10]
++        results = call_run_jobs(values)
++        self.assertIsInstance(results, list)
++        self.assertEqual(len(results), len(values))
++        self.assertEqual([pair[0] for pair in results], [v * v for v in values])
++        for pair in results:
++            self.assertIsInstance(pair, tuple)
++            self.assertEqual(len(pair), 2)
++
++    def test_workers_are_separate_processes(self):
++        # Guards against replacing multiprocessing with serial work:
++        # every pair must come from a process other than this one.
++        results = call_run_jobs(list(range(20)))
++        parent_pid = os.getpid()
++        for square, pid in results:
++            self.assertIsInstance(pid, int)
++            self.assertGreater(pid, 0)
++            self.assertNotEqual(pid, parent_pid)
++
++    def test_pool_is_closed_and_joined(self):
++        # After run_jobs returns, no worker process may outlive the call.
++        call_run_jobs([1, 2, 3])
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_empty_input(self):
++        self.assertEqual(call_run_jobs([]), [])
++
++    def test_repeated_calls(self):
++        first = call_run_jobs([2, 3])
++        second = call_run_jobs([4])
++        self.assertEqual([pair[0] for pair in first], [4, 9])
++        self.assertEqual([pair[0] for pair in second], [16])
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_requests_spawn_context(self):
++        # The pool must be created through an explicit 'spawn' context,
++        # never the default (fork on Linux). Intercept the call to
++        # multiprocessing.get_context that run_jobs makes.
++        calls = []
++        real_get_context = multiprocessing.get_context
++
++        def spy_get_context(method=None):
++            calls.append(method)
++            return real_get_context(method)
++
++        multiprocessing.get_context = spy_get_context
++        try:
++            call_run_jobs([4])
++        finally:
++            multiprocessing.get_context = real_get_context
++        self.assertIn("spawn", calls)
++
++
++class CliTests(unittest.TestCase):
++    def run_cli(self, arg):
++        # Popen (not run) so we can capture the CLI process's pid and
++        # prove the reported worker pids differ from it.
++        proc = subprocess.Popen(
++            [sys.executable, str(SOLUTION_PATH), arg],
++            cwd=str(REPO_DIR),
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++            text=True,
++        )
++        cli_pid = proc.pid
++        try:
++            stdout, stderr = proc.communicate(timeout=SUBPROCESS_TIMEOUT)
++        except subprocess.TimeoutExpired:
++            proc.kill()
++            proc.communicate()
++            raise
++        return cli_pid, proc.returncode, stdout, stderr
++
++    def test_cli_prints_json_pairs(self):
++        values = [1, 2, 3, 4, 5]
++        cli_pid, returncode, stdout, stderr = self.run_cli(json.dumps(values))
++        self.assertEqual(returncode, 0, stderr)
++        data = json.loads(stdout)
++        self.assertEqual([pair[0] for pair in data], [v * v for v in values])
++        for square, pid in data:
++            self.assertIsInstance(pid, int)
++            # Work must happen in spawned workers, not in the CLI process.
++            self.assertNotEqual(pid, cli_pid)
++
++    def test_cli_empty_input(self):
++        cli_pid, returncode, stdout, stderr = self.run_cli("[]")
++        self.assertEqual(returncode, 0, stderr)
++        self.assertEqual(json.loads(stdout), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

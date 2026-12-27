@@ -1,0 +1,237 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..f88a36d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,22 @@
++import os
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    """Map relative POSIX paths of regular files under *directory* to their bytes.
++
++    Filesystem path identity is preserved: names are used exactly as they appear
++    on disk and are never lowercased or casefolded, so ``Readme`` and ``README``
++    remain distinct entries on a case-sensitive volume. Symlinks are excluded,
++    and symlinked directories are not traversed (this behavior does not depend
++    on the Python version).
++    """
++    root = Path(directory)
++    index = {}
++    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
++        for name in filenames:
++            path = Path(dirpath) / name
++            if path.is_symlink() or not path.is_file():
++                continue
++            index[path.relative_to(root).as_posix()] = path.read_bytes()
++    return index
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7ff65c6
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,201 @@
++"""Regression tests for index_files (case-sensitive file index).
++
++Run with:  python3 -m unittest test_solution -v
++
++Tests that require a case-sensitive volume (distinct files whose names differ
++only in case) probe the temporary directory and skip themselves on
++case-insensitive volumes, so the suite passes everywhere.
++"""
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++if HERE not in sys.path:
++    sys.path.insert(0, HERE)
++
++from solution import index_files
++
++
++def volume_is_case_sensitive(tmpdir):
++    """Return True if *tmpdir* can hold two files differing only in case."""
++    a = os.path.join(tmpdir, "CaseProbe")
++    b = os.path.join(tmpdir, "caseprobe")
++    try:
++        with open(a, "wb") as fh:
++            fh.write(b"A")
++        with open(b, "wb") as fh:
++            fh.write(b"B")
++        with open(a, "rb") as fh:
++            va = fh.read()
++        with open(b, "rb") as fh:
++            vb = fh.read()
++        return va == b"A" and vb == b"B" and not os.path.samefile(a, b)
++    except OSError:
++        return False
++    finally:
++        for p in (a, b):
++            try:
++                os.unlink(p)
++            except OSError:
++                pass
++
++
++class IndexFilesTest(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++
++    def write(self, relpath, data):
++        p = self.root / relpath
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_bytes(data)
++        return p
++
++    def case_sensitive(self):
++        return volume_is_case_sensitive(self.root)
++
++    # -- basic behavior -------------------------------------------------------
++
++    def test_indexes_nested_files_with_relative_posix_paths(self):
++        self.write("a.txt", b"alpha")
++        self.write("sub/b.txt", b"beta")
++        self.write("sub/deep/c.txt", b"gamma")
++        self.assertEqual(
++            index_files(self.root),
++            {
++                "a.txt": b"alpha",
++                "sub/b.txt": b"beta",
++                "sub/deep/c.txt": b"gamma",
++            },
++        )
++
++    def test_empty_directory_returns_empty_mapping(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_empty_subdirectories_produce_no_entries(self):
++        (self.root / "empty").mkdir()
++        (self.root / "empty" / "deeper").mkdir()
++        self.assertEqual(index_files(self.root), {})
++
++    def test_hidden_files_are_included(self):
++        self.write(".hidden", b"h")
++        self.write("sub/.dotfile", b"d")
++        self.assertEqual(index_files(self.root), {".hidden": b"h", "sub/.dotfile": b"d"})
++
++    def test_binary_contents_preserved(self):
++        data = bytes(range(256))
++        self.write("bin.dat", data)
++        self.assertEqual(index_files(self.root), {"bin.dat": data})
++
++    def test_unicode_names_preserved(self):
++        self.write("héllo/wörld.txt", b"u")
++        self.assertEqual(index_files(self.root), {"héllo/wörld.txt": b"u"})
++
++    def test_accepts_str_and_path_inputs(self):
++        self.write("a.txt", b"a")
++        self.assertEqual(index_files(str(self.root)), index_files(self.root))
++
++    def test_trailing_slash_root(self):
++        self.write("a.txt", b"a")
++        self.assertEqual(index_files(str(self.root) + "/"), {"a.txt": b"a"})
++
++    def test_nonexistent_directory_returns_empty_mapping(self):
++        self.assertEqual(index_files(self.root / "missing"), {})
++
++    # -- case preservation (the casefold regression) ------------------------
++
++    def test_mixed_case_name_preserved_exactly(self):
++        # Regression: the original implementation casefolded keys, so
++        # "MiXeD-CaSe.txt" was reported as "mixed-case.txt". This holds on
++        # any volume, case-sensitive or not.
++        self.write("MiXeD-CaSe.txt", b"x")
++        result = index_files(self.root)
++        self.assertEqual(list(result), ["MiXeD-CaSe.txt"])
++        self.assertEqual(result["MiXeD-CaSe.txt"], b"x")
++
++    def test_preserves_case_of_file_names_at_root(self):
++        if not self.case_sensitive():
++            self.skipTest("volume is case-insensitive")
++        self.write("Readme", b"mixed")
++        self.write("README", b"upper")
++        self.write("readme", b"lower")
++        self.assertEqual(
++            index_files(self.root),
++            {"Readme": b"mixed", "README": b"upper", "readme": b"lower"},
++        )
++
++    def test_preserves_case_in_nested_directories(self):
++        if not self.case_sensitive():
++            self.skipTest("volume is case-insensitive")
++        self.write("Docs/Readme.md", b"nested-mixed")
++        self.write("Docs/README.md", b"nested-upper")
++        self.write("docs/readme.md", b"nested-lower")
++        self.assertEqual(
++            index_files(self.root),
++            {
++                "Docs/Readme.md": b"nested-mixed",
++                "Docs/README.md": b"nested-upper",
++                "docs/readme.md": b"nested-lower",
++            },
++        )
++
++    def test_case_distinct_files_do_not_collide_in_result(self):
++        # Regression: casefolding collapsed distinct files onto one key, so a
++        # file's contents were silently dropped from the mapping.
++        if not self.case_sensitive():
++            self.skipTest("volume is case-insensitive")
++        self.write("Readme", b"one")
++        self.write("README", b"two")
++        result = index_files(self.root)
++        self.assertEqual(len(result), 2)
++        self.assertEqual(result["Readme"], b"one")
++        self.assertEqual(result["README"], b"two")
++
++    # -- symlink exclusion ----------------------------------------------------
++
++    def test_symlink_files_are_excluded(self):
++        self.write("real.txt", b"real")
++        os.symlink(self.root / "real.txt", self.root / "link.txt")
++        result = index_files(self.root)
++        self.assertEqual(result, {"real.txt": b"real"})
++        self.assertNotIn("link.txt", result)
++
++    def test_broken_symlinks_are_excluded(self):
++        os.symlink(self.root / "missing.txt", self.root / "broken")
++        self.write("ok.txt", b"ok")
++        self.assertEqual(index_files(self.root), {"ok.txt": b"ok"})
++
++    def test_symlinked_directory_is_not_traversed(self):
++        self.write("real/a.txt", b"a")
++        os.symlink(self.root / "real", self.root / "linkdir")
++        result = index_files(self.root)
++        self.assertEqual(result, {"real/a.txt": b"a"})
++        self.assertNotIn("linkdir/a.txt", result)
++
++    def test_symlink_to_outside_directory_is_not_traversed(self):
++        with tempfile.TemporaryDirectory() as other:
++            outside = Path(other)
++            (outside / "secret.txt").write_bytes(b"s")
++            self.write("keep.txt", b"k")
++            os.symlink(outside, self.root / "outlink")
++            result = index_files(self.root)
++        self.assertEqual(result, {"keep.txt": b"k"})
++        self.assertNotIn("outlink/secret.txt", result)
++
++    def test_symlinked_file_with_case_distinct_target_excluded(self):
++        # A symlink whose name differs in case from its target must still be
++        # excluded, and the target indexed under its own exact name.
++        if not self.case_sensitive():
++            self.skipTest("volume is case-insensitive")
++        self.write("README", b"target")
++        os.symlink(self.root / "README", self.root / "readme-link")
++        result = index_files(self.root)
++        self.assertEqual(result, {"README": b"target"})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

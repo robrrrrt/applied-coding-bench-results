@@ -1,0 +1,191 @@
+diff --git a/solution.py b/solution.py
+index 8687490..e6eb7d9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,29 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Consume a nonblocking eventfd and return the sum of counter values read.
++
++    Reads are performed until the descriptor reports EAGAIN (an empty counter).
++    The same loop is correct for both eventfd modes even though a single read
++    means different things in each:
++
++    * ordinary mode: a read returns the whole current counter value and resets
++      it to zero, so the first read carries the value and the next read hits
++      EAGAIN;
++    * EFD_SEMAPHORE mode: a read returns 1 and decrements the counter by one,
++      so the counter is drained one unit per read.
++
++    In both modes the running sum therefore equals the counter's value. Counters
++    are unsigned 64-bit native-endian integers, not notification counts, so the
++    value returned by each read is accumulated rather than assumed to be 1.
++
++    The descriptor is left open and its flags are not modified. An empty counter
++    yields 0; any read error other than EAGAIN propagates to the caller.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            return total
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..5c4f4c9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,145 @@
++"""Regression tests for solution.drain_counter.
++
++These tests pin down the behavior described in ISSUE.md:
++
++* the counter value is returned (not a hardcoded 1);
++* reads continue until EAGAIN, which matters for EFD_SEMAPHORE mode where each
++  read yields a single unit;
++* an empty counter yields 0;
++* the descriptor is left open and its flags are untouched;
++* read errors other than EAGAIN propagate.
++
++Run with either:
++    python3 -m unittest test_solution -v
++    python3 -m unittest discover
++"""
++
++import errno
++import fcntl
++import os
++import struct
++import unittest
++
++from solution import drain_counter
++
++
++def make_eventfd(initval=0, semaphore=False):
++    """Create a nonblocking eventfd with the given initial counter value."""
++    flags = os.EFD_NONBLOCK
++    if semaphore:
++        flags |= os.EFD_SEMAPHORE
++    fd = os.eventfd(initval, flags)
++    return fd
++
++
++def write_counter(fd, value):
++    """Populate an eventfd with an arbitrary unsigned 64-bit value.
++
++    os.eventfd()'s initval argument is capped at 32 bits, so values beyond that
++    must be written directly as a native-endian 8-byte counter.
++    """
++    os.write(fd, struct.pack("@Q", value))
++
++
++class DrainCounterTests(unittest.TestCase):
++    def setUp(self):
++        self.addCleanup(self._close_open_fds)
++        self._open_fds = []
++
++    def _close_open_fds(self):
++        while self._open_fds:
++            os.close(self._open_fds.pop())
++
++    def new_fd(self, initval=0, semaphore=False):
++        fd = make_eventfd(initval=initval, semaphore=semaphore)
++        self._open_fds.append(fd)
++        return fd
++
++    # --- ordinary mode -----------------------------------------------------
++
++    def test_ordinary_mode_returns_counter_value(self):
++        fd = self.new_fd(initval=5)
++        self.assertEqual(drain_counter(fd), 5)
++
++    def test_ordinary_mode_value_is_not_hardcoded_one(self):
++        # Regression: the broken implementation always returned 1.
++        fd = self.new_fd(initval=42)
++        self.assertEqual(drain_counter(fd), 42)
++
++    def test_ordinary_mode_large_64bit_value(self):
++        # Regression: counters are 64-bit, not 32-bit notification counts.
++        value = 2 ** 63
++        fd = self.new_fd(initval=0)
++        write_counter(fd, value)
++        self.assertEqual(drain_counter(fd), value)
++
++    def test_ordinary_mode_large_value_near_uint64_max(self):
++        value = 2 ** 64 - 2  # largest value the kernel accepts on a fresh counter
++        fd = self.new_fd(initval=0)
++        write_counter(fd, value)
++        self.assertEqual(drain_counter(fd), value)
++
++    # --- EFD_SEMAPHORE mode ------------------------------------------------
++
++    def test_semaphore_mode_drains_one_unit_per_read(self):
++        # Regression: the broken implementation read only once. In semaphore
++        # mode the counter is only emptied by repeated single-unit reads.
++        fd = self.new_fd(initval=7, semaphore=True)
++        self.assertEqual(drain_counter(fd), 7)
++
++    def test_semaphore_mode_single_unit(self):
++        fd = self.new_fd(initval=1, semaphore=True)
++        self.assertEqual(drain_counter(fd), 1)
++
++    # --- empty counter -----------------------------------------------------
++
++    def test_empty_ordinary_mode_returns_zero(self):
++        fd = self.new_fd(initval=0)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_empty_semaphore_mode_returns_zero(self):
++        fd = self.new_fd(initval=0, semaphore=True)
++        self.assertEqual(drain_counter(fd), 0)
++
++    # --- descriptor / flag preservation ------------------------------------
++
++    def test_descriptor_stays_open_and_reusable(self):
++        fd = self.new_fd(initval=3)
++        self.assertEqual(drain_counter(fd), 3)
++        # The descriptor must still be usable after draining.
++        write_counter(fd, 9)
++        self.assertEqual(drain_counter(fd), 9)
++
++    def test_flags_unchanged_and_nonblock_preserved(self):
++        fd = self.new_fd(initval=3)
++        before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        drain_counter(fd)
++        after = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertEqual(before, after)
++        self.assertTrue(after & os.O_NONBLOCK)
++
++    # --- error propagation -------------------------------------------------
++
++    def test_unexpected_read_error_propagates(self):
++        # A closed descriptor yields EBADF. EBADF is not EAGAIN, so it must
++        # surface to the caller rather than be mistaken for an empty counter.
++        fd = make_eventfd(initval=1)
++        os.close(fd)  # intentionally not registered for cleanup
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(fd)
++        self.assertNotIsInstance(ctx.exception, BlockingIOError)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++    # --- repeated draining -------------------------------------------------
++
++    def test_repeated_drain_cycles(self):
++        fd = self.new_fd(initval=0)
++        for expected in (1, 2, 5, 100):
++            write_counter(fd, expected)
++            self.assertEqual(drain_counter(fd), expected)
++            # After draining, the counter is empty again.
++            self.assertEqual(drain_counter(fd), 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

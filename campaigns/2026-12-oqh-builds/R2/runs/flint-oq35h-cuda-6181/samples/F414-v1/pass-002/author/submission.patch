@@ -1,0 +1,205 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..d07d787 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,79 @@
++"""Run a single child process and capture its output."""
++
++import os
++import shlex
++import signal
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++
++
++_SHELL_METACHARACTERS = frozenset(";|&><$`\n")
++
++
++def _build_argv(command):
++    if isinstance(command, str):
++        if any(char in command for char in _SHELL_METACHARACTERS):
++            # Shell syntax present (redirection, pipes, backgrounding, ...).
++            return ["/bin/sh", "-c", command]
++        # Plain command line: split and exec directly, no shell involved.
++        return shlex.split(command)
++    if isinstance(command, (list, tuple)):
++        return [str(part) for part in command]
++    raise TypeError("command must be a string or a list of strings")
++
++
++def _spawn(argv):
++    # A dedicated session lets us take down the whole process group on timeout.
++    return subprocess.Popen(
++        argv,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        stdin=subprocess.DEVNULL,
++        start_new_session=True,
++    )
++
++
++def _terminate(process):
++    """Kill the child (and any of its descendants) and reap it."""
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        os.killpg(process.pid, signal.SIGKILL)
++    except OSError:
++        try:
++            process.kill()
++        except Exception:
++            pass
++    try:
++        process.wait(timeout=5)
++    except Exception:
++        pass
++
++
++def capture(command, timeout):
++    """Run ``command`` and capture its stdout/stderr.
++
++    Returns a dict with:
++      - ``stdout``: bytes written to stdout
++      - ``stderr``: bytes written to stderr
++      - ``returncode``: exit status of the child (negative if killed by signal)
++      - ``timed_out``: True if the child was killed because of the timeout
++
++    Both pipes are drained concurrently, so output larger than the pipe buffer
++    cannot deadlock the capture.  When the timeout fires the child is killed and
++    reaped, and any bytes already written are retained.
++    """
++    process = _spawn(_build_argv(command))
++    timed_out = False
++    try:
++        stdout, stderr = process.communicate(timeout=timeout)
++        returncode = process.returncode
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        _terminate(process)
++        # Drain whatever was already written before reaping.
++        stdout, stderr = process.communicate()
++        returncode = process.returncode
++    return {
++        "stdout": stdout,
++        "stderr": stderr,
++        "returncode": returncode,
++        "timed_out": timed_out,
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2331949
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,107 @@
++"""Regression tests for the subprocess ``capture`` helper."""
++
++import os
++import unittest
++
++from solution import capture
++
++
++def _sleep_pids():
++    """Return the pids of running ``sleep 30`` processes (grandchildren)."""
++    pids = []
++    for entry in os.listdir("/proc"):
++        if not entry.isdigit():
++            continue
++        try:
++            with open(f"/proc/{entry}/cmdline", "rb") as fh:
++                data = fh.read()
++        except OSError:
++            continue
++        parts = [p for p in data.split(b"\0") if p]
++        if len(parts) == 2 and parts[0] == b"sleep" and parts[1] == b"30":
++            pids.append(int(entry))
++    return pids
++
++
++class CaptureTests(unittest.TestCase):
++    def test_result_has_expected_shape_and_types(self):
++        result = capture(["echo", "hi"], timeout=5)
++        self.assertEqual(
++            set(result),
++            {"stdout", "stderr", "returncode", "timed_out"},
++        )
++        self.assertIsInstance(result["stdout"], bytes)
++        self.assertIsInstance(result["stderr"], bytes)
++        self.assertIsInstance(result["returncode"], int)
++        self.assertIsInstance(result["timed_out"], bool)
++
++    def test_captures_stdout(self):
++        result = capture(["echo", "hello"], timeout=5)
++        self.assertEqual(result["stdout"], b"hello\n")
++        self.assertEqual(result["stderr"], b"")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_captures_stderr(self):
++        result = capture(["sh", "-c", "echo oops 1>&2"], timeout=5)
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"oops\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_captures_stdout_and_stderr(self):
++        result = capture(["sh", "-c", "echo out; echo err 1>&2"], timeout=5)
++        self.assertEqual(result["stdout"], b"out\n")
++        self.assertEqual(result["stderr"], b"err\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_output_captured_without_deadlock(self):
++        # ~130KB of output exceeds the 64KiB pipe buffer; must not deadlock.
++        result = capture(["sh", "-c", "seq 1 20000"], timeout=20)
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["returncode"], 0)
++        self.assertEqual(len(result["stdout"].split()), 20000)
++
++    def test_large_output_on_stderr_captured_without_deadlock(self):
++        result = capture(["sh", "-c", "seq 1 20000 1>&2"], timeout=20)
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["returncode"], 0)
++        self.assertEqual(len(result["stderr"].split()), 20000)
++
++    def test_preserves_nonzero_exit_status(self):
++        result = capture(["sh", "-c", "exit 3"], timeout=5)
++        self.assertEqual(result["returncode"], 3)
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["stdout"], b"")
++
++    def test_times_out(self):
++        result = capture(["sleep", "30"], timeout=0.5)
++        self.assertTrue(result["timed_out"])
++        # Killed by signal -> negative return code.
++        self.assertTrue(result["returncode"] < 0)
++
++    def test_timeout_retains_output_written_before_kill(self):
++        result = capture(["sh", "-c", "seq 1 10000; sleep 30"], timeout=2)
++        self.assertTrue(result["timed_out"])
++        self.assertTrue(result["returncode"] < 0)
++        self.assertEqual(len(result["stdout"].split()), 10000)
++
++    def test_string_command_is_supported(self):
++        result = capture("echo hello", timeout=5)
++        self.assertEqual(result["stdout"], b"hello\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_timeout_kills_descendants(self):
++        result = capture(["sh", "-c", "sleep 30 &"], timeout=0.5)
++        self.assertTrue(result["timed_out"])
++        # Give the kernel a moment to reap the group before scanning /proc.
++        import time
++
++        time.sleep(0.2)
++        self.assertEqual(_sleep_pids(), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

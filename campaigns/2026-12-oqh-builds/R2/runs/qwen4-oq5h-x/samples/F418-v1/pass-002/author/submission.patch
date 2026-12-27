@@ -1,0 +1,241 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..2470bb9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,40 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import errno
++import os
++import sqlite3
++
++
++def backup_database(source_path, destination_path):
++    """Create a consistent standalone snapshot of a SQLite database.
++
++    Uses the SQLite online backup API, so the source may stay open in WAL
++    mode: committed data that still lives in the WAL is included, and
++    uncommitted changes are excluded. The caller's connections are never
++    touched, the source WAL is left in place, and an existing destination
++    is logically replaced with the source database contents.
++    """
++    source_path = os.fspath(source_path)
++    destination_path = os.fspath(destination_path)
++
++    # sqlite3.connect() would silently create an empty database at a
++    # missing source path and then overwrite the destination with it.
++    if not os.path.isfile(source_path):
++        raise FileNotFoundError(
++            errno.ENOENT, os.strerror(errno.ENOENT), source_path
++        )
++
++    # This helper owns both connections; the caller's source connection
++    # (if any) is untouched and keeps the WAL alive.
++    source = sqlite3.connect(source_path)
++    try:
++        destination = sqlite3.connect(destination_path)
++        try:
++            # pages=-1 copies the whole database in one consistent pass.
++            # The backup API reads through the WAL, so committed WAL
++            # frames are included, and it truncates/overwrites an
++            # existing destination so it ends up with exactly the source
++            # contents as a standalone database.
++            source.backup(destination, pages=-1)
++        finally:
++            destination.close()
++    finally:
++        source.close()
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7d0e932
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,185 @@
++import os
++import shutil
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp(prefix="sqlite-backup-test-")
++        self.addCleanup(shutil.rmtree, self.tmpdir, ignore_errors=True)
++        self.source_path = os.path.join(self.tmpdir, "source.db")
++        self.dest_path = os.path.join(self.tmpdir, "dest.db")
++
++    def _make_wal_source(self, rows):
++        """Create a WAL-mode source with `rows` committed; keep the
++        caller-owned connection open and disable auto-checkpointing so the
++        committed data demonstrably still lives in the WAL."""
++        conn = sqlite3.connect(self.source_path)
++        self.addCleanup(conn.close)
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("PRAGMA wal_autocheckpoint=0")
++        conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
++        conn.executemany("INSERT INTO t (v) VALUES (?)", [(v,) for v in rows])
++        conn.commit()
++        return conn
++
++    def _wal_path(self, path):
++        return path + "-wal"
++
++    def _wal_size(self, path):
++        wal = self._wal_path(path)
++        return os.path.getsize(wal) if os.path.exists(wal) else 0
++
++    def test_committed_wal_data_is_included(self):
++        caller = self._make_wal_source(["a", "b", "c"])
++        # The committed rows must still be in the WAL, not the main db file.
++        self.assertGreater(self._wal_size(self.source_path), 0)
++
++        backup_database(self.source_path, self.dest_path)
++
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        self.assertEqual(
++            [v for (v,) in dest.execute("SELECT v FROM t ORDER BY id")],
++            ["a", "b", "c"],
++        )
++
++    def test_uncommitted_changes_are_excluded(self):
++        caller = self._make_wal_source(["committed"])
++        caller.execute("INSERT INTO t (v) VALUES ('uncommitted')")
++        # Transaction left open on purpose: no commit.
++
++        backup_database(self.source_path, self.dest_path)
++
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        values = [v for (v,) in dest.execute("SELECT v FROM t ORDER BY id")]
++        self.assertEqual(values, ["committed"])
++        # The uncommitted change is still visible to the caller afterwards.
++        self.assertEqual(
++            [v for (v,) in caller.execute("SELECT v FROM t ORDER BY id")],
++            ["committed", "uncommitted"],
++        )
++
++    def test_existing_destination_is_replaced(self):
++        self._make_wal_source(["small"])
++        # Pre-existing destination with unrelated, larger contents.
++        old = sqlite3.connect(self.dest_path)
++        old.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY, v TEXT)")
++        old.executemany(
++            "INSERT INTO unrelated (v) VALUES (?)", [("filler-%d" % i,) for i in range(2000)]
++        )
++        old.commit()
++        self.assertGreater(os.path.getsize(self.dest_path), 0)
++        old.close()
++
++        backup_database(self.source_path, self.dest_path)
++
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        self.assertEqual(
++            [v for (v,) in dest.execute("SELECT v FROM t ORDER BY id")], ["small"]
++        )
++        tables = {
++            r[0]
++            for r in dest.execute(
++                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
++            )
++        }
++        self.assertEqual(tables, {"t"})  # old destination contents gone
++        self.assertEqual(dest.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++
++    def test_destination_larger_than_source_is_truncated(self):
++        self._make_wal_source(["x"])
++        big = sqlite3.connect(self.dest_path)
++        big.execute("CREATE TABLE big (id INTEGER PRIMARY KEY, blob TEXT)")
++        big.executemany(
++            "INSERT INTO big (blob) VALUES (?)", [("z" * 4096,) for _ in range(500)]
++        )
++        big.commit()
++        big.close()
++        old_dest_size = os.path.getsize(self.dest_path)
++        self.assertGreater(old_dest_size, 100000)
++
++        backup_database(self.source_path, self.dest_path)
++
++        # Destination shrank to the source's logical size (the old filler
++        # data is gone), even though the source's main file is smaller
++        # than that because its data lives in the WAL.
++        self.assertLess(os.path.getsize(self.dest_path), old_dest_size)
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        self.assertEqual(dest.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++        self.assertEqual(
++            [v for (v,) in dest.execute("SELECT v FROM t")], ["x"]
++        )
++
++    def test_source_wal_and_caller_connection_survive(self):
++        caller = self._make_wal_source(["one", "two"])
++        caller.execute("INSERT INTO t (v) VALUES ('three')")
++        caller.commit()
++        wal_before = self._wal_size(self.source_path)
++        self.assertGreater(wal_before, 0)
++
++        backup_database(self.source_path, self.dest_path)
++
++        # Source WAL file still exists and was not removed.
++        self.assertTrue(os.path.exists(self._wal_path(self.source_path)))
++        self.assertGreater(self._wal_size(self.source_path), 0)
++        # Caller-owned connection is still usable and still sees its data.
++        self.assertEqual(caller.execute("PRAGMA journal_mode").fetchone()[0], "wal")
++        self.assertEqual(
++            [v for (v,) in caller.execute("SELECT v FROM t ORDER BY id")],
++            ["one", "two", "three"],
++        )
++
++    def test_destination_is_standalone(self):
++        self._make_wal_source(["standalone", "check"])
++        backup_database(self.source_path, self.dest_path)
++
++        # No WAL/SHM sidecars for the destination.
++        self.assertFalse(os.path.exists(self._wal_path(self.dest_path)))
++        self.assertFalse(os.path.exists(self.dest_path + "-shm"))
++        # The destination works when the source is gone.
++        os.remove(self.source_path)
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        self.assertEqual(dest.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++        self.assertEqual(
++            [v for (v,) in dest.execute("SELECT v FROM t ORDER BY id")],
++            ["standalone", "check"],
++        )
++
++    def test_missing_source_raises_and_leaves_destination_alone(self):
++        with open(self.dest_path, "wb") as f:
++            f.write(b"existing destination")
++        with self.assertRaises(FileNotFoundError):
++            backup_database(os.path.join(self.tmpdir, "nope.db"), self.dest_path)
++        with open(self.dest_path, "rb") as f:
++            self.assertEqual(f.read(), b"existing destination")
++        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "nope.db")))
++
++    def test_backup_consistent_while_caller_holds_write_transaction(self):
++        caller = self._make_wal_source(["base"])
++        caller.execute("BEGIN")
++        caller.execute("INSERT INTO t (v) VALUES ('in-flight')")
++        # Uncommitted write transaction is open on the source while we back up.
++        backup_database(self.source_path, self.dest_path)
++        dest = sqlite3.connect(self.dest_path)
++        self.addCleanup(dest.close)
++        self.assertEqual(
++            [v for (v,) in dest.execute("SELECT v FROM t ORDER BY id")], ["base"]
++        )
++        caller.execute("COMMIT")
++        self.assertEqual(
++            [v for (v,) in caller.execute("SELECT v FROM t ORDER BY id")],
++            ["base", "in-flight"],
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,180 @@
+diff --git a/solution.py b/solution.py
+index 16501bd..4f564f9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,33 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    """Compile the C sources into ``destination/bin/demo`` and
++    ``destination/lib/libanswer.dylib``.
++
++    The dylib's install name is recorded in the executable's load commands
++    and resolved by dyld at run time.  It is kept bundle-relative
++    (``@loader_path/../lib/libanswer.dylib``) so the pair keeps working after
++    the whole directory is relocated: ``@loader_path`` expands to the
++    directory of the image holding the load command (``bin/`` for the demo),
++    so the dylib is always found inside the relocated bundle, regardless of
++    working directory or spaces in the path.  No DYLD_* environment
++    variables and no system library directories are involved.
++    """
++    root = Path(destination).resolve()
++    (root / 'bin').mkdir(parents=True, exist_ok=True)
++    (root / 'lib').mkdir(parents=True, exist_ok=True)
++    source = Path(__file__).resolve().parent
++    lib = root / 'lib' / 'libanswer.dylib'
++    exe = root / 'bin' / 'demo'
++    install_name = '@loader_path/../lib/libanswer.dylib'
++    subprocess.run(
++        ['xcrun', 'clang', '-dynamiclib', str(source / 'answer.c'),
++         '-install_name', install_name, '-o', str(lib)],
++        check=True,
++    )
++    subprocess.run(
++        ['xcrun', 'clang', str(source / 'main.c'), str(lib), '-o', str(exe)],
++        check=True,
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..bf12888
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,129 @@
++"""Regression tests for the relocated executable + dylib bundle.
++
++Run with:  python3 -m unittest test_solution -v
++       or: python3 -m pytest test_solution.py
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++if str(HERE) not in sys.path:
++    sys.path.insert(0, str(HERE))
++
++import solution  # noqa: E402
++
++INSTALL_NAME = '@loader_path/../lib/libanswer.dylib'
++
++
++def run_demo(exe, cwd, env=None):
++    return subprocess.run(
++        [str(exe)], cwd=str(cwd), capture_output=True, text=True,
++        env=env, timeout=120,
++    )
++
++
++def without_dyld_env():
++    """os.environ with every DYLD_* variable stripped."""
++    env = dict(os.environ)
++    for key in [k for k in env if k.startswith('DYLD_')]:
++        del env[key]
++    return env
++
++
++def otool(flag, path):
++    return subprocess.run(
++        ['xcrun', 'otool', flag, str(path)],
++        capture_output=True, text=True, check=True,
++    ).stdout
++
++
++class BundleTests(unittest.TestCase):
++    def setUp(self):
++        # The temp root itself contains a space so every path below has one.
++        self._tmp = tempfile.TemporaryDirectory(prefix='bundle test ')
++        self.tmp = Path(self._tmp.name)
++        self.addCleanup(self._tmp.cleanup)
++
++    def build(self, dest):
++        solution.build(dest)
++        return Path(dest).resolve()
++
++    def assertPrints42(self, exe, cwd, env=None):
++        result = run_demo(exe, cwd, env=env)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, '42\n')
++
++    def test_build_creates_bundle_layout(self):
++        dest = self.build(self.tmp / 'out')
++        self.assertTrue((dest / 'bin' / 'demo').is_file())
++        self.assertTrue((dest / 'lib' / 'libanswer.dylib').is_file())
++        self.assertTrue(os.access(dest / 'bin' / 'demo', os.X_OK))
++
++    def test_prints_42_from_any_working_directory(self):
++        dest = self.build(self.tmp / 'out')
++        exe = dest / 'bin' / 'demo'
++        for cwd in (dest, dest.parent, Path('/')):
++            with self.subTest(cwd=str(cwd)):
++                self.assertPrints42(exe, cwd, env=without_dyld_env())
++
++    def test_runs_without_any_dyld_environment_variables(self):
++        dest = self.build(self.tmp / 'out')
++        # Minimal environment: no DYLD_*, nothing inherited at all.
++        env = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'}
++        self.assertPrints42(dest / 'bin' / 'demo', self.tmp, env=env)
++
++    def test_relocated_bundle_with_spaces_and_original_removed(self):
++        src = self.build(self.tmp / 'first dir' / 'bundle')
++        moved = self.tmp / 'second dir' / 'relocated bundle'
++        shutil.copytree(src, moved)
++        shutil.rmtree(src)  # the original directory is gone
++        exe = moved / 'bin' / 'demo'
++        self.assertTrue(exe.is_file())
++        self.assertPrints42(exe, self.tmp, env=without_dyld_env())
++        # cwd that itself contains spaces
++        self.assertPrints42(exe, self.tmp / 'second dir',
++                            env=without_dyld_env())
++
++    def test_build_directly_into_path_with_spaces(self):
++        dest = self.build(self.tmp / 'a dir with spaces')
++        self.assertPrints42(dest / 'bin' / 'demo', self.tmp,
++                            env=without_dyld_env())
++
++    def test_install_names_are_bundle_relative(self):
++        dest = self.build(self.tmp / 'out')
++        lib = dest / 'lib' / 'libanswer.dylib'
++        exe = dest / 'bin' / 'demo'
++        # The dylib's own install name (LC_ID_DYLIB) must be bundle-relative.
++        id_lines = [l.strip() for l in otool('-D', lib).splitlines()
++                    if l.strip()]
++        self.assertTrue(
++            any(l.startswith(INSTALL_NAME) for l in id_lines),
++            'unexpected install name in:\n' + '\n'.join(id_lines),
++        )
++        # The executable must reference the dylib by that same relative name.
++        # Dependency lines are tab-indented; the first line is the file's own
++        # path header, which is not a dependency.
++        dep_lines = [l for l in otool('-L', exe).splitlines()
++                     if l[:1] in ('\t', ' ')]
++        self.assertTrue(any(l.strip().startswith(INSTALL_NAME)
++                            for l in dep_lines),
++                        'dylib dependency missing from:\n' + '\n'.join(dep_lines))
++        # ... and no dependency may be an absolute build-time path.
++        for line in dep_lines:
++            self.assertNotIn(str(dest), line)
++
++    def test_no_build_time_path_baked_into_binaries(self):
++        dest = self.build(self.tmp / 'out')
++        for path in (dest / 'bin' / 'demo', dest / 'lib' / 'libanswer.dylib'):
++            with self.subTest(path=str(path)):
++                data = path.read_bytes()
++                self.assertNotIn(str(dest).encode(), data)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

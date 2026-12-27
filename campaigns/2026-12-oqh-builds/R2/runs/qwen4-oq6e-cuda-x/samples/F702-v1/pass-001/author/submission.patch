@@ -1,0 +1,194 @@
+diff --git a/solution.py b/solution.py
+index 8687490..3c5102a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,32 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Consume a nonblocking eventfd and return the sum of counter values read.
++
++    The descriptor is read repeatedly until it is empty (``EAGAIN``), so the
++    whole counter is always consumed.  This behaves correctly for both eventfd
++    flavours, whose reads mean different things:
++
++    * ordinary mode -- a single read returns the entire 64-bit counter value and
++      resets the counter to zero, so the sum is that value;
++    * ``EFD_SEMAPHORE`` mode -- each read returns ``1`` and decrements the
++      counter by one, so draining an ``N``-unit counter performs ``N`` reads and
++      the sum is ``N``.
++
++    In both cases the returned sum equals the total counter value that was
++    drained.  Counters are unsigned 64-bit native-endian values, not counts of
++    notifications, so the value returned by each read is accumulated as-is.
++
++    The descriptor is left open and its flags are not modified.  An empty
++    counter yields ``0``.  Errors other than ``EAGAIN`` (surfaced by Python as
++    ``BlockingIOError``) propagate to the caller.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            # Counter is empty; done draining.
++            break
++    return total
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..23f4205
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,145 @@
++"""Regression tests for :func:`solution.drain_counter`.
++
++These cover the two eventfd flavours (ordinary and ``EFD_SEMAPHORE``), the
++empty-counter case, full drainage, descriptor/flag invariants, and error
++propagation.  They specifically guard against the original defects: returning a
++hard-coded ``1`` (a notification count) instead of the counter value, and
++reading only once instead of draining until ``EAGAIN``.
++
++Run with the standard library only::
++
++    python3 -m unittest test_solution -v
++"""
++
++import errno
++import fcntl
++import os
++import unittest
++
++from solution import drain_counter
++
++
++def make_eventfd(semaphore=False):
++    """Create a nonblocking eventfd, optionally in semaphore mode."""
++    flags = os.EFD_NONBLOCK | (os.EFD_SEMAPHORE if semaphore else 0)
++    return os.eventfd(0, flags)
++
++
++class DrainCounterTest(unittest.TestCase):
++    def setUp(self):
++        self._fds = []
++
++    def tearDown(self):
++        for fd in self._fds:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
++    def new_fd(self, semaphore=False):
++        fd = make_eventfd(semaphore)
++        self._fds.append(fd)
++        return fd
++
++    # ---- ordinary mode ----------------------------------------------------
++
++    def test_ordinary_empty_returns_zero(self):
++        fd = self.new_fd(semaphore=False)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_single_write_returns_counter_value(self):
++        # Regression: the original implementation returned a hard-coded 1
++        # (a "notification count") instead of the value actually read.
++        fd = self.new_fd(semaphore=False)
++        os.eventfd_write(fd, 42)
++        self.assertEqual(drain_counter(fd), 42)
++
++    def test_ordinary_accumulates_multiple_writes(self):
++        fd = self.new_fd(semaphore=False)
++        os.eventfd_write(fd, 10)
++        os.eventfd_write(fd, 20)
++        self.assertEqual(drain_counter(fd), 30)
++
++    def test_ordinary_large_u64_value(self):
++        # Counters are unsigned 64-bit values; exercise the top of the range.
++        fd = self.new_fd(semaphore=False)
++        big = (1 << 64) - 2  # largest value the kernel will accept
++        os.eventfd_write(fd, big)
++        self.assertEqual(drain_counter(fd), big)
++
++    def test_ordinary_drains_completely(self):
++        fd = self.new_fd(semaphore=False)
++        os.eventfd_write(fd, 7)
++        self.assertEqual(drain_counter(fd), 7)
++        # Counter must be back at zero.
++        with self.assertRaises(BlockingIOError):
++            os.eventfd_read(fd)
++
++    # ---- EFD_SEMAPHORE mode ----------------------------------------------
++
++    def test_semaphore_empty_returns_zero(self):
++        fd = self.new_fd(semaphore=True)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_single_unit(self):
++        fd = self.new_fd(semaphore=True)
++        os.eventfd_write(fd, 1)
++        self.assertEqual(drain_counter(fd), 1)
++
++    def test_semaphore_multiple_units(self):
++        # Regression: the original implementation read only once, so a
++        # semaphore counter of N was neither fully drained nor summed.
++        fd = self.new_fd(semaphore=True)
++        os.eventfd_write(fd, 5)
++        self.assertEqual(drain_counter(fd), 5)
++
++    def test_semaphore_accumulates_multiple_writes(self):
++        fd = self.new_fd(semaphore=True)
++        os.eventfd_write(fd, 2)
++        os.eventfd_write(fd, 3)
++        self.assertEqual(drain_counter(fd), 5)
++
++    def test_semaphore_drains_completely(self):
++        fd = self.new_fd(semaphore=True)
++        os.eventfd_write(fd, 4)
++        self.assertEqual(drain_counter(fd), 4)
++        # Every unit must have been consumed.
++        with self.assertRaises(BlockingIOError):
++            os.eventfd_read(fd)
++
++    # ---- descriptor / flag invariants ------------------------------------
++
++    def test_descriptor_left_open_and_reusable(self):
++        fd = self.new_fd(semaphore=False)
++        os.eventfd_write(fd, 3)
++        self.assertEqual(drain_counter(fd), 3)
++        # Still open: fstat succeeds and it can be written/drained again.
++        os.fstat(fd)
++        os.eventfd_write(fd, 9)
++        self.assertEqual(drain_counter(fd), 9)
++
++    def test_flags_unchanged(self):
++        fd = self.new_fd(semaphore=False)
++        before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        os.eventfd_write(fd, 1)
++        drain_counter(fd)
++        after = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertEqual(before, after)
++        # Sanity: the descriptor really was nonblocking to begin with.
++        self.assertTrue(before & os.O_NONBLOCK)
++
++    # ---- error propagation -------------------------------------------------
++
++    def test_unexpected_error_propagates(self):
++        # A closed descriptor yields EBADF, which is not EAGAIN and must not be
++        # swallowed (the function must not silently return 0 for real errors).
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(fd)
++        self.assertNotIsInstance(ctx.exception, BlockingIOError)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

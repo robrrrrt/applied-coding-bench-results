@@ -1,0 +1,146 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..e77d530 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,23 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++from urllib.parse import quote
++
++
++def backup_database(source_path, destination_path):
++    """Produce a consistent standalone SQLite snapshot of source_path.
++
++    The source database is copied through SQLite's own online backup API
++    while it is open in WAL mode, so committed data that is still sitting in
++    the write-ahead log is included and uncommitted changes are excluded.
++
++    The destination is replaced logically with the source contents and is
++    left behind as a usable standalone database afterwards.
++    """
++    source = sqlite3.connect(f"file:{quote(source_path)}?mode=ro", uri=True)
++    try:
++        destination = sqlite3.connect(destination_path)
++        try:
++            source.backup(destination)
++        finally:
++            destination.close()
++    finally:
++        source.close()
+\ No newline at end of file
+diff --git a/test_backup.py b/test_backup.py
+new file mode 100644
+index 0000000..19533ea
+--- /dev/null
++++ b/test_backup.py
+@@ -0,0 +1,107 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.source_path = os.path.join(self._tmp.name, "source.db")
++        self.destination_path = os.path.join(self._tmp.name, "destination.db")
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def _open_source(self):
++        connection = sqlite3.connect(self.source_path)
++        connection.execute("PRAGMA journal_mode=WAL")
++        connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
++        return connection
++
++    def _rows(self, path):
++        connection = sqlite3.connect(path)
++        rows = connection.execute("SELECT id, name FROM items ORDER BY id").fetchall()
++        connection.close()
++        return rows
++
++    def test_backup_includes_committed_data_still_in_wal(self):
++        source = self._open_source()
++        source.execute("INSERT INTO items (name) VALUES ('committed')")
++        source.commit()
++
++        # The write is still sitting in the write-ahead log because the
++        # source connection has not been checkpointed.
++        self.assertTrue(os.path.exists(self.source_path + "-wal"))
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._rows(self.destination_path), [(1, "committed")])
++        self.assertTrue(os.path.exists(self.source_path + "-wal"))
++
++        # The caller-owned source connection stays usable after the backup.
++        self.assertEqual(source.execute("SELECT id, name FROM items").fetchall(), [(1, "committed")])
++        source.close()
++
++    def test_backup_excludes_uncommitted_changes(self):
++        source = self._open_source()
++        source.execute("INSERT INTO items (name) VALUES ('committed')")
++        source.commit()
++        source.execute("BEGIN")
++        source.execute("INSERT INTO items (name) VALUES ('uncommitted')")
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._rows(self.destination_path), [(1, "committed")])
++
++        source.rollback()
++        source.close()
++
++    def test_backup_replaces_existing_destination_contents(self):
++        source = self._open_source()
++        source.execute("INSERT INTO items (name) VALUES ('current')")
++        source.commit()
++        source.close()
++
++        stale = sqlite3.connect(self.destination_path)
++        stale.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
++        stale.execute("INSERT INTO items (name) VALUES ('stale')")
++        stale.commit()
++        stale.close()
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._rows(self.destination_path), [(1, "current")])
++
++    def test_source_is_not_closed_or_checkpointed_by_helper(self):
++        source = self._open_source()
++        source.execute("INSERT INTO items (name) VALUES ('first')")
++        source.commit()
++
++        backup_database(self.source_path, self.destination_path)
++
++        # The helper must not have taken over or closed the caller's source
++        # connection, and later committed writes must still reach the snapshot.
++        source.execute("INSERT INTO items (name) VALUES ('second')")
++        source.commit()
++
++        backup_database(self.source_path, self.destination_path)
++        self.assertEqual(self._rows(self.destination_path), [(1, "first"), (2, "second")])
++
++        source.close()
++
++    def test_destination_is_usable_standalone_after_backup(self):
++        source = self._open_source()
++        source.execute("INSERT INTO items (name) VALUES ('committed')")
++        source.commit()
++        source.close()
++
++        backup_database(self.source_path, self.destination_path)
++
++        self.assertEqual(self._rows(self.destination_path), [(1, "committed")])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

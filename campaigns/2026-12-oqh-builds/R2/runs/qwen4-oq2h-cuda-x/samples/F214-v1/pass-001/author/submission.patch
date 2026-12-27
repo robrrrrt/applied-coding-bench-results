@@ -1,0 +1,142 @@
+diff --git a/solution.py b/solution.py
+index a781184..6dd319b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,35 @@
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Report generation tokens/second for a batch.
++
++    Each request carries a sorted cumulative (time, count) timeline plus its
++    first-token time and completion time, all on one monotonic clock. The
++    measured generation window runs from the latest first-token time to the
++    latest completion time. Only token increments strictly after the window
++    start are counted: tokens at the boundary belong to prefill, and waves
++    that completed before the window opened contribute zero. Returns 0.0 for
++    an empty batch or a zero-duration window. Inputs are not modified.
++    """
++    if not requests:
++        return 0.0
++    start = max(r['first'] for r in requests)
++    end = max(r['end'] for r in requests)
++    duration = end - start
++    if duration <= 0:
++        return 0.0
++    generated = 0
++    for r in requests:
++        # A wave that finished before the window opened contributes nothing.
++        if r['end'] <= start:
++            continue
++        timeline = r['timeline']
++        if not timeline:
++            continue
++        # Tokens recorded at or before the window start belong to prefill.
++        prefill = 0
++        for time, count in timeline:
++            if time <= start:
++                prefill = count
++            else:
++                break
++        generated += timeline[-1][1] - prefill
++    return generated / duration
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..c2da9ca
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,91 @@
++"""Regression tests for generation_rate (batch throughput)."""
++
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++class GenerationRateTests(unittest.TestCase):
++    def test_empty_batch(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_single_request_counts_only_increments_after_window_start(self):
++        # Window [0, 10]; the token recorded at the boundary (t=0) is prefill.
++        req = {'first': 0.0, 'end': 10.0,
++               'timeline': [(0.0, 1), (5.0, 50), (10.0, 100)]}
++        self.assertAlmostEqual(generation_rate([req]), 99.0 / 10.0)
++
++    def test_zero_duration_window_returns_zero(self):
++        # Old behavior divided by a 1e-9 clamp and reported a huge rate.
++        req = {'first': 5.0, 'end': 5.0, 'timeline': [(5.0, 10)]}
++        self.assertEqual(generation_rate([req]), 0.0)
++
++    def test_wave_completed_before_window_start_contributes_zero(self):
++        wave1 = {'first': 0.0, 'end': 5.0, 'timeline': [(0.0, 1), (5.0, 50)]}
++        wave2 = {'first': 10.0, 'end': 20.0, 'timeline': [(10.0, 1), (20.0, 80)]}
++        # start=10, end=20, duration=10. wave1 finished before the window
++        # opened (old code counted its 50 tokens and inflated the rate).
++        # wave2's token at t=10 is on the boundary -> prefill.
++        self.assertAlmostEqual(generation_rate([wave1, wave2]), 79.0 / 10.0)
++
++    def test_overlapping_waves_do_not_inflate_throughput(self):
++        a = {'first': 0.0, 'end': 10.0,
++             'timeline': [(0.0, 1), (5.0, 50), (10.0, 100)]}
++        b = {'first': 8.0, 'end': 12.0,
++             'timeline': [(8.0, 1), (10.0, 30), (12.0, 60)]}
++        # start=8, end=12, duration=4.
++        # a: tokens up to t=5 (count 50) are prefill -> 50 in window.
++        # b: token at t=8 is on the boundary -> prefill -> 59 in window.
++        # Old code summed all 160 tokens: 40 tok/s instead of 27.25.
++        self.assertAlmostEqual(generation_rate([a, b]), 109.0 / 4.0)
++
++    def test_token_at_window_start_boundary_belongs_to_prefill(self):
++        a = {'first': 0.0, 'end': 4.0, 'timeline': [(0.0, 1), (4.0, 10)]}
++        b = {'first': 2.0, 'end': 10.0, 'timeline': [(2.0, 1), (10.0, 20)]}
++        # start=2, end=10, duration=8. b's first token at t=2 == start is
++        # prefill, so b contributes 19, not 20 (which would give 3.625).
++        self.assertAlmostEqual(generation_rate([a, b]), 28.0 / 8.0)
++
++    def test_request_ending_exactly_at_window_start_contributes_zero(self):
++        a = {'first': 0.0, 'end': 5.0, 'timeline': [(0.0, 1), (5.0, 10)]}
++        b = {'first': 5.0, 'end': 10.0, 'timeline': [(5.0, 1), (10.0, 20)]}
++        # start=5, end=10, duration=5. a completed at the window start.
++        self.assertAlmostEqual(generation_rate([a, b]), 19.0 / 5.0)
++
++    def test_all_timeline_tokens_before_window_start_contribute_zero(self):
++        a = {'first': 0.0, 'end': 20.0, 'timeline': [(0.0, 5), (5.0, 10)]}
++        b = {'first': 10.0, 'end': 20.0, 'timeline': [(10.0, 1), (20.0, 30)]}
++        # start=10, end=20, duration=10. a's entire timeline is prefill.
++        self.assertAlmostEqual(generation_rate([a, b]), 29.0 / 10.0)
++
++    def test_empty_timeline_contributes_zero(self):
++        a = {'first': 0.0, 'end': 10.0, 'timeline': []}
++        b = {'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 40)]}
++        self.assertAlmostEqual(generation_rate([a, b]), 39.0 / 10.0)
++
++    def test_window_uses_latest_first_and_latest_end(self):
++        a = {'first': 0.0, 'end': 5.0, 'timeline': [(0.0, 1), (5.0, 20)]}
++        b = {'first': 3.0, 'end': 8.0, 'timeline': [(3.0, 1), (8.0, 30)]}
++        # start=3 (latest first), end=8 (latest end), duration=5.
++        # a: prefill=1 (t=0) -> 19 in window. b: boundary t=3 -> 29 in window.
++        self.assertAlmostEqual(generation_rate([a, b]), 48.0 / 5.0)
++
++    def test_inputs_are_not_modified(self):
++        requests = [
++            {'first': 0.0, 'end': 10.0,
++             'timeline': [(0.0, 1), (5.0, 50), (10.0, 100)]},
++            {'first': 8.0, 'end': 12.0,
++             'timeline': [(8.0, 1), (10.0, 30), (12.0, 60)]},
++        ]
++        original = copy.deepcopy(requests)
++        generation_rate(requests)
++        self.assertEqual(requests, original)
++
++    def test_result_is_float(self):
++        req = {'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 100)]}
++        self.assertIsInstance(generation_rate([req]), float)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

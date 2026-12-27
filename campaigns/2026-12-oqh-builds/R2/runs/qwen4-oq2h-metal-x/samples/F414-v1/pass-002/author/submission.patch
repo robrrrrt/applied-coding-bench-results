@@ -1,0 +1,163 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..8f1ea8b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,54 @@
++"""Run a child process and capture its output without deadlocking."""
++
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++
++def _drain(pipe, chunks):
++    """Read *pipe* until EOF, appending every chunk read to *chunks*."""
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        while True:
++            chunk = pipe.read()
++            if not chunk:
++                break
++            chunks.append(chunk)
++    finally:
++        pipe.close()
++
++
++def capture(command, timeout):
++    """Run *command* and return its output, exit status, and timeout flag.
++
++    Both pipes are drained concurrently by background threads, so output
++    larger than the pipe buffer cannot deadlock the child.  When *timeout*
++    expires the child is killed and reaped, and every byte already written
++    on either stream is retained exactly once.
++    """
++    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++
++    stdout_chunks = []
++    stderr_chunks = []
++    readers = [
++        threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks)),
++        threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks)),
++    ]
++    for reader in readers:
++        reader.start()
++
++    timed_out = False
++    try:
++        proc.wait(timeout=timeout)
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        proc.kill()
++        proc.wait()
++
++    for reader in readers:
++        reader.join()
++
++    return {
++        'stdout': b''.join(stdout_chunks),
++        'stderr': b''.join(stderr_chunks),
++        'returncode': proc.returncode,
++        'timed_out': timed_out,
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..10777b5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,90 @@
++"""Regression tests for solution.capture."""
++
++import os
++import sys
++import unittest
++
++from solution import capture
++
++
++def child(code):
++    """Return a command list that runs *code* in an isolated interpreter."""
++    return [sys.executable, '-I', '-c', code]
++
++
++def proc_exists(pid):
++    """True if *pid* is still present in the process table (running or zombie)."""
++    if os.path.isdir('/proc'):
++        return os.path.exists('/proc/%d' % pid)
++    return False
++
++
++class CaptureTests(unittest.TestCase):
++    def test_captures_stdout_and_stderr(self):
++        result = capture(child("import sys; sys.stdout.write('out'); sys.stderr.write('err')"), 10)
++        self.assertEqual(result['stdout'], b'out')
++        self.assertEqual(result['stderr'], b'err')
++        self.assertEqual(result['returncode'], 0)
++        self.assertFalse(result['timed_out'])
++
++    def test_nonzero_exit_status_is_preserved(self):
++        result = capture(child("import sys; sys.stderr.write('boom'); sys.exit(3)"), 10)
++        self.assertEqual(result['returncode'], 3)
++        self.assertEqual(result['stderr'], b'boom')
++        self.assertFalse(result['timed_out'])
++
++    def test_large_output_does_not_deadlock(self):
++        big = 2 * 1024 * 1024
++        code = ("import sys\n"
++                "sys.stdout.buffer.write(b'A' * %d)\n"
++                "sys.stderr.buffer.write(b'B' * %d)\n" % (big, big))
++        result = capture(child(code), 60)
++        self.assertEqual(result['stdout'], b'A' * big)
++        self.assertEqual(result['stderr'], b'B' * big)
++        self.assertEqual(result['returncode'], 0)
++        self.assertFalse(result['timed_out'])
++
++    def test_timeout_retains_partial_output_exactly_once(self):
++        code = ("import sys, time\n"
++                "sys.stdout.buffer.write(b'partial-out\\n')\n"
++                "sys.stdout.buffer.flush()\n"
++                "sys.stderr.buffer.write(b'partial-err\\n')\n"
++                "sys.stderr.buffer.flush()\n"
++                "time.sleep(30)\n")
++        result = capture(child(code), 2)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'partial-out\n')
++        self.assertEqual(result['stderr'], b'partial-err\n')
++        self.assertEqual(result['stdout'].count(b'partial-out'), 1)
++        self.assertEqual(result['stderr'].count(b'partial-err'), 1)
++
++    def test_timeout_without_output(self):
++        result = capture(child("import time; time.sleep(30)"), 1)
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'')
++        self.assertEqual(result['stderr'], b'')
++
++    def test_child_is_reaped_after_normal_completion(self):
++        code = "import os, sys; sys.stdout.write(str(os.getpid())); sys.stdout.flush()"
++        result = capture(child(code), 10)
++        pid = int(result['stdout'].decode())
++        self.assertFalse(proc_exists(pid))
++
++    def test_timeout_kills_and_reaps_child(self):
++        code = ("import os, sys, time\n"
++                "sys.stdout.write(str(os.getpid()))\n"
++                "sys.stdout.flush()\n"
++                "time.sleep(30)\n")
++        result = capture(child(code), 2)
++        self.assertTrue(result['timed_out'])
++        pid = int(result['stdout'].decode())
++        self.assertFalse(proc_exists(pid))
++
++    def test_timeout_none_waits_for_completion(self):
++        result = capture(child("import sys; sys.stdout.write('done')"), None)
++        self.assertEqual(result['stdout'], b'done')
++        self.assertFalse(result['timed_out'])
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

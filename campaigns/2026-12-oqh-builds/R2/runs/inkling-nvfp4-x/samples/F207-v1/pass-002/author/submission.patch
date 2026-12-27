@@ -1,0 +1,260 @@
+diff --git a/solution.py b/solution.py
+index 3ee98cf..dc188e9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,32 @@
+-import asyncio,json
++import asyncio, json
++
++def _find_handler(handlers, exc):
++    for klass in type(exc).__mro__:
++        handler = handlers.get(klass)
++        if handler is not None:
++            return handler
++    return None
++
+ async def stream_json(work, handlers, interval=0.01):
+-    task=asyncio.ensure_future(work)
++    task = asyncio.ensure_future(work)
+     try:
+         while not task.done():
+-            done,_=await asyncio.wait({task},timeout=interval)
+-            if not done:yield ' '
+-        yield json.dumps(task.result())
++            done, _ = await asyncio.wait({task}, timeout=interval)
++            if not done:
++                yield ' '
++        try:
++            result = task.result()
++        except Exception as exc:
++            handler = _find_handler(handlers, exc)
++            if handler is None:
++                raise
++            yield json.dumps(handler(exc))
++            return
++        yield json.dumps(result)
+     finally:
+-        if not task.done():task.cancel()
++        if not task.done():
++            task.cancel()
++            try:
++                await task
++            except asyncio.CancelledError:
++                pass
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..030bdfd
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,211 @@
++import asyncio
++import json
++import unittest
++
++from solution import stream_json
++
++
++def run(coro):
++    return asyncio.run(coro)
++
++
++def docs_of(items):
++    return [item for item in items if item.strip()]
++
++
++class StreamJsonTests(unittest.TestCase):
++    def test_success_emits_single_json_document_after_keepalives(self):
++        async def main():
++            async def work():
++                await asyncio.sleep(0.03)
++                return {"ok": True, "n": 1}
++
++            items = []
++            async for item in stream_json(work(), {}, 0.01):
++                items.append(item)
++            return items
++
++        items = run(main())
++        docs = docs_of(items)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"ok": True, "n": 1})
++        for item in items:
++            if item.strip():
++                continue
++            self.assertTrue(item.isspace())
++
++    def test_error_emits_error_document_and_no_success(self):
++        async def main():
++            async def work():
++                await asyncio.sleep(0.03)
++                raise ValueError("boom")
++
++            handlers = {ValueError: lambda e: {"error": str(e)}}
++            items = []
++            async for item in stream_json(work(), handlers, 0.01):
++                items.append(item)
++            return items
++
++        items = run(main())
++        docs = docs_of(items)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"error": "boom"})
++
++    def test_handler_is_most_specific_along_mro(self):
++        class Base(Exception):
++            pass
++
++        class Mid(Base):
++            pass
++
++        class Leaf(Mid):
++            pass
++
++        async def main():
++            async def work():
++                await asyncio.sleep(0.01)
++                raise Leaf("specific")
++
++            handlers = {
++                Base: lambda e: {"which": "base"},
++                Mid: lambda e: {"which": "mid"},
++                Leaf: lambda e: {"which": "leaf"},
++            }
++            items = []
++            async for item in stream_json(work(), handlers, 0.01):
++                items.append(item)
++            return items
++
++        items = run(main())
++        docs = docs_of(items)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"which": "leaf"})
++
++    def test_handler_falls_back_to_parent_class(self):
++        class Base(Exception):
++            pass
++
++        class Leaf(Base):
++            pass
++
++        async def main():
++            async def work():
++                await asyncio.sleep(0.01)
++                raise Leaf("x")
++
++            handlers = {Base: lambda e: {"which": "base", "msg": str(e)}}
++            items = []
++            async for item in stream_json(work(), handlers, 0.01):
++                items.append(item)
++            return items
++
++        items = run(main())
++        docs = docs_of(items)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"which": "base", "msg": "x"})
++
++    def test_unknown_exception_propagates_without_success(self):
++        async def main():
++            async def work():
++                await asyncio.sleep(0.01)
++                raise KeyError("unknown")
++
++            items = []
++            with self.assertRaises(KeyError):
++                async for item in stream_json(work(), {}, 0.01):
++                    items.append(item)
++            return items
++
++        items = run(main())
++        self.assertEqual(docs_of(items), [])
++
++    def test_handler_exception_propagates_without_success(self):
++        async def main():
++            async def work():
++                await asyncio.sleep(0.01)
++                raise ValueError("boom")
++
++            def bad_handler(e):
++                raise RuntimeError("handler exploded")
++
++            items = []
++            with self.assertRaises(RuntimeError):
++                async for item in stream_json(work(), {ValueError: bad_handler}, 0.01):
++                    items.append(item)
++            return items
++
++        items = run(main())
++        self.assertEqual(docs_of(items), [])
++
++    def test_cancellation_cancels_and_awaits_pending_work(self):
++        async def main():
++            cancelled = asyncio.Event()
++            finished = asyncio.Event()
++
++            async def work():
++                try:
++                    await asyncio.sleep(10)
++                except asyncio.CancelledError:
++                    cancelled.set()
++                    await asyncio.sleep(0.01)
++                    finished.set()
++                    raise
++
++            async def consume():
++                async for item in stream_json(work(), {}, 0.01):
++                    pass
++
++            task = asyncio.ensure_future(consume())
++            await asyncio.sleep(0.05)
++            task.cancel()
++            with self.assertRaises(asyncio.CancelledError):
++                await task
++            self.assertTrue(cancelled.is_set())
++            self.assertTrue(finished.is_set())
++
++        run(main())
++
++    def test_cancellation_via_aclose_cancels_and_awaits_pending_work(self):
++        async def main():
++            cancelled = asyncio.Event()
++            finished = asyncio.Event()
++
++            async def work():
++                try:
++                    await asyncio.sleep(10)
++                except asyncio.CancelledError:
++                    cancelled.set()
++                    await asyncio.sleep(0.01)
++                    finished.set()
++                    raise
++
++            gen = stream_json(work(), {}, 0.01)
++            await gen.__anext__()  # first keepalive
++            await gen.aclose()
++            self.assertTrue(cancelled.is_set())
++            self.assertTrue(finished.is_set())
++
++        run(main())
++
++    def test_never_emits_success_after_error_even_with_keepalives(self):
++        async def main():
++            async def work():
++                await asyncio.sleep(0.03)
++                raise ValueError("boom")
++
++            handlers = {ValueError: lambda e: {"error": str(e)}}
++            items = []
++            async for item in stream_json(work(), handlers, 0.01):
++                items.append(item)
++            return items
++
++        items = run(main())
++        docs = docs_of(items)
++        self.assertEqual(len(docs), 1)
++        self.assertEqual(json.loads(docs[0]), {"error": "boom"})
++        # the success payload must never appear
++        self.assertNotIn('"ok"', "".join(items))
++
++
++if __name__ == "__main__":
++    unittest.main()

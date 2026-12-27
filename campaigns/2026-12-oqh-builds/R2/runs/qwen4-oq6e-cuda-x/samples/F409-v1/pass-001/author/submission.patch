@@ -1,0 +1,207 @@
+diff --git a/solution.py b/solution.py
+index d80c8dd..d27d7d3 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,32 @@
+-def unix_time(low,high):
+-    value=(high<<32)|low
+-    seconds=value/10_000_000-11_644_473_600
+-    whole=int(seconds)
+-    return whole,int((seconds-whole)*1_000_000_000)
++"""Windows FILETIME to Unix time conversion.
++
++A FILETIME is a 64-bit unsigned integer counting 100-nanosecond intervals
++since 1601-01-01 00:00:00 UTC.  It is supplied to :func:`unix_time` as its
++two unsigned 32-bit halves.
++"""
++
++# 100-nanosecond intervals between 1601-01-01 and 1970-01-01 UTC:
++# 11_644_473_600 seconds * 10_000_000 intervals per second.
++_FILETIME_UNIX_EPOCH_OFFSET = 116_444_736_000_000_000
++
++# 100-nanosecond intervals per second.
++_INTERVALS_PER_SECOND = 10_000_000
++
++
++def unix_time(low, high):
++    """Convert a Windows FILETIME to ``(Unix seconds, nanoseconds)``.
++
++    ``low`` and ``high`` are the unsigned 32-bit halves of the 64-bit
++    FILETIME value (``high`` holds the most significant bits).
++
++    The conversion is exact: all arithmetic is integer-based, so no
++    precision is lost for large values or subsecond fractions, and no
++    floating-point arithmetic is used.  For instants before the Unix epoch,
++    ``seconds`` is floored (toward negative infinity) and ``nanoseconds``
++    stays in ``[0, 1_000_000_000)``.  No timezone conversion is performed;
++    both FILETIME and the result are UTC-based.
++    """
++    value = (high << 32) | low
++    intervals = value - _FILETIME_UNIX_EPOCH_OFFSET
++    seconds, remainder = divmod(intervals, _INTERVALS_PER_SECOND)
++    return seconds, remainder * 100
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..82622c4
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,157 @@
++"""Regression tests for the Windows FILETIME -> Unix time conversion."""
++
++import random
++import unittest
++from datetime import datetime, timedelta, timezone
++
++from solution import unix_time
++
++UTC = timezone.utc
++UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
++FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
++
++# 100-nanosecond intervals between 1601-01-01 and 1970-01-01 UTC.
++EPOCH_OFFSET = 11_644_473_600 * 10_000_000
++
++
++def filetime_halves(dt):
++    """Split the FILETIME value for an aware UTC datetime into (low, high)."""
++    delta = dt - FILETIME_EPOCH
++    value = (
++        (delta.days * 86400 + delta.seconds) * 10_000_000
++        + delta.microseconds * 10
++    )
++    return value & 0xFFFFFFFF, value >> 32
++
++
++def expected_from_datetime(dt):
++    """Independent reference: (floored Unix seconds, nanoseconds).
++
++    timedelta normalizes so that microseconds are in [0, 1_000_000) and the
++    day count floors, which gives exactly the required semantics for
++    pre-epoch instants.
++    """
++    delta = dt - UNIX_EPOCH
++    return delta.days * 86400 + delta.seconds, delta.microseconds * 1000
++
++
++class TestKnownValues(unittest.TestCase):
++    def test_unix_epoch(self):
++        # 1970-01-01T00:00:00Z -> FILETIME 116444736000000000
++        low, high = filetime_halves(UNIX_EPOCH)
++        self.assertEqual(unix_time(low, high), (0, 0))
++
++    def test_min_filetime(self):
++        # FILETIME 0 is 1601-01-01T00:00:00Z.
++        self.assertEqual(unix_time(0, 0), (-11_644_473_600, 0))
++
++    def test_max_filetime(self):
++        # FILETIME 2**64 - 1.  Float arithmetic cannot represent this value
++        # exactly (2**64 rounds to 2**64 and low bits are lost), so this
++        # case pins down the integer-only requirement.
++        self.assertEqual(
++            unix_time(0xFFFFFFFF, 0xFFFFFFFF), (1_833_029_933_770, 955_161_500)
++        )
++
++    def test_halves_are_combined_correctly(self):
++        # value = 0x00000000_FFFFFFFF and value = 0x00000001_00000000 both
++        # land one 100ns interval apart, just before the 1970 epoch.
++        self.assertEqual(unix_time(0xFFFFFFFF, 0), (-11_644_473_171, 496_729_500))
++        self.assertEqual(unix_time(0, 1), (-11_644_473_171, 496_729_600))
++
++    def test_known_dates(self):
++        cases = [
++            (datetime(2001, 9, 9, 1, 46, 40, tzinfo=UTC), 1_000_000_000),  # unix billion
++            (datetime(2020, 1, 1, tzinfo=UTC), 1_577_836_800),
++            (datetime(2024, 2, 29, tzinfo=UTC), 1_709_164_800),  # leap day
++        ]
++        for dt, expected_seconds in cases:
++            with self.subTest(dt=dt):
++                self.assertEqual(unix_time(*filetime_halves(dt)),
++                                 (expected_seconds, 0))
++
++
++def halves_of_value(value):
++    """Split a raw 64-bit FILETIME value into (low, high)."""
++    return value & 0xFFFFFFFF, value >> 32
++
++
++class TestSubsecondPrecision(unittest.TestCase):
++    def test_exact_subsecond_values(self):
++        # 2020-01-01T00:00:00.1234567Z: 1_234_567 intervals -> 123_456_700 ns.
++        # Built from the raw value because timedelta lacks 100ns resolution.
++        value = 13_222_310_400 * 10_000_000 + 1_234_567
++        self.assertEqual(unix_time(*halves_of_value(value)),
++                         (1_577_836_800, 123_456_700))
++
++    def test_one_hundred_nanosecond_granularity(self):
++        # The smallest FILETIME tick is 100 ns; it must survive conversion.
++        self.assertEqual(unix_time(*halves_of_value(EPOCH_OFFSET + 1)), (0, 100))
++
++    def test_nanosecond_range_is_always_valid(self):
++        # .9999999 s and .0000001 s bound the fractional range.
++        self.assertEqual(unix_time(*filetime_halves(UNIX_EPOCH + timedelta(microseconds=999999))),
++                         (0, 999_999_000))
++        self.assertEqual(unix_time(*filetime_halves(UNIX_EPOCH - timedelta(microseconds=1))),
++                         (-1, 999_999_000))
++
++
++class TestPreEpochFlooring(unittest.TestCase):
++    def test_half_second_before_epoch(self):
++        # Regression: truncation-toward-zero used to yield (0, -500000000).
++        dt = datetime(1969, 12, 31, 23, 59, 59, 500000, tzinfo=UTC)
++        self.assertEqual(unix_time(*filetime_halves(dt)), (-1, 500_000_000))
++
++    def test_whole_second_before_epoch(self):
++        dt = datetime(1969, 12, 31, 23, 59, 59, tzinfo=UTC)
++        self.assertEqual(unix_time(*filetime_halves(dt)), (-1, 0))
++
++    def test_far_before_epoch(self):
++        # One tick past the FILETIME epoch: floored to the second below,
++        # with the 100 ns remainder preserved.
++        self.assertEqual(unix_time(*halves_of_value(1)),
++                         (-11_644_473_600, 100))
++
++
++class TestAgainstDatetimeReference(unittest.TestCase):
++    def test_matches_datetime_reference(self):
++        dates = [
++            FILETIME_EPOCH,
++            FILETIME_EPOCH + timedelta(days=1, microseconds=1),
++            datetime(1800, 6, 15, 12, 30, 45, 123456, tzinfo=UTC),
++            datetime(1900, 1, 1, tzinfo=UTC),
++            UNIX_EPOCH - timedelta(microseconds=1),
++            UNIX_EPOCH - timedelta(days=400, hours=3, microseconds=999999),
++            UNIX_EPOCH,
++            UNIX_EPOCH + timedelta(microseconds=1),
++            datetime(1970, 1, 1, 12, tzinfo=UTC),
++            datetime(2001, 9, 9, 1, 46, 40, 654321, tzinfo=UTC),
++            datetime(2024, 2, 29, 23, 59, 59, 999999, tzinfo=UTC),
++            datetime(2038, 1, 19, 3, 14, 8, tzinfo=UTC),  # 32-bit time_t overflow
++            datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
++        ]
++        for dt in dates:
++            with self.subTest(dt=dt):
++                self.assertEqual(unix_time(*filetime_halves(dt)),
++                                 expected_from_datetime(dt))
++
++    def test_invariants_over_random_values(self):
++        rng = random.Random(20261218)
++        for _ in range(1000):
++            value = rng.getrandbits(64)
++            seconds, nanoseconds = unix_time(value & 0xFFFFFFFF, value >> 32)
++            with self.subTest(value=value):
++                self.assertIsInstance(seconds, int)
++                self.assertIsInstance(nanoseconds, int)
++                self.assertGreaterEqual(nanoseconds, 0)
++                self.assertLess(nanoseconds, 1_000_000_000)
++                self.assertEqual(nanoseconds % 100, 0)  # 100ns granularity
++                # Round-trip: the pair must reproduce the FILETIME value.
++                self.assertEqual(
++                    seconds * 10_000_000 + nanoseconds // 100,
++                    value - EPOCH_OFFSET,
++                )
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

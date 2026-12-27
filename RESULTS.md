@@ -62,7 +62,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F008 — Unprompted frame attribution review | F009 — Unprompted death and window review | F010 — Clean percentile control | F011 — Clean frame attribution control |
 |---|---|---|---|---|
-| Cascade 3 30B-A3B, oQ5e (affine Metal-built), 128/128 resident · R3 | Pass | Pass | Pass | Not run |
+| Cascade 3 30B-A3B, oQ5e (affine Metal-built), 128/128 resident · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 1/2 passes pass; Fail, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Stopped: output loop |

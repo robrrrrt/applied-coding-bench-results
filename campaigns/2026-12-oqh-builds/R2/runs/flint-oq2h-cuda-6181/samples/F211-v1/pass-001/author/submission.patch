@@ -1,0 +1,191 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..40691b3 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,39 @@
+-import asyncio,os,uuid
++import asyncio
++import os
++import uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self._tasks = {}
++
++    def submit(self, key, data, gate):
++        previous = self._tasks.get(key)
+         async def write():
++            if previous is not None and not previous.done():
++                try:
++                    await previous
++                except Exception:
++                    pass
+             await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
+-        return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
+-        return p.read_bytes() if p.exists() else None
++            tmp = self.root / (key + "." + uuid.uuid4().hex + ".tmp")
++            try:
++                tmp.write_bytes(data)
++                os.replace(tmp, self.root / key)
++            finally:
++                try:
++                    tmp.unlink()
++                except FileNotFoundError:
++                    pass
++        task = asyncio.create_task(write())
++        self._tasks[key] = task
++        return task
++
++    def read(self, key):
++        path = self.root / key
++        if not path.exists():
++            return None
++        return path.read_bytes()
+\ No newline at end of file
+diff --git a/test_diskstore.py b/test_diskstore.py
+new file mode 100644
+index 0000000..5d881db
+--- /dev/null
++++ b/test_diskstore.py
+@@ -0,0 +1,130 @@
++import asyncio
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.TestCase):
++    def setUp(self):
++        self.root = Path(tempfile.mkdtemp())
++
++    def tearDown(self):
++        shutil.rmtree(self.root, ignore_errors=True)
++
++    def _store(self):
++        return DiskStore(self.root)
++
++    def test_read_returns_none_for_missing_key(self):
++        store = self._store()
++        self.assertIsNone(store.read("missing"))
++
++    def test_submit_publishes_and_read_returns_bytes(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate = asyncio.Event()
++            task = store.submit("hello", b"world", gate)
++            gate.set()
++            await task
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual(store.read("hello"), b"world")
++        self.assertTrue((self.root / "hello").exists())
++
++    def test_task_awaits_gate_before_disk_work(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate = asyncio.Event()
++            task = store.submit("hello", b"world", gate)
++            await asyncio.sleep(0)
++            self.assertIsNone(store.read("hello"))
++            gate.set()
++            await task
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual(store.read("hello"), b"world")
++
++    def test_later_submission_supersedes_earlier_even_if_older_completes_last(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate_old = asyncio.Event()
++            gate_new = asyncio.Event()
++            task_old = store.submit("k", b"first", gate_old)
++            task_new = store.submit("k", b"second", gate_new)
++            # Release the newer write's gate first, then release the older
++            # write's gate afterwards: the older write must complete last.
++            gate_new.set()
++            await asyncio.sleep(0)
++            gate_old.set()
++            await task_old
++            await task_new
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual(store.read("k"), b"second")
++
++    def test_submissions_for_different_keys_are_independent(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate = asyncio.Event()
++            task_a = store.submit("a", b"A", gate)
++            task_b = store.submit("b", b"B", gate)
++            gate.set()
++            await task_a
++            await task_b
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual(store.read("a"), b"A")
++        self.assertEqual(store.read("b"), b"B")
++
++    def test_no_temp_files_remain_after_completion(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate = asyncio.Event()
++            task = store.submit("hello", b"world", gate)
++            gate.set()
++            await task
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual([p.name for p in sorted(self.root.iterdir())], ["hello"])
++
++    def test_failed_write_does_not_publish_and_cleans_temp(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            blocker = self.root / "hello"
++            blocker.mkdir()
++            gate = asyncio.Event()
++            task = store.submit("hello", b"world", gate)
++            gate.set()
++            with self.assertRaises(OSError):
++                await task
++            blocker.rmdir()
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertIsNone(store.read("hello"))
++        self.assertEqual([p.name for p in sorted(self.root.iterdir())], [])
++
++    def test_later_valid_submission_replaces_failed_one(self):
++        async def scenario():
++            store = DiskStore(self.root)
++            gate = asyncio.Event()
++            task_bad = store.submit("hello", "not-bytes", gate)
++            gate.set()
++            with self.assertRaises(TypeError):
++                await task_bad
++            gate2 = asyncio.Event()
++            task_good = store.submit("hello", b"world", gate2)
++            gate2.set()
++            await task_good
++            return store
++
++        store = asyncio.run(scenario())
++        self.assertEqual(store.read("hello"), b"world")
++        self.assertEqual([p.name for p in sorted(self.root.iterdir())], ["hello"])
+\ No newline at end of file

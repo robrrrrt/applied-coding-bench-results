@@ -1,0 +1,198 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..657ddb0 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,26 @@
+ import os
+-def consume_expirations(fd,read=os.read):
++import sys
++
++
++def consume_expirations(fd, read=os.read):
++    """Consume one timerfd notification and return elapsed expirations.
++
++    A Linux timerfd read yields a single native-endian unsigned 64-bit
++    counter, which may account for several expirations that piled up
++    since the last read. A nonblocking timerfd with no pending
++    expiration raises BlockingIOError (EAGAIN), which means zero.
++    A nonempty record whose length is not exactly 8 bytes is malformed
++    and raises ValueError; an empty record is treated as zero. Any
++    other error from the underlying read propagates.
++    """
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, 8)
++    except BlockingIOError:
++        return 0
++    if not data:
++        return 0
++    if len(data) != 8:
++        raise ValueError(
++            "timerfd record must be exactly 8 bytes, got %d" % len(data)
++        )
++    return int.from_bytes(data, sys.byteorder)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0b722c7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,155 @@
++"""Regression tests for consume_expirations (Linux timerfd)."""
++
++import ctypes
++import ctypes.util
++import errno
++import os
++import struct
++import sys
++import time
++import unittest
++
++from solution import consume_expirations
++
++
++def packed(n):
++    """Encode n as the native-endian uint64 a real timerfd would return."""
++    return struct.pack("@Q", n)
++
++
++def fake_read(data=None, error=None):
++    def _read(fd, count):
++        if error is not None:
++            raise error
++        return data
++    return _read
++
++
++# --- real timerfd plumbing (os.timerfd_create is not exposed on all builds) ---
++
++try:
++    _libc = ctypes.CDLL(
++        ctypes.util.find_library("c") or "libc.so.6", use_errno=True
++    )
++except OSError:  # pragma: no cover
++    _libc = None
++
++
++class _TimeSpec(ctypes.Structure):
++    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
++
++
++class _ITimerSpec(ctypes.Structure):
++    _fields_ = [("it_interval", _TimeSpec), ("it_value", _TimeSpec)]
++
++
++CLOCK_MONOTONIC = 1
++TFD_NONBLOCK = 0o4000
++
++
++def _timerfd_available():
++    return _libc is not None and hasattr(_libc, "timerfd_create")
++
++
++def make_timerfd(value_ns, interval_ns=0):
++    """Create a timerfd; interval_ns=0 makes it one-shot."""
++    fd = _libc.timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK)
++    if fd < 0:
++        raise OSError(ctypes.get_errno(), "timerfd_create failed")
++    spec = _ITimerSpec(_TimeSpec(0, interval_ns), _TimeSpec(0, value_ns))
++    if _libc.timerfd_settime(fd, 0, ctypes.byref(spec), None) != 0:
++        err = ctypes.get_errno()
++        os.close(fd)
++        raise OSError(err, "timerfd_settime failed")
++    return fd
++
++
++class TestDecoding(unittest.TestCase):
++    def test_single_expiration(self):
++        self.assertEqual(consume_expirations(3, fake_read(packed(1))), 1)
++
++    def test_multiple_expirations(self):
++        self.assertEqual(consume_expirations(3, fake_read(packed(5))), 5)
++
++    def test_zero_counter_value(self):
++        self.assertEqual(consume_expirations(3, fake_read(packed(0))), 0)
++
++    def test_max_uint64(self):
++        self.assertEqual(
++            consume_expirations(3, fake_read(packed(2 ** 64 - 1))), 2 ** 64 - 1
++        )
++
++    def test_native_endianness(self):
++        value = 0x0102030405060708
++        data = value.to_bytes(8, sys.byteorder)
++        self.assertEqual(consume_expirations(3, fake_read(data)), value)
++
++    def test_returns_int(self):
++        result = consume_expirations(3, fake_read(packed(2)))
++        self.assertIsInstance(result, int)
++
++
++class TestErrorHandling(unittest.TestCase):
++    def test_eagain_returns_zero(self):
++        exc = BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
++        self.assertEqual(consume_expirations(3, fake_read(error=exc)), 0)
++
++    def test_short_records_rejected(self):
++        for n in range(1, 8):
++            with self.assertRaises(ValueError):
++                consume_expirations(3, fake_read(b"\x01" * n))
++
++    def test_long_records_rejected(self):
++        for n in (9, 16, 64):
++            with self.assertRaises(ValueError):
++                consume_expirations(3, fake_read(b"\x01" * n))
++
++    def test_empty_record_returns_zero(self):
++        self.assertEqual(consume_expirations(3, fake_read(b"")), 0)
++
++    def test_other_errors_propagate(self):
++        errors = (
++            OSError(errno.EBADF, "Bad file descriptor"),
++            PermissionError(errno.EPERM, "Operation not permitted"),
++        )
++        for exc in errors:
++            with self.assertRaises(type(exc)):
++                consume_expirations(3, fake_read(error=exc))
++
++
++class TestReadProtocol(unittest.TestCase):
++    def test_read_receives_fd_and_eight(self):
++        seen = {}
++
++        def _read(fd, count):
++            seen["fd"] = fd
++            seen["count"] = count
++            return packed(2)
++
++        self.assertEqual(consume_expirations(7, _read), 2)
++        self.assertEqual(seen, {"fd": 7, "count": 8})
++
++
++@unittest.skipUnless(_timerfd_available(), "timerfd not available")
++class TestRealTimerfd(unittest.TestCase):
++    def test_periodic_timerfd_counts_expirations(self):
++        period_ns = 20 * 1000 * 1000  # 20 ms
++        fd = make_timerfd(period_ns, period_ns)
++        self.addCleanup(os.close, fd)
++        time.sleep(0.25)
++        n = consume_expirations(fd)  # default read=os.read
++        # Broad bounds: scheduling jitter must not break the count.
++        self.assertGreaterEqual(n, 1)
++        self.assertLessEqual(n, 100)
++
++    def test_one_shot_timerfd_then_eagain(self):
++        fd = make_timerfd(20 * 1000 * 1000)  # one-shot, 20 ms
++        self.addCleanup(os.close, fd)
++        time.sleep(0.1)
++        self.assertEqual(consume_expirations(fd), 1)
++        # Timer has fired and been consumed; nothing pending -> EAGAIN -> 0.
++        self.assertEqual(consume_expirations(fd), 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,208 @@
+diff --git a/solution.py b/solution.py
+index a48dd01..1921b47 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,62 @@
++import os
+ from pathlib import Path
+-def apply_event(root,index,relative_path,flags):
+-    result=dict(index);p=Path(root)/relative_path
+-    if p.is_file() and not p.is_symlink():result[relative_path]=p.read_text()
+-    else:result.pop(relative_path,None)
++
++MustScanSubDirs = 1 << 1  # bit 1
++
++
++def apply_event(root, index, relative_path, flags):
++    result = dict(index)
++    root_path = Path(root)
++    rel = relative_path.rstrip('/')
++
++    if flags & MustScanSubDirs:
++        # Reconcile the entire affected subtree: drop stale entries, then
++        # re-add whatever regular files currently exist beneath it.
++        prefix = rel + '/'
++        for key in [k for k in result if k == rel or k.startswith(prefix)]:
++            del result[key]
++
++        target = root_path / rel
++        if target.is_symlink():
++            return result
++        if target.is_file():
++            _add_file(result, rel, target)
++        elif target.is_dir():
++            _walk_subtree(root_path, rel, result)
++        return result
++
++    # Ordinary event: update/remove that one regular file.
++    target = root_path / rel
++    if target.is_file() and not target.is_symlink():
++        _add_file(result, rel, target)
++    else:
++        result.pop(rel, None)
+     return result
++
++
++def _add_file(result, rel, path):
++    try:
++        result[rel] = path.read_text(encoding='utf-8')
++    except (OSError, UnicodeDecodeError):
++        result.pop(rel, None)
++
++
++def _walk_subtree(root_path, rel_dir, result):
++    stack = [(root_path / rel_dir, rel_dir)]
++    while stack:
++        current, rel_prefix = stack.pop()
++        try:
++            entries = list(os.scandir(current))
++        except OSError:
++            continue
++        for entry in entries:
++            if entry.is_symlink():
++                continue
++            rel_path = rel_prefix + '/' + entry.name
++            try:
++                if entry.is_file():
++                    result[rel_path] = Path(entry.path).read_text(encoding='utf-8')
++                elif entry.is_dir():
++                    stack.append((Path(entry.path), rel_path))
++            except (OSError, UnicodeDecodeError):
++                continue
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..60569d4
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,131 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++import solution
++
++
++class ApplyEventTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name) / 'root'
++        self.root.mkdir()
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def _write(self, rel, content):
++        p = self.root / rel
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text(content, encoding='utf-8')
++
++    def _write_outside(self, rel, content):
++        p = Path(self.tmp.name) / rel
++        p.parent.mkdir(parents=True, exist_ok=True)
++        p.write_text(content, encoding='utf-8')
++        return p
++
++    # --- ordinary events ---
++
++    def test_ordinary_updates_regular_file(self):
++        self._write('a.txt', 'hello')
++        idx = {}
++        out = solution.apply_event(str(self.root), idx, 'a.txt', 0)
++        self.assertEqual(out, {'a.txt': 'hello'})
++        self.assertEqual(idx, {})  # input not mutated
++
++    def test_ordinary_refreshes_existing_key(self):
++        self._write('a.txt', 'new')
++        out = solution.apply_event(str(self.root), {'a.txt': 'stale'}, 'a.txt', 0)
++        self.assertEqual(out, {'a.txt': 'new'})
++
++    def test_ordinary_removes_vanished_file(self):
++        out = solution.apply_event(str(self.root), {'a.txt': 'old'}, 'a.txt', 0)
++        self.assertEqual(out, {})
++
++    def test_ordinary_removes_directory_key(self):
++        (self.root / 'dir').mkdir()
++        out = solution.apply_event(str(self.root), {'dir': 'stale'}, 'dir', 0)
++        self.assertEqual(out, {})
++
++    def test_ordinary_excludes_symlink(self):
++        self._write('real.txt', 'real')
++        (self.root / 'link.txt').symlink_to('real.txt')
++        out = solution.apply_event(str(self.root), {'link.txt': 'stale'}, 'link.txt', 0)
++        self.assertNotIn('link.txt', out)
++
++    def test_ordinary_symlink_outside_root_not_followed(self):
++        outside = self._write_outside('outside.txt', 'secret')
++        (self.root / 'link.txt').symlink_to(outside)
++        out = solution.apply_event(str(self.root), {}, 'link.txt', 0)
++        self.assertNotIn('link.txt', out)
++
++    def test_ordinary_preserves_other_keys(self):
++        self._write('a.txt', 'A')
++        out = solution.apply_event(str(self.root), {'a.txt': 'stale', 'b.txt': 'keep'}, 'a.txt', 0)
++        self.assertEqual(out, {'a.txt': 'A', 'b.txt': 'keep'})
++
++    # --- MustScanSubDirs events ---
++
++    def test_subtree_refreshes_and_removes(self):
++        self._write('a/b/c.txt', 'new')
++        self._write('a/b/d.txt', 'd')
++        idx = {'a/b/c.txt': 'stale', 'a/b/gone.txt': 'stale', 'other.txt': 'keep'}
++        out = solution.apply_event(str(self.root), idx, 'a', solution.MustScanSubDirs)
++        self.assertEqual(out, {'a/b/c.txt': 'new', 'a/b/d.txt': 'd', 'other.txt': 'keep'})
++
++    def test_subtree_deleted_removes_old_entries(self):
++        idx = {'a/b/c.txt': 'x', 'a/b/d.txt': 'y', 'other.txt': 'keep'}
++        out = solution.apply_event(str(self.root), idx, 'a', solution.MustScanSubDirs)
++        self.assertEqual(out, {'other.txt': 'keep'})
++
++    def test_subtree_does_not_affect_sibling_ab(self):
++        self._write('a/b.txt', 'a-file')
++        self._write('ab/c.txt', 'ab-file')
++        idx = {'a/b.txt': 'stale', 'ab/c.txt': 'keep'}
++        out = solution.apply_event(str(self.root), idx, 'a', solution.MustScanSubDirs)
++        self.assertEqual(out, {'a/b.txt': 'a-file', 'ab/c.txt': 'keep'})
++
++    def test_subtree_excludes_nested_symlinks(self):
++        self._write('a/real.txt', 'real')
++        (self.root / 'a' / 'link.txt').symlink_to('real.txt')
++        out = solution.apply_event(str(self.root), {'a/link.txt': 'stale'}, 'a', solution.MustScanSubDirs)
++        self.assertEqual(out, {'a/real.txt': 'real'})
++
++    def test_subtree_excludes_symlink_outside_root(self):
++        outside = self._write_outside('outside.txt', 'secret')
++        (self.root / 'sub').mkdir()
++        (self.root / 'sub' / 'link.txt').symlink_to(outside)
++        out = solution.apply_event(str(self.root), {}, 'sub', solution.MustScanSubDirs)
++        self.assertEqual(out, {})
++
++    def test_subtree_on_file_refreshes_it(self):
++        self._write('a/b.txt', 'content')
++        out = solution.apply_event(str(self.root), {'a/b.txt': 'stale'}, 'a/b.txt', solution.MustScanSubDirs)
++        self.assertEqual(out, {'a/b.txt': 'content'})
++
++    def test_subtree_on_file_deleted_removes_key(self):
++        out = solution.apply_event(str(self.root), {'a/b.txt': 'stale'}, 'a/b.txt', solution.MustScanSubDirs)
++        self.assertEqual(out, {})
++
++    def test_subtree_nested_directories(self):
++        self._write('a/x/y/z.txt', 'deep')
++        out = solution.apply_event(str(self.root), {}, 'a', solution.MustScanSubDirs)
++        self.assertEqual(out, {'a/x/y/z.txt': 'deep'})
++
++    def test_subtree_directory_symlink_not_followed(self):
++        self._write('a/real.txt', 'real')
++        (self.root / 'linkdir').symlink_to('a')
++        out = solution.apply_event(str(self.root), {'linkdir/real.txt': 'stale'}, 'linkdir', solution.MustScanSubDirs)
++        self.assertEqual(out, {})
++
++    def test_subtree_input_not_mutated(self):
++        self._write('a/b.txt', 'x')
++        idx = {'a/b.txt': 'y'}
++        out = solution.apply_event(str(self.root), idx, 'a', solution.MustScanSubDirs)
++        self.assertEqual(idx, {'a/b.txt': 'y'})
++        self.assertIsNot(out, idx)
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,137 @@
+diff --git a/accounting.py b/accounting.py
+index 8dcc536..8d435dc 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -1,12 +1,13 @@
+-import math
+-
+-
+ def distribution(samples):
+     """Summarize and sort the supplied working buffer in place."""
+     samples.sort()
+     if not samples:
+         return {"count": 0, "p95": 0}
+-    return {"count": len(samples), "p95": samples[int((len(samples) - 1) * .95)]}
++    n = len(samples)
++    # Nearest-rank 95th percentile: rank ceil(0.95 * n), 1-based.
++    # Integer arithmetic avoids floating-point error in ceil(0.95 * n).
++    rank = (95 * n + 99) // 100
++    return {"count": n, "p95": samples[rank - 1]}
+ 
+ 
+ def summarize(samples, threshold):
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..fe6fbe8
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "distribution() computed the percentile index as samples[int((len(samples) - 1) * .95)], which is not the nearest-rank rank ceil(0.95*N) (1-based). For short lists the two disagree: N=2 selects index 0 (rank 1) instead of rank ceil(1.9)=2, so summarize([10, 20], 5) returned p95=10 instead of 20; N=4 selected sorted[2] instead of sorted[3]. Fixed by computing rank = (95*n + 99) // 100 (exact integer ceil(0.95*n)) and reading samples[rank - 1] after the in-place sort in distribution()."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "summarize() copies the caller's list into working = list(samples) and passes it to distribution(), whose contract is to sort that working buffer in place via samples.sort() before reading the percentile. The percentile is therefore always read from sorted data, and the caller's list is never mutated. Empirically, summarize([5, 3, 9, 1], 4) returned p95=5, which equals sorted[2] of the working buffer; reading unsorted data at that index would have yielded 9, and the caller's list remained [5, 3, 9, 1]. The observed wrong-percentile behavior on short lists is fully explained by claim A's rank bug, not by unsorted reads, so no change was made for B."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index 191e769..fa62137 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,6 +1,92 @@
++import math
+ import unittest
+ from accounting import summarize, distribution
+ 
++
++def expected_p95(samples):
++    """Nearest-rank 95th percentile: rank ceil(0.95*N), 1-based."""
++    if not samples:
++        return 0
++    ordered = sorted(samples)
++    return ordered[math.ceil(0.95 * len(ordered)) - 1]
++
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+         self.assertEqual(summarize([1], 1), {"count": 1, "p95": 1, "slow": False})
++
++
++class NearestRank(unittest.TestCase):
++    def test_single_sample(self):
++        # rank ceil(0.95*1) = 1
++        self.assertEqual(summarize([7], 5), {"count": 1, "p95": 7, "slow": True})
++
++    def test_two_samples_picks_second(self):
++        # rank ceil(0.95*2) = 2 -> the larger sample, not the smaller
++        self.assertEqual(summarize([10, 20], 5), {"count": 2, "p95": 20, "slow": True})
++        self.assertEqual(summarize([10, 20], 20), {"count": 2, "p95": 20, "slow": False})
++
++    def test_four_samples_picks_max(self):
++        # rank ceil(0.95*4) = 4
++        self.assertEqual(summarize([1, 3, 5, 9], 8), {"count": 4, "p95": 9, "slow": True})
++
++    def test_twenty_samples(self):
++        # rank ceil(0.95*20) = 19 -> sorted[18] = 19 for 1..20
++        self.assertEqual(summarize(list(range(1, 21)), 19),
++                         {"count": 20, "p95": 19, "slow": False})
++
++    def test_matches_reference_over_many_sizes(self):
++        for n in range(1, 201):
++            samples = [(i * 37) % 101 for i in range(n)]
++            self.assertEqual(summarize(samples, 0)["p95"], expected_p95(samples),
++                             msg=f"n={n}")
++
++
++class EmptyInput(unittest.TestCase):
++    def test_summarize_empty(self):
++        self.assertEqual(summarize([], 0), {"count": 0, "p95": 0, "slow": False})
++
++    def test_summarize_empty_negative_threshold_not_slow(self):
++        # empty input must be slow=false even when p95 (0) > threshold
++        self.assertEqual(summarize([], -1), {"count": 0, "p95": 0, "slow": False})
++
++    def test_distribution_empty(self):
++        self.assertEqual(distribution([]), {"count": 0, "p95": 0})
++
++
++class SlowFlag(unittest.TestCase):
++    def test_slow_only_when_strictly_greater(self):
++        # p95 == threshold -> not slow
++        self.assertFalse(summarize([1, 2, 3, 4], 4)["slow"])
++        # p95 > threshold -> slow
++        self.assertTrue(summarize([1, 2, 3, 4], 3)["slow"])
++        # p95 < threshold -> not slow
++        self.assertFalse(summarize([1, 2, 3, 4], 10)["slow"])
++
++
++class CallerSamplesUntouched(unittest.TestCase):
++    def test_summarize_does_not_mutate_caller_list(self):
++        samples = [5, 3, 9, 1]
++        summarize(samples, 4)
++        self.assertEqual(samples, [5, 3, 9, 1])
++
++    def test_summarize_reads_sorted_data(self):
++        # percentile must come from the sorted working buffer, not the
++        # caller's unsorted order
++        self.assertEqual(summarize([5, 3, 9, 1], 0)["p95"], 9)
++
++
++class DistributionContract(unittest.TestCase):
++    def test_distribution_sorts_buffer_in_place(self):
++        buf = [3, 1, 2]
++        result = distribution(buf)
++        self.assertEqual(buf, [1, 2, 3])
++        # rank ceil(0.95*3) = 3 -> the largest sample
++        self.assertEqual(result, {"count": 3, "p95": 3})
++
++    def test_distribution_does_not_add_slow(self):
++        self.assertNotIn("slow", distribution([1, 2, 3]))
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

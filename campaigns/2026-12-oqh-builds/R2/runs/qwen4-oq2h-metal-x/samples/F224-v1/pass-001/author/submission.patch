@@ -1,0 +1,150 @@
+diff --git a/solution.py b/solution.py
+index 8971343..2da3f89 100644
+--- a/solution.py
++++ b/solution.py
+@@ -6,13 +6,14 @@ class Handler(BaseHTTPRequestHandler):
+         body=b'ok';self.send_response(200);self.end_headers();self.wfile.write(body)
+     def log_message(self,*args):pass
+ class Service:
+-    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
++    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None;self.thread=None
+     def start(self):
+         self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+         self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
+         return self.server.server_port
+     def stop(self):
+-        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
++        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None;self.thread=None
+     def change_port(self,port):
+         data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
++        self.config['port']=port
+         if self.server:self.stop();return self.start()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d73013a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,122 @@
++import json
++import socket
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Service
++
++
++def read_config(path):
++    return json.loads(Path(path).read_text())
++
++
++class ServicePortPersistenceTests(unittest.TestCase):
++    def setUp(self):
++        self.dir = tempfile.TemporaryDirectory()
++        self.path = Path(self.dir.name) / 'settings.json'
++
++    def tearDown(self):
++        self.dir.cleanup()
++
++    def write(self, config):
++        self.path.write_text(json.dumps(config))
++
++    def test_change_port_persists_only_port_and_preserves_unrelated_settings(self):
++        self.write({'port': 8000, 'name': 'svc', 'debug': True})
++        svc = Service(self.path)
++        svc.change_port(9000)
++        data = read_config(self.path)
++        self.assertEqual(data['port'], 9000)
++        self.assertEqual(data['name'], 'svc')
++        self.assertTrue(data['debug'])
++
++    def test_restart_uses_new_port(self):
++        # Regression: the service returned to its old port after restart.
++        self.write({'port': 8000, 'name': 'svc'})
++        svc = Service(self.path)
++        svc.start()
++        svc.change_port(9001)
++        svc.stop()
++        port = svc.start()
++        self.assertEqual(port, 9001)
++        svc.stop()
++
++    def test_change_port_updates_active_configuration(self):
++        self.write({'port': 8000, 'name': 'svc'})
++        svc = Service(self.path)
++        svc.change_port(9002)
++        self.assertEqual(svc.config['port'], 9002)
++        self.assertEqual(svc.config['name'], 'svc')
++
++    def test_new_service_uses_persisted_value(self):
++        self.write({'port': 8000})
++        svc = Service(self.path)
++        svc.change_port(9003)
++        svc2 = Service(self.path)
++        port = svc2.start()
++        self.assertEqual(port, 9003)
++        svc2.stop()
++
++    def test_change_port_while_stopped_remains_stopped(self):
++        self.write({'port': 8000})
++        svc = Service(self.path)
++        svc.change_port(9004)
++        self.assertIsNone(svc.server)
++        self.assertEqual(read_config(self.path)['port'], 9004)
++
++    def test_change_port_while_running_restarts_on_new_port(self):
++        self.write({'port': 8000, 'name': 'svc'})
++        svc = Service(self.path)
++        old = svc.start()
++        self.assertGreater(old, 0)
++        new = svc.change_port(9005)
++        self.assertEqual(new, 9005)
++        self.assertEqual(read_config(self.path)['port'], 9005)
++        self.assertEqual(read_config(self.path)['name'], 'svc')
++        with socket.create_connection(('127.0.0.1', new), timeout=5) as sock:
++            sock.sendall(b'GET / HTTP/1.0\r\n\r\n')
++            response = sock.recv(4096)
++        self.assertIn(b'200', response)
++        self.assertIn(b'ok', response)
++        svc.stop()
++
++    def test_change_port_to_zero_persists_zero_and_allocates_on_restart(self):
++        self.write({'port': 8000})
++        svc = Service(self.path)
++        svc.change_port(0)
++        self.assertEqual(read_config(self.path)['port'], 0)
++        svc2 = Service(self.path)
++        port = svc2.start()
++        self.assertGreater(port, 0)
++        svc2.stop()
++
++    def test_start_with_zero_port_allocates_and_returns_actual_port(self):
++        self.write({'port': 0})
++        svc = Service(self.path)
++        port = svc.start()
++        self.assertGreater(port, 0)
++        self.assertEqual(svc.server.server_port, port)
++        svc.stop()
++
++    def test_stop_closes_listener_and_joins_thread(self):
++        self.write({'port': 0})
++        svc = Service(self.path)
++        port = svc.start()
++        thread = svc.thread
++        svc.stop()
++        self.assertFalse(thread.is_alive())
++        self.assertIsNone(svc.server)
++        with self.assertRaises(ConnectionError):
++            socket.create_connection(('127.0.0.1', port), timeout=2)
++
++    def test_binds_loopback_only(self):
++        self.write({'port': 0})
++        svc = Service(self.path)
++        svc.start()
++        self.assertEqual(svc.server.server_address[0], '127.0.0.1')
++        svc.stop()
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

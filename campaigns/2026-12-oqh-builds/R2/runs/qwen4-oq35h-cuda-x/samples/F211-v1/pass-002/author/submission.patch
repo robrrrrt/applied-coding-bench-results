@@ -1,0 +1,421 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..bfdf8bd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,68 @@
+-import asyncio,os,uuid
++"""An asyncio key/value store backed by real files.
++
++``submit(key, data, gate)`` queues a background write and returns its
++:class:`asyncio.Task`.  The task awaits the supplied ``gate`` and then publishes
++``data`` atomically under the store root, so ``read(key)`` never observes a
++partially written value.
++
++Submission order -- not completion order -- decides which value is current: a
++later submission for a key supersedes every earlier submission for that key, so
++an older write never publishes once a newer one has been submitted, even when the
++older write is the one that finishes last.  Different keys are independent.
++"""
++
++import asyncio
++import os
++import uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        # key -> number of submissions made for that key so far.  A write is
++        # allowed to publish only while its own submission is still the newest
++        # one for its key.
++        self._generations = {}
++
++    def submit(self, key, data, gate):
++        # Bump the key's generation *now*, at submission time, so that every
++        # write submitted earlier is superseded even if it has not started yet.
++        generation = self._generations.get(key, 0) + 1
++        self._generations[key] = generation
++
+         async def write():
+             await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
++            tmp = self.root / (key + "." + uuid.uuid4().hex + ".tmp")
++            try:
++                if not self._is_current(key, generation):
++                    # Superseded while waiting for the gate: drop the write
++                    # without touching the published value.
++                    return
++                tmp.write_bytes(data)
++                if not self._is_current(key, generation):
++                    # Superseded while the bytes were being written.
++                    return
++                # Atomic publication: readers see either the old file or this
++                # one, never a half-written value.
++                os.replace(tmp, self.root / key)
++            finally:
++                # A successful os.replace() already moved the temporary file
++                # away; this removes the temporary file of an abandoned or
++                # failed write.
++                try:
++                    tmp.unlink()
++                except FileNotFoundError:
++                    pass
++
+         return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
+-        return p.read_bytes() if p.exists() else None
++
++    def read(self, key):
++        try:
++            return (self.root / key).read_bytes()
++        except FileNotFoundError:
++            return None
++
++    def _is_current(self, key, generation):
++        return self._generations.get(key) == generation
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..1f90e0a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,332 @@
++"""Regression tests for :class:`solution.DiskStore`.
++
++Run with ``python -m unittest test_solution`` (stdlib only) or ``pytest``.
++"""
++
++import asyncio
++import os
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++        self.store = DiskStore(self.root)
++
++    # -- helpers ----------------------------------------------------------
++    def names(self):
++        """Names of every entry currently in the store root."""
++        return sorted(p.name for p in self.root.iterdir())
++
++    def temp_names(self):
++        """Names of leftover temporary files in the store root."""
++        return sorted(p.name for p in self.root.glob("*.tmp"))
++
++    async def settle(self):
++        """Let queued tasks run until they block."""
++        await asyncio.sleep(0.01)
++
++    # -- basics -----------------------------------------------------------
++    def test_root_is_created(self):
++        root = Path(self._tmp.name) / "nested" / "store"
++        DiskStore(root)
++        self.assertTrue(root.is_dir())
++
++    def test_read_returns_none_for_unknown_key(self):
++        self.assertIsNone(self.store.read("missing"))
++
++    async def test_submit_returns_an_asyncio_task(self):
++        gate = asyncio.Event()
++        task = self.store.submit("k", b"value", gate)
++        try:
++            self.assertIsInstance(task, asyncio.Task)
++            await self.settle()
++            self.assertFalse(task.done())
++        finally:
++            gate.set()
++            await task
++
++    async def test_single_write_is_published(self):
++        gate = asyncio.Event()
++        task = self.store.submit("k", b"value", gate)
++        gate.set()
++        await task
++        self.assertEqual(self.store.read("k"), b"value")
++        self.assertTrue((self.root / "k").is_file())
++        self.assertEqual(self.names(), ["k"])
++
++    async def test_empty_payload_is_published(self):
++        gate = asyncio.Event()
++        task = self.store.submit("k", b"", gate)
++        gate.set()
++        await task
++        self.assertEqual(self.store.read("k"), b"")
++
++    async def test_binary_payload_round_trips(self):
++        payload = bytes(range(256)) * 4096  # 1 MiB
++        gate = asyncio.Event()
++        task = self.store.submit("blob", payload, gate)
++        gate.set()
++        await task
++        self.assertEqual(self.store.read("blob"), payload)
++
++    # -- the gate ---------------------------------------------------------
++    async def test_write_waits_for_gate_before_touching_disk(self):
++        gate = asyncio.Event()
++        task = self.store.submit("k", b"value", gate)
++        await self.settle()
++        # Nothing has been published and no temporary file has been created.
++        self.assertIsNone(self.store.read("k"))
++        self.assertEqual(self.names(), [])
++        gate.set()
++        await task
++        self.assertEqual(self.store.read("k"), b"value")
++
++    async def test_already_set_gate_releases_the_write(self):
++        gate = asyncio.Event()
++        gate.set()
++        task = self.store.submit("k", b"value", gate)
++        await task
++        self.assertEqual(self.store.read("k"), b"value")
++
++    async def test_one_gate_can_release_many_keys(self):
++        gate = asyncio.Event()
++        tasks = [self.store.submit("k%d" % i, ("v%d" % i).encode(), gate)
++                 for i in range(4)]
++        gate.set()
++        await asyncio.gather(*tasks)
++        for i in range(4):
++            self.assertEqual(self.store.read("k%d" % i), ("v%d" % i).encode())
++        self.assertEqual(self.names(), ["k0", "k1", "k2", "k3"])
++
++    # -- supersession -----------------------------------------------------
++    async def test_later_submission_supersedes_earlier_even_if_older_completes_last(self):
++        old_gate = asyncio.Event()
++        new_gate = asyncio.Event()
++        old = self.store.submit("k", b"old", old_gate)
++        new = self.store.submit("k", b"new", new_gate)
++
++        new_gate.set()
++        await new
++        old_gate.set()
++        await old  # completes last, but must not clobber the newer value
++
++        self.assertEqual(self.store.read("k"), b"new")
++        self.assertFalse(old.cancelled())
++        self.assertEqual(self.names(), ["k"])
++        self.assertEqual(self.temp_names(), [])
++
++    async def test_earlier_write_completing_first_is_still_superseded(self):
++        old_gate = asyncio.Event()
++        new_gate = asyncio.Event()
++        old = self.store.submit("k", b"old", old_gate)
++        new = self.store.submit("k", b"new", new_gate)
++
++        old_gate.set()
++        await old
++        new_gate.set()
++        await new
++
++        self.assertEqual(self.store.read("k"), b"new")
++
++    async def test_superseded_write_does_not_publish_even_if_newer_is_still_pending(self):
++        first_gate = asyncio.Event()
++        second_gate = asyncio.Event()
++        first = self.store.submit("k", b"first", first_gate)
++        second = self.store.submit("k", b"second", second_gate)
++
++        # The second submission supersedes the first, so releasing the first
++        # gate must not publish anything.
++        first_gate.set()
++        await first
++        self.assertIsNone(self.store.read("k"))
++
++        second_gate.set()
++        await second
++        self.assertEqual(self.store.read("k"), b"second")
++
++    async def test_pending_newer_submission_does_not_erase_a_published_value(self):
++        first_gate = asyncio.Event()
++        second_gate = asyncio.Event()
++        first = self.store.submit("k", b"first", first_gate)
++        first_gate.set()
++        await first
++        self.assertEqual(self.store.read("k"), b"first")
++
++        second = self.store.submit("k", b"second", second_gate)
++        await self.settle()
++        self.assertEqual(self.store.read("k"), b"first")
++
++        second.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await second
++
++    async def test_last_submission_wins_under_scrambled_completion_order(self):
++        gates = [asyncio.Event() for _ in range(5)]
++        tasks = [self.store.submit("k", ("v%d" % i).encode(), gate)
++                 for i, gate in enumerate(gates)]
++        # Release them out of submission order: 3, 1, 4, 0, 2.
++        for i in (3, 1, 4, 0, 2):
++            gates[i].set()
++            await tasks[i]
++        self.assertEqual(self.store.read("k"), b"v4")
++        self.assertEqual(self.names(), ["k"])
++        self.assertEqual(self.temp_names(), [])
++
++    async def test_interleaved_keys_and_submissions(self):
++        submissions = [("a", 1), ("b", 1), ("a", 2), ("c", 1),
++                       ("b", 2), ("a", 3), ("c", 2)]
++        gates = [asyncio.Event() for _ in submissions]
++        tasks = [self.store.submit(key, ("%s%d" % (key, n)).encode(), gate)
++                 for (key, n), gate in zip(submissions, gates)]
++        for i in (4, 0, 6, 2, 5, 1, 3):
++            gates[i].set()
++            await tasks[i]
++        self.assertEqual(self.store.read("a"), b"a3")
++        self.assertEqual(self.store.read("b"), b"b2")
++        self.assertEqual(self.store.read("c"), b"c2")
++        self.assertEqual(self.names(), ["a", "b", "c"])
++        self.assertEqual(self.temp_names(), [])
++
++    async def test_superseded_write_leaves_an_earlier_published_value_intact(self):
++        first_gate = asyncio.Event()
++        second_gate = asyncio.Event()
++        third_gate = asyncio.Event()
++        first = self.store.submit("k", b"first", first_gate)
++        first_gate.set()
++        await first
++
++        second = self.store.submit("k", b"second", second_gate)
++        third = self.store.submit("k", b"third", third_gate)
++        second_gate.set()
++        third_gate.set()
++        await asyncio.gather(second, third)
++
++        self.assertEqual(self.store.read("k"), b"third")
++        self.assertEqual(self.temp_names(), [])
++
++    # -- key independence -----------------------------------------------
++    async def test_different_keys_are_independent(self):
++        alpha_gate = asyncio.Event()
++        beta_gate = asyncio.Event()
++        alpha = self.store.submit("alpha", b"a", alpha_gate)
++        beta = self.store.submit("beta", b"b", beta_gate)
++
++        beta_gate.set()
++        await beta
++        self.assertIsNone(self.store.read("alpha"))
++        self.assertEqual(self.store.read("beta"), b"b")
++
++        alpha_gate.set()
++        await alpha
++        self.assertEqual(self.store.read("alpha"), b"a")
++        self.assertEqual(self.store.read("beta"), b"b")
++
++    async def test_superseding_one_key_does_not_affect_another(self):
++        a_old_gate = asyncio.Event()
++        a_new_gate = asyncio.Event()
++        b_gate = asyncio.Event()
++        a_old = self.store.submit("a", b"a-old", a_old_gate)
++        a_new = self.store.submit("a", b"a-new", a_new_gate)
++        b = self.store.submit("b", b"b", b_gate)
++
++        b_gate.set()
++        await b
++        a_new_gate.set()
++        await a_new
++        a_old_gate.set()
++        await a_old
++
++        self.assertEqual(self.store.read("a"), b"a-new")
++        self.assertEqual(self.store.read("b"), b"b")
++
++    # -- atomic publication ---------------------------------------------
++    async def test_publication_uses_atomic_rename(self):
++        gate = asyncio.Event()
++        real_replace = os.replace
++        calls = []
++
++        def spy(src, dst):
++            calls.append((Path(src), Path(dst)))
++            return real_replace(src, dst)
++
++        with mock.patch("os.replace", side_effect=spy):
++            task = self.store.submit("k", b"value", gate)
++            gate.set()
++            await task
++
++        self.assertEqual(len(calls), 1)
++        src, dst = calls[0]
++        self.assertEqual(dst, self.root / "k")
++        self.assertEqual(src.parent, self.root)
++        self.assertTrue(src.name.endswith(".tmp"))
++        self.assertFalse(src.exists())  # renamed away, not copied
++
++    async def test_in_flight_write_does_not_disturb_the_published_value(self):
++        gate = asyncio.Event()
++        first = self.store.submit("k", b"first", gate)
++        gate.set()
++        await first
++
++        second_gate = asyncio.Event()
++        second = self.store.submit("k", b"second", second_gate)
++        await self.settle()
++        self.assertEqual(self.store.read("k"), b"first")
++
++        second_gate.set()
++        await second
++        self.assertEqual(self.store.read("k"), b"second")
++
++    # -- temporary file cleanup -----------------------------------------
++    async def test_no_temporary_files_after_successful_write(self):
++        gate = asyncio.Event()
++        task = self.store.submit("k", b"value", gate)
++        gate.set()
++        await task
++        self.assertEqual(self.temp_names(), [])
++        self.assertEqual(self.names(), ["k"])
++
++    async def test_no_temporary_files_after_superseded_writes(self):
++        gates = [asyncio.Event() for _ in range(4)]
++        tasks = [self.store.submit("k", ("v%d" % i).encode(), gate)
++                 for i, gate in enumerate(gates)]
++        for gate in gates:
++            gate.set()
++        await asyncio.gather(*tasks)
++        self.assertEqual(self.temp_names(), [])
++        self.assertEqual(self.names(), ["k"])
++
++    async def test_failed_publication_removes_its_temporary_file(self):
++        gate = asyncio.Event()
++        with mock.patch("os.replace", side_effect=OSError("disk on fire")):
++            task = self.store.submit("k", b"value", gate)
++            gate.set()
++            with self.assertRaises(OSError):
++                await task
++        self.assertEqual(self.temp_names(), [])
++        self.assertIsNone(self.store.read("k"))
++
++    async def test_failed_write_for_one_key_does_not_affect_another(self):
++        bad_gate = asyncio.Event()
++        good_gate = asyncio.Event()
++        with mock.patch("os.replace", side_effect=OSError("disk on fire")):
++            bad = self.store.submit("bad", b"value", bad_gate)
++            bad_gate.set()
++            with self.assertRaises(OSError):
++                await bad
++        good = self.store.submit("good", b"value", good_gate)
++        good_gate.set()
++        await good
++        self.assertEqual(self.store.read("good"), b"value")
++        self.assertEqual(self.temp_names(), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,171 @@
+diff --git a/solution.py b/solution.py
+index 12366df..3ce6c18 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,41 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    """Asynchronous resource whose backend is released exactly once.
++
++    ``close()`` may be called concurrently and from cancelled tasks.  The
++    backend release is serialized through a lock so that every caller waits
++    for (and shares) the single release performed by the first caller, while
++    later callers observe that the release already ran.
++    """
++
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        self._lock = asyncio.Lock()
++        self._release_error = None
++
+     async def close(self):
+-        if self.closed:return
+-        await self.release()
+-        self.closed=True
++        async with self._lock:
++            if self.closed:
++                # The release already ran (successfully or not).  Never start a
++                # second release; surface a previous failure instead of silently
++                # succeeding.
++                if self._release_error is not None:
++                    raise self._release_error
++                return
++            # Claim the release before awaiting so that concurrent callers
++            # cannot trigger a second release and a failed release is never
++            # retried.
++            self.closed = True
++            try:
++                # Shield the shared release so a cancelled waiter cannot cancel
++                # it; the release keeps running for the benefit of all callers.
++                await asyncio.shield(self.release())
++            except Exception as exc:
++                # Release failed: record it and propagate.  ``closed`` is already
++                # claimed, so the failure is never retried nor followed by a second
++                # release, and it is surfaced to all current and later callers.
++                self._release_error = exc
++                raise
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..45a62d5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,114 @@
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class RecordingBackend:
++    """Async release callback that can be held back until released."""
++
++    def __init__(self):
++        self.calls = 0
++        self.started = asyncio.Event()
++        self.gate = asyncio.Event()
++        self.done = asyncio.Event()
++        self.hold = False
++
++    async def release(self):
++        self.calls += 1
++        self.started.set()
++        if self.hold:
++            await self.gate.wait()
++        self.done.set()
++
++
++class FailingBackend:
++    """Async release callback that always fails."""
++
++    def __init__(self):
++        self.calls = 0
++
++    async def release(self):
++        self.calls += 1
++        raise RuntimeError("release failed")
++
++
++class ConcurrentCloseTests(unittest.IsolatedAsyncioTestCase):
++    async def test_close_is_idempotent_after_successful_release(self):
++        backend = RecordingBackend()
++        resource = Resource(backend.release)
++
++        await resource.close()
++        await resource.close()
++
++        self.assertEqual(backend.calls, 1)
++
++    async def test_concurrent_closes_release_backend_once(self):
++        backend = RecordingBackend()
++        resource = Resource(backend.release)
++
++        await asyncio.gather(resource.close(), resource.close(), resource.close())
++
++        self.assertEqual(backend.calls, 1)
++
++    async def test_concurrent_close_waits_for_the_same_release(self):
++        backend = RecordingBackend()
++        backend.hold = True
++        resource = Resource(backend.release)
++
++        tasks = [asyncio.create_task(resource.close()) for _ in range(2)]
++        self.assertTrue(await backend.started.wait())
++        backend.gate.set()
++        await asyncio.gather(*tasks)
++
++        self.assertEqual(backend.calls, 1)
++
++    async def test_cancelled_waiter_does_not_cancel_shared_release(self):
++        backend = RecordingBackend()
++        backend.hold = True
++        resource = Resource(backend.release)
++
++        closer = asyncio.create_task(resource.close())
++        self.assertTrue(await backend.started.wait())
++        closer.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await closer
++
++        # The shared release must still run to completion.
++        backend.gate.set()
++        await backend.done.wait()
++        self.assertEqual(backend.calls, 1)
++
++        # A later caller must not start a second release.
++        await resource.close()
++        self.assertEqual(backend.calls, 1)
++
++    async def test_release_failure_propagates_to_all_concurrent_callers(self):
++        backend = FailingBackend()
++        resource = Resource(backend.release)
++
++        results = await asyncio.gather(
++            resource.close(),
++            resource.close(),
++            return_exceptions=True,
++        )
++
++        self.assertEqual(backend.calls, 1)
++        self.assertEqual(len(results), 2)
++        self.assertTrue(all(isinstance(result, RuntimeError) for result in results))
++
++    async def test_release_failure_is_not_retried_and_propagates_to_later_callers(self):
++        backend = FailingBackend()
++        resource = Resource(backend.release)
++
++        with self.assertRaises(RuntimeError):
++            await resource.close()
++        self.assertEqual(backend.calls, 1)
++
++        with self.assertRaises(RuntimeError):
++            await resource.close()
++        self.assertEqual(backend.calls, 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

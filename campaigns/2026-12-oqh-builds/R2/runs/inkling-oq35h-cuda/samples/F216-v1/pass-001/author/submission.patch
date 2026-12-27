@@ -1,0 +1,172 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..3089f62 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,65 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++import struct
++
++
++def _wav_duration(path):
++    """Return the audio length of an uncompressed PCM WAV file, in seconds."""
++    with open(path, 'rb') as f:
++        header = f.read(12)
++        if len(header) < 12 or header[:4] != b'RIFF' or header[8:12] != b'WAVE':
++            raise ValueError('not a RIFF/WAVE file')
++
++        sample_rate = None
++        block_align = None
++        bits_per_sample = None
++        channels = None
++        data_size = None
++        data_start = None
++
++        while True:
++            chunk_header = f.read(8)
++            if len(chunk_header) < 8:
++                break
++            chunk_id = chunk_header[:4]
++            chunk_size = struct.unpack('<I', chunk_header[4:])[0]
++            if chunk_id == b'fmt ':
++                fmt_bytes = f.read(chunk_size)
++                if len(fmt_bytes) >= 16:
++                    (audio_format, channels, sample_rate, byte_rate,
++                     block_align, bits_per_sample) = struct.unpack(
++                            '<HHIIHH', fmt_bytes[:16])
++                if len(fmt_bytes) < chunk_size:
++                    f.seek(chunk_size - len(fmt_bytes), 1)
++            elif chunk_id == b'data':
++                data_size = chunk_size
++                data_start = f.tell()
++                break
++            else:
++                f.seek(chunk_size, 1)
++
++        if sample_rate is None or sample_rate <= 0:
++            raise ValueError('missing or invalid sample rate in WAV header')
++
++        if block_align is None or block_align <= 0:
++            bytes_per_sample = (bits_per_sample or 0) // 8
++            if not channels or bytes_per_sample <= 0:
++                raise ValueError('missing or invalid block alignment in WAV header')
++            block_align = channels * bytes_per_sample
++
++        if data_size is None:
++            data_size = 0
++            data_start = None
++
++        if data_start is not None:
++            f.seek(0, 2)
++            file_size = f.tell()
++            actual = min(data_size, max(0, file_size - data_start))
++        else:
++            actual = data_size
++
++        frames = actual // block_align
++        return frames / sample_rate
++
++
++def transcription(path, backend):
++    result = backend(path)
++    return {'text': result['text'], 'duration': _wav_duration(path)}
+diff --git a/tests/test_transcription.py b/tests/test_transcription.py
+new file mode 100644
+index 0000000..73269e1
+--- /dev/null
++++ b/tests/test_transcription.py
+@@ -0,0 +1,93 @@
++import os
++import struct
++import tempfile
++import unittest
++
++from solution import transcription
++
++
++def write_wav(path, sample_rate, channels, bits_per_sample, frames):
++    bytes_per_sample = bits_per_sample // 8
++    block_align = channels * bytes_per_sample
++    byte_rate = sample_rate * block_align
++    data = b'\x00' * (frames * block_align)
++    fmt = struct.pack('<HHIIHH', 1, channels, sample_rate, byte_rate,
++                      block_align, bits_per_sample)
++    riff_size = 4 + (8 + 16) + (8 + len(data))
++    with open(path, 'wb') as f:
++        f.write(b'RIFF')
++        f.write(struct.pack('<I', riff_size))
++        f.write(b'WAVE')
++        f.write(b'fmt ')
++        f.write(struct.pack('<I', 16))
++        f.write(fmt)
++        f.write(b'data')
++        f.write(struct.pack('<I', len(data)))
++        f.write(data)
++
++
++def backend_returning(text, total_time=0.0):
++    def backend(path):
++        return {'text': text, 'total_time': total_time}
++    return backend
++
++
++class TranscriptionTest(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp()
++
++    def wav(self, name, sample_rate, channels, bits_per_sample, frames):
++        path = os.path.join(self.tmpdir, name)
++        write_wav(path, sample_rate, channels, bits_per_sample, frames)
++        return path
++
++    def test_mono_16bit(self):
++        path = self.wav('mono16.wav', 8000, 1, 16, 800)
++        result = transcription(path, backend_returning('hello', 999.0))
++        self.assertEqual(result['text'], 'hello')
++        self.assertAlmostEqual(result['duration'], 0.1)
++
++    def test_stereo_24bit(self):
++        path = self.wav('stereo24.wav', 44100, 2, 24, 100)
++        result = transcription(path, backend_returning('stereo'))
++        self.assertAlmostEqual(result['duration'], 100 / 44100)
++
++    def test_8bit(self):
++        path = self.wav('eight.wav', 8000, 1, 8, 400)
++        result = transcription(path, backend_returning('eight'))
++        self.assertAlmostEqual(result['duration'], 0.05)
++
++    def test_32bit(self):
++        path = self.wav('thirtytwo.wav', 48000, 1, 32, 480)
++        result = transcription(path, backend_returning('thirtytwo'))
++        self.assertAlmostEqual(result['duration'], 0.01)
++
++    def test_multichannel_duration_not_doubled(self):
++        path = self.wav('stereo.wav', 1000, 2, 16, 500)
++        result = transcription(path, backend_returning('stereo'))
++        self.assertAlmostEqual(result['duration'], 0.5)
++
++    def test_zero_frame_wav_has_duration_zero(self):
++        path = self.wav('zero.wav', 8000, 1, 16, 0)
++        result = transcription(path, backend_returning('empty'))
++        self.assertEqual(result['duration'], 0.0)
++
++    def test_empty_text_preserved(self):
++        path = self.wav('empty.wav', 8000, 1, 16, 100)
++        result = transcription(path, backend_returning(''))
++        self.assertEqual(result['text'], '')
++        self.assertAlmostEqual(result['duration'], 0.0125)
++
++    def test_duration_comes_from_audio_not_backend(self):
++        path = self.wav('dur.wav', 1000, 1, 16, 250)
++        result = transcription(path, backend_returning('text', total_time=123.456))
++        self.assertAlmostEqual(result['duration'], 0.25)
++
++    def test_odd_frame_count(self):
++        path = self.wav('odd.wav', 44100, 1, 16, 1)
++        result = transcription(path, backend_returning('odd'))
++        self.assertAlmostEqual(result['duration'], 1 / 44100)
++
++
++if __name__ == '__main__':
++    unittest.main()

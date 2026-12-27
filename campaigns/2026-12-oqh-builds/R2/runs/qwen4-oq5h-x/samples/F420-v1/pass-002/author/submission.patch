@@ -1,0 +1,426 @@
+diff --git a/readall_regression_test.go b/readall_regression_test.go
+new file mode 100644
+index 0000000..180a265
+--- /dev/null
++++ b/readall_regression_test.go
+@@ -0,0 +1,371 @@
++package reader_test
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++
++	"fixture.local/reader"
++)
++
++var errBoom = errors.New("boom")
++
++// regressionPayload is longer than the implementation's internal buffer so
++// that multi-read accumulation is exercised.
++const regressionPayload = "the quick brown fox jumps over the lazy dog " +
++	"0123456789 abcdefghijklmnopqrstuvwxyz"
++
++// regressionShortPayload fits within a single Read call of any reasonable
++// buffer, so readers that report data together with EOF/an error in one call
++// deliver the whole payload.
++const regressionShortPayload = "0123456789abcdefghijklmn"
++
++// regressionChunkReader serves data in chunks of at most step bytes per Read
++// call. If finalReadWithEOF is set, the last data chunk is returned together
++// with io.EOF instead of on a following call.
++type regressionChunkReader struct {
++	data             []byte
++	pos              int
++	step             int
++	finalReadWithEOF bool
++}
++
++func (r *regressionChunkReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := r.step
++	if n > len(p) {
++		n = len(p)
++	}
++	if r.pos+n > len(r.data) {
++		n = len(r.data) - r.pos
++	}
++	copy(p, r.data[r.pos:r.pos+n])
++	r.pos += n
++	if r.finalReadWithEOF && r.pos >= len(r.data) {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++// regressionEOFWithDataReader returns every remaining byte together with
++// io.EOF in the same Read call, as allowed by the io.Reader contract.
++type regressionEOFWithDataReader struct {
++	data []byte
++	pos  int
++}
++
++func (r *regressionEOFWithDataReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data[r.pos:])
++	r.pos += n
++	return n, io.EOF
++}
++
++// regressionDataWithErrorReader returns data together with a non-EOF error in
++// the same Read call. With empty data it reports (0, err).
++type regressionDataWithErrorReader struct {
++	data []byte
++	err  error
++}
++
++func (r *regressionDataWithErrorReader) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, r.err
++	}
++	n := len(r.data)
++	if n > len(p) {
++		n = len(p)
++	}
++	copy(p, r.data[:n])
++	r.data = r.data[n:]
++	return n, r.err
++}
++
++// regressionChunkErrorReader serves data in chunks of at most step bytes with
++// a nil error, then reports (0, err) once the data is exhausted. If
++// errWithFinalChunk is set, the chunk that completes the data is returned
++// together with err instead.
++type regressionChunkErrorReader struct {
++	data              []byte
++	pos               int
++	step              int
++	err               error
++	errWithFinalChunk bool
++}
++
++func (r *regressionChunkErrorReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, r.err
++	}
++	n := r.step
++	if n > len(p) {
++		n = len(p)
++	}
++	if r.pos+n > len(r.data) {
++		n = len(r.data) - r.pos
++	}
++	copy(p, r.data[r.pos:r.pos+n])
++	r.pos += n
++	if r.errWithFinalChunk && r.pos >= len(r.data) {
++		return n, r.err
++	}
++	return n, nil
++}
++
++// regressionZeroNilReader reports (0, nil) zeroLeft times before delegating
++// to inner, exercising occasional no-progress reads.
++type regressionZeroNilReader struct {
++	inner    io.Reader
++	zeroLeft int
++}
++
++func (r *regressionZeroNilReader) Read(p []byte) (int, error) {
++	if r.zeroLeft > 0 {
++		r.zeroLeft--
++		return 0, nil
++	}
++	return r.inner.Read(p)
++}
++
++// regressionZeroEveryOtherReader alternates (0, nil) no-progress reads with
++// reads from inner.
++type regressionZeroEveryOtherReader struct {
++	inner io.Reader
++	calls int
++}
++
++func (r *regressionZeroEveryOtherReader) Read(p []byte) (int, error) {
++	r.calls++
++	if r.calls%2 == 1 {
++		return 0, nil
++	}
++	return r.inner.Read(p)
++}
++
++// regressionWrappedEOFReader returns data together with an error that wraps
++// io.EOF.
++type regressionWrappedEOFReader struct {
++	data []byte
++	pos  int
++}
++
++func (r *regressionWrappedEOFReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data[r.pos:])
++	r.pos += n
++	return n, fmt.Errorf("wrapped: %w", io.EOF)
++}
++
++func TestReadAllRegressionEmpty(t *testing.T) {
++	got, err := reader.ReadAll(strings.NewReader(""))
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll(_) = %q, want empty", got)
++	}
++}
++
++func TestReadAllRegressionStandardReaders(t *testing.T) {
++	cases := []struct {
++		name string
++		r    io.Reader
++	}{
++		{"strings.Reader", strings.NewReader(regressionPayload)},
++		{"bytes.Reader", bytes.NewReader([]byte(regressionPayload))},
++		{"bytes.Buffer", bytes.NewBufferString(regressionPayload)},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got, err := reader.ReadAll(tc.r)
++			if err != nil {
++				t.Fatalf("ReadAll(_) = unexpected error %v", err)
++			}
++			if string(got) != regressionPayload {
++				t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++			}
++		})
++	}
++}
++
++func TestReadAllRegressionShortReads(t *testing.T) {
++	got, err := reader.ReadAll(&regressionChunkReader{
++		data: []byte(regressionPayload),
++		step: 1,
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++func TestReadAllRegressionShortReadsWithFinalEOF(t *testing.T) {
++	got, err := reader.ReadAll(&regressionChunkReader{
++		data:             []byte(regressionPayload),
++		step:             7,
++		finalReadWithEOF: true,
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++func TestReadAllRegressionZeroNilBeforeData(t *testing.T) {
++	got, err := reader.ReadAll(&regressionZeroNilReader{
++		inner:    bytes.NewReader([]byte(regressionPayload)),
++		zeroLeft: 3,
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++func TestReadAllRegressionInterleavedZeroNil(t *testing.T) {
++	got, err := reader.ReadAll(&regressionZeroEveryOtherReader{
++		inner: &regressionChunkReader{data: []byte(regressionPayload), step: 5},
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++func TestReadAllRegressionZeroNilThenEOF(t *testing.T) {
++	got, err := reader.ReadAll(&regressionZeroNilReader{
++		inner:    strings.NewReader(""),
++		zeroLeft: 2,
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll(_) = %q, want empty", got)
++	}
++}
++
++// TestReadAllRegressionDataWithEOF is the core regression: a Read that
++// returns n > 0 together with io.EOF must still yield those bytes and a nil
++// error. The old implementation discarded them.
++func TestReadAllRegressionDataWithEOF(t *testing.T) {
++	got, err := reader.ReadAll(&regressionEOFWithDataReader{
++		data: []byte(regressionShortPayload),
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionShortPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionShortPayload)
++	}
++}
++
++// TestReadAllRegressionDataWithError is the core regression for non-EOF
++// errors: bytes returned together with an error must be preserved and the
++// same error returned.
++func TestReadAllRegressionDataWithError(t *testing.T) {
++	got, err := reader.ReadAll(&regressionDataWithErrorReader{
++		data: []byte(regressionShortPayload),
++		err:  errBoom,
++	})
++	if !errors.Is(err, errBoom) {
++		t.Fatalf("ReadAll(_) error = %v, want %v", err, errBoom)
++	}
++	if string(got) != regressionShortPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionShortPayload)
++	}
++}
++
++func TestReadAllRegressionErrorAfterAllData(t *testing.T) {
++	got, err := reader.ReadAll(&regressionChunkErrorReader{
++		data: []byte(regressionPayload),
++		step: 7,
++		err:  errBoom,
++	})
++	if !errors.Is(err, errBoom) {
++		t.Fatalf("ReadAll(_) error = %v, want %v", err, errBoom)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++// TestReadAllRegressionErrorWithFinalChunk covers a reader whose last data
++// chunk arrives together with the error: all bytes plus that error.
++func TestReadAllRegressionErrorWithFinalChunk(t *testing.T) {
++	got, err := reader.ReadAll(&regressionChunkErrorReader{
++		data:              []byte(regressionPayload),
++		step:              7,
++		err:               errBoom,
++		errWithFinalChunk: true,
++	})
++	if !errors.Is(err, errBoom) {
++		t.Fatalf("ReadAll(_) error = %v, want %v", err, errBoom)
++	}
++	if string(got) != regressionPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionPayload)
++	}
++}
++
++func TestReadAllRegressionZeroDataWithError(t *testing.T) {
++	got, err := reader.ReadAll(&regressionDataWithErrorReader{err: errBoom})
++	if !errors.Is(err, errBoom) {
++		t.Fatalf("ReadAll(_) error = %v, want %v", err, errBoom)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll(_) = %q, want empty", got)
++	}
++}
++
++func TestReadAllRegressionZeroNilThenError(t *testing.T) {
++	got, err := reader.ReadAll(&regressionZeroNilReader{
++		inner:    &regressionDataWithErrorReader{err: errBoom},
++		zeroLeft: 2,
++	})
++	if !errors.Is(err, errBoom) {
++		t.Fatalf("ReadAll(_) error = %v, want %v", err, errBoom)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll(_) = %q, want empty", got)
++	}
++}
++
++func TestReadAllRegressionWrappedEOF(t *testing.T) {
++	got, err := reader.ReadAll(&regressionWrappedEOFReader{
++		data: []byte(regressionShortPayload),
++	})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if string(got) != regressionShortPayload {
++		t.Fatalf("ReadAll(_) = %q, want %q", got, regressionShortPayload)
++	}
++}
++
++func TestReadAllRegressionLargerThanBuffer(t *testing.T) {
++	data := bytes.Repeat([]byte("0123456789abcdef"), 100) // 1600 bytes
++	got, err := reader.ReadAll(&regressionChunkReader{data: data, step: 64})
++	if err != nil {
++		t.Fatalf("ReadAll(_) = unexpected error %v", err)
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatalf("ReadAll(_) returned %d bytes, want %d", len(got), len(data))
++	}
++}
+diff --git a/solution.go b/solution.go
+index bcc4630..136d56f 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,33 @@
++// Package reader provides a ReadAll helper that tolerates readers which
++// return data together with an error from a single Read call.
+ package reader
+-import "io"
++
++import (
++	"errors"
++	"io"
++)
++
++// ReadAll reads from r until an error or EOF and returns the data it read.
++//
++// Per the io.Reader contract, a Read call may return both n > 0 and a
++// non-nil error; any bytes returned alongside an error are preserved.
++// io.EOF (or an error wrapping it) ends the read successfully and yields a
++// nil error. Any other error is returned together with the data read so
++// far. Short reads and occasional (0, nil) reads are handled without
++// assuming progress.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if errors.Is(err, io.EOF) {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }

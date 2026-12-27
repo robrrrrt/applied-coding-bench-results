@@ -1,0 +1,220 @@
+diff --git a/solution.py b/solution.py
+index a781184..898d4c0 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,53 @@
++"""Batch generation throughput measurement.
++
++``generation_rate`` reports generation tokens/second for a batch whose
++requests may have been admitted by the scheduler in waves.  Each request
++carries a sorted cumulative ``(time, count)`` timeline plus its ``first``
++(first-token) and ``end`` (completion) times, all on one monotonic clock.
++
++The measured window is ``[max(first), max(end)]``.  Only increments
++strictly after the window start count -- a token landing exactly on the
++window start belongs to prefill -- so requests that finished in an earlier
++wave contribute nothing and the reported rate is not inflated.  Inputs are
++never mutated.
++"""
++
++from bisect import bisect_right
++
++
++def _count_at_or_before(timeline, times, t):
++    """Cumulative token count at time ``t``.
++
++    ``timeline`` is a sorted list of ``(time, count)`` pairs and ``times``
++    the matching list of timestamps.  Returns the count of the last entry
++    with ``time <= t``, or 0 when every entry is later than ``t``.
++    """
++    i = bisect_right(times, t)
++    return timeline[i - 1][1] if i else 0
++
++
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Generation tokens/second for ``requests`` (see module docstring).
++
++    ``requests`` is a sequence of dicts with ``first``, ``end`` and
++    ``timeline`` keys.  Returns 0.0 for an empty batch or a zero-duration
++    window.  The inputs are not modified.
++    """
++    if not requests:
++        return 0.0
++    reqs = list(requests)
++    start = max(r['first'] for r in reqs)
++    end = max(r['end'] for r in reqs)
++    if end <= start:
++        return 0.0
++    total = 0
++    for r in reqs:
++        timeline = r['timeline']
++        if not timeline:
++            continue
++        times = [entry[0] for entry in timeline]
++        # Increments inside the window (start, end]; the token exactly at
++        # the window start is prefill, so it stays in the subtracted part.
++        total += (_count_at_or_before(timeline, times, end)
++                  - _count_at_or_before(timeline, times, start))
++    return total / (end - start)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..698aae9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,151 @@
++"""Regression tests for ``generation_rate`` (batch throughput).
++
++Run with::
++
++    python3 -m unittest test_solution -v
++"""
++
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++class GenerationRateTests(unittest.TestCase):
++    # --- degenerate batches ------------------------------------------------
++
++    def test_empty_batch_returns_zero(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_zero_duration_window_returns_zero(self):
++        # A single request whose first token is also its completion.
++        reqs = [{'first': 5.0, 'end': 5.0, 'timeline': [(5.0, 1)]}]
++        self.assertEqual(generation_rate(reqs), 0.0)
++
++    def test_zero_duration_window_all_requests_at_same_instant(self):
++        reqs = [
++            {'first': 2.0, 'end': 2.0, 'timeline': [(2.0, 1)]},
++            {'first': 2.0, 'end': 2.0, 'timeline': [(2.0, 1)]},
++        ]
++        # The old implementation divided by ~1e-9 here instead of 0.
++        self.assertEqual(generation_rate(reqs), 0.0)
++
++    # --- window definition -------------------------------------------------
++
++    def test_window_starts_at_latest_first_token(self):
++        # The long request that started early must not stretch the window:
++        # start = 50 (latest first), end = 100 (latest end).
++        reqs = [
++            {'first': 0.0, 'end': 100.0,
++             'timeline': [(0.0, 1), (100.0, 101)]},
++            {'first': 50.0, 'end': 60.0,
++             'timeline': [(50.0, 1), (60.0, 11)]},
++        ]
++        # req0: count(100) - count(50) = 101 - 1 = 100
++        # req1: count(100) - count(50) = 11 - 1 = 10
++        # 110 tokens over 50 s.
++        self.assertEqual(generation_rate(reqs), 2.2)
++
++    def test_token_exactly_at_window_start_is_prefill(self):
++        # The window starts at the latest first-token time (t=4); the token
++        # landing exactly at t=4 belongs to prefill and must not count.
++        reqs = [{'first': 4.0, 'end': 8.0, 'timeline': [(4.0, 1), (8.0, 4)]}]
++        # 4 - 1 = 3 tokens over 4 s.
++        self.assertEqual(generation_rate(reqs), 0.75)
++
++    def test_token_exactly_at_window_end_is_counted(self):
++        # Only the start boundary is prefill; the completion-time token is
++        # inside (start, end].
++        reqs = [{'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 2)]}]
++        self.assertEqual(generation_rate(reqs), 0.1)
++
++    def test_request_ending_exactly_at_window_start_contributes_zero(self):
++        reqs = [
++            {'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 5)]},
++            {'first': 10.0, 'end': 20.0, 'timeline': [(10.0, 1), (20.0, 4)]},
++        ]
++        # start = 10: req0 is done and its last token sits exactly on the
++        # window start (prefill side); req1 contributes 4 - 1 = 3 over 10 s.
++        self.assertEqual(generation_rate(reqs), 0.3)
++
++    # --- wave admission (the inflation bug) --------------------------------
++
++    def test_earlier_wave_contributes_zero(self):
++        # Regression: the scheduler admits the batch in two waves.  Wave 1
++        # finished before the window opened; the old implementation summed
++        # every request's final count and reported an inflated 12/5 = 2.4.
++        wave1 = {'first': 0.0, 'end': 5.0,
++                 'timeline': [(0.0, 1), (1.0, 2), (2.0, 3), (3.0, 4),
++                              (4.0, 5), (5.0, 6)]}
++        wave2 = {'first': 10.0, 'end': 15.0,
++                 'timeline': [(10.0, 1), (11.0, 2), (12.0, 3), (13.0, 4),
++                              (14.0, 5), (15.0, 6)]}
++        # Window [10, 15]: wave1 contributes 0; wave2 contributes 6 - 1 = 5
++        # (its token at t=10 is the window-start boundary -> prefill).
++        rate = generation_rate([wave1, wave2])
++        self.assertEqual(rate, 1.0)
++        self.assertLess(rate, 2.4)  # the inflated value the bug produced
++
++    def test_request_spanning_window_start_counts_only_later_increments(self):
++        # This request started before the window but is still generating;
++        # only increments after the window start count.
++        reqs = [
++            {'first': 0.0, 'end': 20.0,
++             'timeline': [(0.0, 1), (10.0, 4), (20.0, 9)]},
++            {'first': 10.0, 'end': 20.0, 'timeline': [(10.0, 1), (20.0, 5)]},
++        ]
++        # start = 10, end = 20.
++        # req0: 9 - 4 = 5; req1: 5 - 1 = 4 -> 9 tokens over 10 s.
++        self.assertEqual(generation_rate(reqs), 0.9)
++
++    # --- per-request edge cases ---------------------------------------------
++
++    def test_request_with_empty_timeline_contributes_nothing(self):
++        reqs = [
++            {'first': 0.0, 'end': 10.0, 'timeline': []},
++            {'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 6)]},
++        ]
++        # 6 - 1 = 5 counted tokens over 10 s (the t=0 token is prefill).
++        self.assertEqual(generation_rate(reqs), 0.5)
++
++    def test_request_with_no_snapshot_at_or_before_window_start(self):
++        reqs = [
++            {'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 2)]},
++            {'first': 8.0, 'end': 20.0, 'timeline': [(12.0, 4), (20.0, 9)]},
++        ]
++        # start = 8, end = 20.  req1 has no snapshot at or before t=8, so
++        # its baseline is 0 and all 9 of its tokens count.
++        # req0: 2 - 1 = 1.  Total 10 over 12 s.
++        self.assertAlmostEqual(generation_rate(reqs), 10.0 / 12.0)
++
++    def test_single_request_counts_tokens_after_first(self):
++        req = [{'first': 0.0, 'end': 10.0,
++                'timeline': [(0.0, 1), (1.0, 2), (5.0, 6), (10.0, 11)]}]
++        # 11 - 1 = 10 tokens over 10 s.
++        self.assertEqual(generation_rate(req), 1.0)
++
++    def test_integer_clock(self):
++        reqs = [{'first': 0, 'end': 4, 'timeline': [(0, 1), (2, 3), (4, 5)]}]
++        # 5 - 1 = 4 tokens over 4 s.
++        self.assertEqual(generation_rate(reqs), 1.0)
++
++    # --- contract ------------------------------------------------------------
++
++    def test_inputs_are_not_mutated(self):
++        reqs = [
++            {'first': 0.0, 'end': 5.0, 'timeline': [(0.0, 1), (5.0, 3)]},
++            {'first': 2.0, 'end': 9.0,
++             'timeline': [(2.0, 1), (6.0, 4), (9.0, 7)]},
++        ]
++        before = copy.deepcopy(reqs)
++        generation_rate(reqs)
++        self.assertEqual(reqs, before)
++
++    def test_returns_float(self):
++        reqs = [{'first': 0.0, 'end': 10.0, 'timeline': [(0.0, 1), (10.0, 6)]}]
++        self.assertIsInstance(generation_rate(reqs), float)
++        self.assertIsInstance(generation_rate([]), float)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

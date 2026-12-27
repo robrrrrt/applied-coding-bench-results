@@ -1,0 +1,186 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..e569efa 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,41 @@
+-import asyncio,os,uuid
++import asyncio
++import os
++import uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self._latest = {}  # key -> generation of the most recent submission
++
++    def submit(self, key, data, gate):
++        generation = self._latest.get(key, 0) + 1
++        self._latest[key] = generation
++
+         async def write():
+             await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
++            tmp = self.root / (key + '.' + uuid.uuid4().hex + '.tmp')
++            try:
++                tmp.write_bytes(data)
++                # Submission order, not completion order, defines the current
++                # value: a superseded write must not publish. The check and the
++                # replace happen with no awaits in between, so no other task can
++                # interleave here.
++                if self._latest.get(key) == generation:
++                    os.replace(tmp, self.root / key)
++                else:
++                    tmp.unlink(missing_ok=True)
++            except Exception:
++                try:
++                    tmp.unlink(missing_ok=True)
++                except Exception:
++                    pass
++                raise
++
+         return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
++
++    def read(self, key):
++        p = self.root / key
+         return p.read_bytes() if p.exists() else None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..23f9b3e
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,127 @@
++import asyncio
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++        self.store = DiskStore(self.root)
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def _tmp_files(self):
++        return [p for p in self.root.iterdir() if p.suffix == '.tmp']
++
++    async def test_write_and_read(self):
++        gate = asyncio.Event()
++        task = self.store.submit('key', b'data', gate)
++        gate.set()
++        await task
++        self.assertEqual(self.store.read('key'), b'data')
++
++    async def test_gate_blocks_disk_work(self):
++        gate = asyncio.Event()
++        task = self.store.submit('key', b'data', gate)
++        await asyncio.sleep(0.05)
++        self.assertIsNone(self.store.read('key'))
++        self.assertFalse((self.root / 'key').exists())
++        gate.set()
++        await task
++        self.assertEqual(self.store.read('key'), b'data')
++
++    async def test_superseded_older_write_does_not_publish(self):
++        gate_a = asyncio.Event()
++        gate_b = asyncio.Event()
++        task_a = self.store.submit('key', b'old', gate_a)
++        task_b = self.store.submit('key', b'new', gate_b)
++
++        # Newer submission completes first; older completes last.
++        gate_b.set()
++        await task_b
++        gate_a.set()
++        await task_a
++
++        self.assertEqual(self.store.read('key'), b'new')
++
++    async def test_superseded_older_write_does_not_publish_reverse_order(self):
++        gate_a = asyncio.Event()
++        gate_b = asyncio.Event()
++        task_a = self.store.submit('key', b'old', gate_a)
++        task_b = self.store.submit('key', b'new', gate_b)
++
++        gate_a.set()
++        await task_a
++        gate_b.set()
++        await task_b
++
++        self.assertEqual(self.store.read('key'), b'new')
++
++    async def test_superseded_write_removes_temp_file(self):
++        gate_a = asyncio.Event()
++        gate_b = asyncio.Event()
++        task_a = self.store.submit('key', b'old', gate_a)
++        task_b = self.store.submit('key', b'new', gate_b)
++
++        gate_b.set()
++        await task_b
++        gate_a.set()
++        await task_a
++
++        self.assertEqual(self._tmp_files(), [])
++
++    async def test_successful_write_removes_temp_file(self):
++        gate = asyncio.Event()
++        task = self.store.submit('key', b'data', gate)
++        gate.set()
++        await task
++        self.assertEqual(self._tmp_files(), [])
++
++    async def test_three_way_supersede_chain(self):
++        gates = [asyncio.Event() for _ in range(3)]
++        tasks = [
++            self.store.submit('key', b'v1', gates[0]),
++            self.store.submit('key', b'v2', gates[1]),
++            self.store.submit('key', b'v3', gates[2]),
++        ]
++        for g in gates:
++            g.set()
++        for t in tasks:
++            await t
++        self.assertEqual(self.store.read('key'), b'v3')
++
++    async def test_keys_are_independent(self):
++        gate_a = asyncio.Event()
++        gate_b = asyncio.Event()
++        task_a = self.store.submit('a', b'A', gate_a)
++        task_b = self.store.submit('b', b'B', gate_b)
++
++        gate_b.set()
++        await task_b
++
++        self.assertIsNone(self.store.read('a'))
++        self.assertEqual(self.store.read('b'), b'B')
++
++        gate_a.set()
++        await task_a
++        self.assertEqual(self.store.read('a'), b'A')
++        self.assertEqual(self.store.read('b'), b'B')
++
++    async def test_read_unknown_key_returns_none(self):
++        self.assertIsNone(self.store.read('nonexistent'))
++
++    async def test_submit_returns_task(self):
++        gate = asyncio.Event()
++        task = self.store.submit('key', b'data', gate)
++        self.assertIsInstance(task, asyncio.Task)
++        gate.set()
++        await task
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,181 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..d09fcdd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,63 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++import struct
++
++
++def _wav_duration(path):
++    """Return the audio length in seconds of an uncompressed PCM WAV file."""
++    with open(path, 'rb') as f:
++        riff = f.read(12)
++        if len(riff) < 12 or riff[0:4] != b'RIFF' or riff[8:12] != b'WAVE':
++            raise ValueError('not a RIFF/WAVE file')
++
++        sample_rate = None
++        block_align = None
++        data_size = None
++
++        while True:
++            header = f.read(8)
++            if len(header) < 8:
++                break
++            chunk_id = header[0:4]
++            (chunk_size,) = struct.unpack('<I', header[4:8])
++            if chunk_id == b'fmt ':
++                fmt_data = f.read(chunk_size)
++                if len(fmt_data) >= 16:
++                    (_audio_format, num_channels, sample_rate, _byte_rate,
++                     block_align, bits_per_sample) = struct.unpack(
++                         '<HHIIHH', fmt_data[:16])
++                    if block_align == 0:
++                        block_align = num_channels * (bits_per_sample // 8)
++                else:
++                    raise ValueError('fmt chunk too short')
++                if chunk_size & 1:
++                    f.seek(1, 1)
++            elif chunk_id == b'data':
++                # Skip the data itself (we only need its size), but count
++                # only the bytes actually present so a truncated file does
++                # not overcount frames.
++                remaining = chunk_size
++                actual = 0
++                while remaining > 0:
++                    chunk = f.read(min(remaining, 1 << 20))
++                    if not chunk:
++                        break
++                    actual += len(chunk)
++                    remaining -= len(chunk)
++                data_size = actual
++                if chunk_size & 1:
++                    f.seek(1, 1)
++            else:
++                # Skip unknown chunks, honouring the even-byte padding rule.
++                f.seek(chunk_size + (chunk_size & 1), 1)
++
++        if sample_rate is None or block_align is None or block_align <= 0:
++            raise ValueError('missing or invalid fmt chunk')
++        if data_size is None:
++            raise ValueError('missing data chunk')
++
++        frames = data_size // block_align
++        return frames / float(sample_rate)
++
++
++def transcription(path, backend):
++    result = backend(path)
++    return {'text': result['text'], 'duration': _wav_duration(path)}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..6eab75c
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,104 @@
++import os
++import struct
++import tempfile
++import unittest
++
++from solution import transcription
++
++
++def build_wav(path, sample_rate=8000, channels=1, bits=16, frames=100,
++              extra_chunks=None):
++    """Write an uncompressed PCM WAV file."""
++    block_align = channels * (bits // 8)
++    byte_rate = sample_rate * block_align
++    fmt = struct.pack('<HHIIHH', 1, channels, sample_rate, byte_rate,
++                      block_align, bits)
++    data = b'\x00' * (frames * block_align)
++
++    chunks = b'fmt ' + struct.pack('<I', len(fmt)) + fmt
++    for chunk_id, chunk_data in (extra_chunks or []):
++        chunks += chunk_id + struct.pack('<I', len(chunk_data)) + chunk_data
++        if len(chunk_data) % 2:
++            chunks += b'\x00'
++    chunks += b'data' + struct.pack('<I', len(data)) + data
++
++    with open(path, 'wb') as f:
++        f.write(b'RIFF' + struct.pack('<I', 4 + len(chunks)) + b'WAVE')
++        f.write(chunks)
++
++
++class TranscriptionTest(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp()
++
++    def tearDown(self):
++        import shutil
++        shutil.rmtree(self.tmpdir, ignore_errors=True)
++
++    def wav_path(self, name='test.wav', **kwargs):
++        path = os.path.join(self.tmpdir, name)
++        build_wav(path, **kwargs)
++        return path
++
++    def backend(self, text, total_time=999.0):
++        def _backend(path):
++            return {'text': text, 'total_time': total_time}
++        return _backend
++
++    def test_duration_is_audio_length_not_backend_total_time(self):
++        path = self.wav_path(sample_rate=8000, channels=1, bits=16, frames=160)
++        result = transcription(path, self.backend('hello', total_time=999.0))
++        self.assertEqual(result['text'], 'hello')
++        self.assertAlmostEqual(result['duration'], 160 / 8000.0)
++
++    def test_empty_text_preserved(self):
++        path = self.wav_path(sample_rate=8000, channels=1, bits=16, frames=80)
++        result = transcription(path, self.backend(''))
++        self.assertEqual(result['text'], '')
++        self.assertAlmostEqual(result['duration'], 0.01)
++
++    def test_zero_frame_wav_has_zero_duration(self):
++        path = self.wav_path(sample_rate=44100, channels=2, bits=16, frames=0)
++        result = transcription(path, self.backend('x'))
++        self.assertEqual(result['duration'], 0.0)
++
++    def test_multichannel_duration_uses_frame_count(self):
++        # 2 channels must not double the duration: 100 frames @ 1000 Hz = 0.1 s
++        path = self.wav_path(sample_rate=1000, channels=2, bits=16, frames=100)
++        result = transcription(path, self.backend('x'))
++        self.assertAlmostEqual(result['duration'], 0.1)
++
++    def test_arbitrary_sample_rates(self):
++        for rate in (1, 8000, 44100, 48000, 96000, 192000):
++            path = self.wav_path(sample_rate=rate, channels=1, bits=16,
++                                 frames=rate)
++            result = transcription(path, self.backend('x'))
++            self.assertAlmostEqual(result['duration'], 1.0)
++
++    def test_arbitrary_sample_widths(self):
++        for bits in (8, 16, 24, 32):
++            path = self.wav_path(sample_rate=1000, channels=1, bits=bits,
++                                 frames=100)
++            result = transcription(path, self.backend('x'))
++            self.assertAlmostEqual(result['duration'], 0.1)
++
++    def test_multichannel_with_24_bit(self):
++        path = self.wav_path(sample_rate=44100, channels=2, bits=24, frames=441)
++        result = transcription(path, self.backend('x'))
++        self.assertAlmostEqual(result['duration'], 0.01)
++
++    def test_extra_chunks_are_skipped(self):
++        extra = [(b'LIST', b'INFO' + b'\x00' * 4), (b'JUNK', b'\x01\x02\x03')]
++        path = self.wav_path(sample_rate=8000, channels=1, bits=16, frames=80,
++                             extra_chunks=extra)
++        result = transcription(path, self.backend('x'))
++        self.assertAlmostEqual(result['duration'], 0.01)
++
++    def test_multiple_frames_per_byte_width_combinations(self):
++        path = self.wav_path(sample_rate=16000, channels=4, bits=8, frames=320)
++        result = transcription(path, self.backend('x'))
++        self.assertAlmostEqual(result['duration'], 0.02)
++
++
++if __name__ == '__main__':
++    unittest.main()

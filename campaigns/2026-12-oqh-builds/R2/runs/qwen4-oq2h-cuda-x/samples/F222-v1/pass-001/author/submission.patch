@@ -1,0 +1,405 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..be13e86 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,122 @@
++"""Validate staged CPython extension artifacts against build/donor descriptors.
++
++The staged directory must contain interpreter-specific ``_ext*.so`` files whose
++names are exactly ``_ext`` plus the donor's ``extension_suffix``.  Stale or
++mismatched extension files cause rejection even when a matching file is also
++present.  Unrelated files are ignored.  This fixture records metadata only; it
++does not claim to load a foreign ABI.
++"""
++
++from collections.abc import Mapping
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++DESCRIPTOR_FIELDS = ("implementation", "cache_tag", "version", "extension_suffix")
++
++
++def _require_present_nonempty(label, descriptor, field):
++    """A field must exist in the descriptor and hold a nonempty value."""
++    if field not in descriptor:
++        raise ValueError(f"{label} descriptor is missing required field {field!r}")
++    value = descriptor[field]
++    if value is None:
++        raise ValueError(f"{label} descriptor field {field!r} must not be None")
++    if isinstance(value, (str, bytes, list, tuple, dict, set, frozenset)) and len(value) == 0:
++        raise ValueError(f"{label} descriptor field {field!r} must be nonempty")
++
++
++def _require_cpython(label, descriptor):
++    """The descriptor must target CPython (case-insensitive)."""
++    implementation = descriptor["implementation"]
++    if not isinstance(implementation, str) or implementation.strip().lower() != "cpython":
++        raise ValueError(f"{label} descriptor must target CPython, got {implementation!r}")
++
++
++def _require_two_integer_components(label, version):
++    """Version must consist of exactly two integer components.
++
++    Accepts either a ``"major.minor"`` string whose parts are both digits, or a
++    two-element sequence of integers.
++    """
++    if isinstance(version, str):
++        parts = version.split(".")
++        if len(parts) != 2 or not all(part.isdigit() for part in parts):
++            raise ValueError(
++                f"{label} descriptor version must have exactly two integer "
++                f"components, got {version!r}"
++            )
++        return
++    if isinstance(version, (tuple, list)):
++        if len(version) != 2 or any(
++            isinstance(component, bool) or not isinstance(component, int)
++            for component in version
++        ):
++            raise ValueError(
++                f"{label} descriptor version must have exactly two integer "
++                f"components, got {version!r}"
++            )
++        return
++    raise ValueError(
++        f"{label} descriptor version must be a string or a pair of integers, "
++        f"got {version!r}"
++    )
++
++
++def _check_descriptor(label, descriptor):
++    """Validate one descriptor: mapping, fields present/nonempty, CPython, version."""
++    if not isinstance(descriptor, Mapping):
++        raise ValueError(
++            f"{label} descriptor must be a mapping, got {type(descriptor).__name__}"
++        )
++    for field in DESCRIPTOR_FIELDS:
++        _require_present_nonempty(label, descriptor, field)
++    _require_cpython(label, descriptor)
++    _require_two_integer_components(label, descriptor["version"])
++    suffix = descriptor["extension_suffix"]
++    if not isinstance(suffix, str):
++        raise ValueError(
++            f"{label} descriptor extension_suffix must be a string, got {suffix!r}"
++        )
++
++
++def validate(build, donor, directory):
++    """Validate staged extension artifacts.
++
++    Returns ``None`` when the build and donor descriptors exactly match on
++    ``implementation``, ``cache_tag``, ``version`` (two integer components) and
++    ``extension_suffix``, both target CPython, all fields are present/nonempty,
++    and the staged directory exists and contains only correctly-named
++    ``_ext*.so`` extensions (searched recursively).  Raises ``ValueError``
++    otherwise.
++    """
++    _check_descriptor("build", build)
++    _check_descriptor("donor", donor)
++
++    for field in DESCRIPTOR_FIELDS:
++        if build[field] != donor[field]:
++            raise ValueError(
++                f"{field} mismatch: build={build[field]!r}, donor={donor[field]!r}"
++            )
++
++    try:
++        staged = Path(directory)
++    except TypeError:
++        raise ValueError(
++            f"directory must be a path-like object, got {directory!r}"
++        ) from None
++
++    if not staged.is_dir():
++        raise ValueError(f"staged directory does not exist: {directory!r}")
++
++    expected_name = "_ext" + donor["extension_suffix"]
++    candidates = list(staged.rglob("_ext*.so"))
++    if not candidates:
++        raise ValueError(
++            f"staged directory contains no _ext*.so extensions: {directory!r}"
++        )
++    for candidate in candidates:
++        if candidate.name != expected_name:
++            raise ValueError(
++                f"stale/mismatched extension {candidate.name!r}; "
++                f"expected {expected_name!r}"
++            )
++    return None
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ae09c86
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,267 @@
++"""Regression tests for solution.validate (Python extension ABI fixture).
++
++Run with:  python3 -m unittest test_solution -v
++"""
++
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import validate
++
++
++def descriptor(
++    implementation="CPython",
++    cache_tag="cpython-312",
++    version="3.12",
++    extension_suffix=".so",
++):
++    return {
++        "implementation": implementation,
++        "cache_tag": cache_tag,
++        "version": version,
++        "extension_suffix": extension_suffix,
++    }
++
++
++class TempDirCase(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++
++    def touch(self, relative):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(b"\x00")
++        return path
++
++
++class TestSuccess(TempDirCase):
++    def test_returns_none_on_valid_input(self):
++        self.touch("_ext.so")
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++    def test_accepts_path_object_directory(self):
++        self.touch("_ext.so")
++        self.assertIsNone(validate(descriptor(), descriptor(), self.root))
++
++    def test_finds_extension_recursively(self):
++        self.touch("pkg/sub/_ext.so")
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++    def test_multiple_matching_extensions_ok(self):
++        self.touch("_ext.so")
++        self.touch("a/_ext.so")
++        self.touch("a/b/_ext.so")
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++    def test_unrelated_files_are_ignored(self):
++        self.touch("_ext.so")
++        self.touch("readme.txt")
++        self.touch("notes.md")
++        self.touch("other.so")
++        self.touch("_ext.py")
++        self.touch("_ext.so.bak")
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++    def test_custom_interpreter_specific_suffix(self):
++        suffix = ".cpython-312-x86_64-linux-gnu.so"
++        self.touch("_ext" + suffix)
++        self.assertIsNone(
++            validate(
++                descriptor(extension_suffix=suffix),
++                descriptor(extension_suffix=suffix),
++                str(self.root),
++            )
++        )
++
++    def test_lowercase_cpython_implementation_accepted(self):
++        desc = descriptor(implementation="cpython")
++        self.touch("_ext.so")
++        self.assertIsNone(validate(desc, desc, str(self.root)))
++
++    def test_version_as_integer_pair(self):
++        desc = descriptor(version=(3, 12))
++        self.touch("_ext.so")
++        self.assertIsNone(validate(desc, desc, str(self.root)))
++
++    def test_version_as_list_of_integers(self):
++        desc = descriptor(version=[3, 12])
++        self.touch("_ext.so")
++        self.assertIsNone(validate(desc, desc, str(self.root)))
++
++    def test_extra_descriptor_fields_are_allowed(self):
++        build = descriptor()
++        donor = descriptor()
++        build["platform"] = "linux"
++        donor["platform"] = "linux"
++        self.touch("_ext.so")
++        self.assertIsNone(validate(build, donor, str(self.root)))
++
++
++class TestDescriptorMismatch(TempDirCase):
++    def setUp(self):
++        super().setUp()
++        self.touch("_ext.so")
++
++    def assert_rejected(self, build, donor):
++        with self.assertRaises(ValueError):
++            validate(build, donor, str(self.root))
++
++    def test_different_implementation_rejected(self):
++        self.assert_rejected(
++            descriptor(implementation="CPython"),
++            descriptor(implementation="PyPy"),
++        )
++
++    def test_implementation_case_must_match_exactly(self):
++        self.assert_rejected(
++            descriptor(implementation="CPython"),
++            descriptor(implementation="cpython"),
++        )
++
++    def test_different_cache_tag_rejected(self):
++        self.assert_rejected(
++            descriptor(cache_tag="cpython-312"),
++            descriptor(cache_tag="cpython-311"),
++        )
++
++    def test_different_version_rejected(self):
++        self.assert_rejected(
++            descriptor(version="3.12"),
++            descriptor(version="3.11"),
++        )
++
++    def test_different_extension_suffix_rejected(self):
++        self.assert_rejected(
++            descriptor(extension_suffix=".so"),
++            descriptor(extension_suffix=".pyd"),
++        )
++
++    def test_version_pair_vs_string_rejected(self):
++        self.assert_rejected(descriptor(version=(3, 12)), descriptor(version="3.12"))
++
++
++class TestDescriptorValidity(TempDirCase):
++    def setUp(self):
++        super().setUp()
++        self.touch("_ext.so")
++
++    def assert_rejected(self, build, donor):
++        with self.assertRaises(ValueError):
++            validate(build, donor, str(self.root))
++
++    def test_non_cpython_implementation_rejected(self):
++        self.assert_rejected(
++            descriptor(implementation="PyPy"),
++            descriptor(implementation="PyPy"),
++        )
++
++    def test_jython_implementation_rejected(self):
++        self.assert_rejected(
++            descriptor(implementation="Jython"),
++            descriptor(implementation="Jython"),
++        )
++
++    def test_missing_field_rejected(self):
++        build = descriptor()
++        del build["cache_tag"]
++        self.assert_rejected(build, descriptor())
++
++    def test_missing_implementation_rejected(self):
++        build = descriptor()
++        del build["implementation"]
++        self.assert_rejected(build, descriptor())
++
++    def test_empty_string_field_rejected(self):
++        self.assert_rejected(descriptor(cache_tag=""), descriptor())
++
++    def test_none_field_rejected(self):
++        build = descriptor()
++        build["version"] = None
++        self.assert_rejected(build, descriptor())
++
++    def test_empty_dict_descriptors_rejected(self):
++        # Regression: the original code used .get(), so None == None passed.
++        self.assert_rejected({}, {})
++
++    def test_non_mapping_descriptor_rejected(self):
++        self.assert_rejected("not-a-mapping", descriptor())
++
++    def test_version_with_three_components_rejected(self):
++        self.assert_rejected(
++            descriptor(version="3.12.1"),
++            descriptor(version="3.12.1"),
++        )
++
++    def test_version_with_one_component_rejected(self):
++        self.assert_rejected(descriptor(version="3"), descriptor(version="3"))
++
++    def test_version_with_non_integer_component_rejected(self):
++        self.assert_rejected(descriptor(version="3.x"), descriptor(version="3.x"))
++
++    def test_version_as_float_rejected(self):
++        self.assert_rejected(descriptor(version=3.12), descriptor(version=3.12))
++
++    def test_version_as_int_rejected(self):
++        self.assert_rejected(descriptor(version=312), descriptor(version=312))
++
++    def test_version_pair_of_wrong_length_rejected(self):
++        self.assert_rejected(descriptor(version=(3, 12, 1)), descriptor(version=(3, 12, 1)))
++
++    def test_version_pair_with_non_integer_rejected(self):
++        self.assert_rejected(descriptor(version=(3, "12")), descriptor(version=(3, "12")))
++
++
++class TestDirectoryValidity(TempDirCase):
++    def assert_rejected(self, directory, build=None, donor=None):
++        build = build or descriptor()
++        donor = donor or descriptor()
++        with self.assertRaises(ValueError):
++            validate(build, donor, str(directory))
++
++    def test_nonexistent_directory_rejected(self):
++        self.assert_rejected(self.root / "missing")
++
++    def test_file_instead_of_directory_rejected(self):
++        path = self.root / "plain.txt"
++        path.write_text("x")
++        self.assert_rejected(path)
++
++    def test_empty_directory_rejected(self):
++        self.assert_rejected(self.root)
++
++    def test_only_unrelated_files_rejected(self):
++        self.touch("readme.txt")
++        self.touch("other.so")
++        self.assert_rejected(self.root)
++
++    def test_mismatched_extension_name_rejected(self):
++        self.touch("_ext.cpython-311.so")
++        self.assert_rejected(self.root)
++
++    def test_stale_file_alongside_matching_file_rejected(self):
++        # Regression: original code accepted any _ext*.so without checking names.
++        self.touch("_ext.so")
++        self.touch("_ext.cpython-311.so")
++        self.assert_rejected(self.root)
++
++    def test_stale_nested_file_rejected(self):
++        self.touch("_ext.so")
++        self.touch("pkg/sub/_ext.wrong.so")
++        self.assert_rejected(self.root)
++
++    def test_extra_suffix_on_matching_file_rejected(self):
++        self.touch("_ext.so")
++        self.touch("_ext.so.so")
++        self.assert_rejected(self.root)
++
++    def test_nested_matching_files_still_ok(self):
++        self.touch("_ext.so")
++        self.touch("a/b/_ext.so")
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

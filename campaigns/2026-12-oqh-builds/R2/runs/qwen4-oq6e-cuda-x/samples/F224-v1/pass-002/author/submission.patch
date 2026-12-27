@@ -1,0 +1,489 @@
+diff --git a/solution.py b/solution.py
+index 8971343..bac955b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,18 +1,161 @@
+-import json,threading
++"""Loopback HTTP service whose port is persisted to a JSON configuration file.
++
++The service owns an offline JSON document holding a ``port`` plus unrelated
++settings.  ``start()`` binds ``127.0.0.1`` on the persisted port and returns
++the port it actually bound (``0`` asks the OS to allocate one);
++``change_port()`` rewrites only the ``port`` field, refreshes the in-memory
++configuration, and restarts the listener when the service is running.
++"""
++
++import json
++import os
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
++
++HOST = "127.0.0.1"
++DEFAULT_PORT = 0
++POLL_INTERVAL = 0.01
++JOIN_TIMEOUT = 5.0
++SERVE_TIMEOUT = 5.0
++MIN_PORT = 0
++MAX_PORT = 65535
++
++# ``socketserver.BaseServer`` name-mangles the event it clears when
++# ``serve_forever()`` enters its loop.  See _arm_serving_gate().
++_SERVING_GATE = "_BaseServer__is_shut_down"
++
++
+ class Handler(BaseHTTPRequestHandler):
++    """Answers every GET request with a fixed ``ok`` body."""
++
+     def do_GET(self):
+-        body=b'ok';self.send_response(200);self.end_headers();self.wfile.write(body)
+-    def log_message(self,*args):pass
++        body = b"ok"
++        self.send_response(200)
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def log_message(self, *args):
++        """Silence per-request logging."""
++
++
+ class Service:
+-    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
++    """An HTTP service on 127.0.0.1 backed by a persisted JSON config."""
++
++    def __init__(self, path):
++        self.path = Path(path)
++        self.config = self._read_config()
++        self.server = None
++        self.thread = None
++        self._lock = threading.RLock()
++
++    # -- configuration -----------------------------------------------------
++
++    def _read_config(self):
++        """Load the JSON document, tolerating a not-yet-created config file."""
++        try:
++            raw = self.path.read_text(encoding="utf-8")
++        except FileNotFoundError:
++            return {"port": DEFAULT_PORT}
++        data = json.loads(raw)
++        if not isinstance(data, dict):
++            raise ValueError(f"configuration {self.path} must be a JSON object")
++        data.setdefault("port", DEFAULT_PORT)
++        return data
++
++    def _write_config(self, data):
++        """Atomically replace the config file so a crash cannot truncate it."""
++        tmp = self.path.with_name(self.path.name + ".tmp")
++        try:
++            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
++            os.replace(tmp, self.path)
++        except BaseException:
++            tmp.unlink(missing_ok=True)
++            raise
++
++    @staticmethod
++    def _validate_port(port):
++        port = int(port)
++        if not MIN_PORT <= port <= MAX_PORT:
++            raise ValueError(f"port must be between {MIN_PORT} and {MAX_PORT}, got {port}")
++        return port
++
++    # -- serving gate ------------------------------------------------------
++
++    @staticmethod
++    def _serving_gate(server):
++        return getattr(server, _SERVING_GATE, None)
++
++    def _arm_serving_gate(self, server):
++        """Pre-arm the event ``serve_forever()`` clears on entry.
++
++        ``serve_forever()`` resets its shutdown flag when it starts, so a
++        ``shutdown()`` issued before the loop is running is discarded and
++        ``stop()`` blocks forever.  Arming the event first gives
++        :meth:`_wait_for_serving` a reliable signal that the loop began.
++        """
++        gate = self._serving_gate(server)
++        if gate is not None:
++            gate.set()
++
++    def _wait_for_serving(self, server, timeout=SERVE_TIMEOUT):
++        gate = self._serving_gate(server)
++        if gate is None:  # unexpected layout: fall back to no handshake
++            return
++        deadline = time.monotonic() + timeout
++        while gate.is_set() and time.monotonic() < deadline:
++            time.sleep(0.001)
++
++    # -- lifecycle ---------------------------------------------------------
++
+     def start(self):
+-        self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+-        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
+-        return self.server.server_port
++        """Bind the configured port and return the port actually in use."""
++        with self._lock:
++            if self.server is not None:
++                raise RuntimeError("service is already running")
++            server = ThreadingHTTPServer(
++                (HOST, self._validate_port(self.config.get("port", DEFAULT_PORT))),
++                Handler,
++            )
++            self.server = server
++            self.thread = threading.Thread(
++                target=server.serve_forever,
++                kwargs={"poll_interval": POLL_INTERVAL},
++                name="service-http",
++                daemon=True,
++            )
++            self._arm_serving_gate(server)
++            self.thread.start()
++            self._wait_for_serving(server)
++            return server.server_port
++
+     def stop(self):
+-        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
+-    def change_port(self,port):
+-        data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
+-        if self.server:self.stop();return self.start()
++        """Close the listener and join the server thread.  Safe to call twice."""
++        with self._lock:
++            server, thread = self.server, self.thread
++            if server is None:
++                return
++            self.server = None
++            self.thread = None
++            server.shutdown()
++            server.server_close()
++            if thread is not None:
++                thread.join(timeout=JOIN_TIMEOUT)
++
++    def change_port(self, port):
++        """Persist ``port`` and restart on it if the service is running."""
++        port = self._validate_port(port)
++        with self._lock:
++            try:
++                data = self._read_config()
++            except (OSError, ValueError):
++                data = dict(self.config)
++            data["port"] = port
++            self._write_config(data)
++            self.config = data  # keep the active config in step with the file
++            if self.server is not None:
++                self.stop()
++                return self.start()
++            return port  # stopped stays stopped
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a2e654c
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,303 @@
++"""Regression tests for :class:`solution.Service` port persistence."""
++
++import json
++import socket
++import tempfile
++import threading
++import time
++import unittest
++import urllib.request
++from pathlib import Path
++
++from solution import Service
++
++
++# -- helpers ----------------------------------------------------------------
++
++
++def free_port():
++    """Return a port the OS is not currently handing out."""
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind(("127.0.0.1", 0))
++        return sock.getsockname()[1]
++
++
++def get(port, timeout=2.0):
++    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=timeout) as resp:
++        return resp.read()
++
++
++def port_is_open(port, timeout=2.0):
++    """True once ``port`` accepts a connection within ``timeout``."""
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        try:
++            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
++                return True
++        except OSError:
++            time.sleep(0.02)
++    return False
++
++
++def wait_until_closed(port, timeout=2.0):
++    """True once ``port`` stops accepting connections within ``timeout``."""
++    deadline = time.monotonic() + timeout
++    while time.monotonic() < deadline:
++        try:
++            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
++                pass
++        except OSError:
++            return True
++        time.sleep(0.02)
++    return False
++
++
++# -- tests ------------------------------------------------------------------
++
++
++class ServiceTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.path = Path(self._tmp.name) / "config.json"
++
++    def write_config(self, data):
++        self.path.write_text(json.dumps(data), encoding="utf-8")
++
++    def read_config(self):
++        return json.loads(self.path.read_text(encoding="utf-8"))
++
++    def make_service(self):
++        """Build a Service that is always stopped again at teardown."""
++        svc = Service(self.path)
++        self.addCleanup(svc.stop)
++        return svc
++
++    # -- starting ----------------------------------------------------------
++
++    def test_start_binds_the_persisted_port(self):
++        port = free_port()
++        self.write_config({"port": port})
++        svc = self.make_service()
++        self.assertEqual(svc.start(), port)
++        self.assertEqual(get(port), b"ok")
++
++    def test_start_with_port_zero_lets_the_os_allocate(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        port = svc.start()
++        self.assertNotEqual(port, 0)
++        self.assertEqual(get(port), b"ok")
++
++    def test_start_does_not_rewrite_the_config(self):
++        self.write_config({"port": 0, "name": "svc"})
++        before = self.path.read_text(encoding="utf-8")
++        self.make_service().start()
++        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
++
++    def test_start_twice_raises(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        svc.start()
++        with self.assertRaises(RuntimeError):
++            svc.start()
++
++    # -- change_port while running -----------------------------------------
++
++    def test_change_port_restarts_on_the_new_port(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        svc.start()
++        self.assertEqual(svc.change_port(second), second)
++        self.assertEqual(get(second), b"ok")
++
++    def test_change_port_closes_the_previous_listener(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        svc.start()
++        svc.change_port(second)
++        self.assertTrue(wait_until_closed(first))
++        self.assertTrue(port_is_open(second))
++
++    def test_change_port_updates_the_active_config(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        svc.start()
++        svc.change_port(second)
++        self.assertEqual(svc.config["port"], second)
++
++    def test_change_port_to_zero_reallocates(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        first = svc.start()
++        second = svc.change_port(0)
++        self.assertNotEqual(second, 0)
++        self.assertEqual(get(second), b"ok")
++        self.assertEqual(svc.config["port"], 0)
++
++    def test_change_port_rejects_out_of_range_values(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        for bad in (-1, 65536, 100000):
++            with self.subTest(port=bad), self.assertRaises(ValueError):
++                svc.change_port(bad)
++        self.assertIsNone(svc.server)
++
++    # -- change_port while stopped -----------------------------------------
++
++    def test_change_port_while_stopped_stays_stopped(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        self.assertEqual(svc.change_port(second), second)
++        self.assertIsNone(svc.server)
++        self.assertIsNone(svc.thread)
++        self.assertFalse(port_is_open(second, timeout=0.3))
++
++    def test_change_port_while_stopped_persists_and_is_reused(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        svc.change_port(second)
++        self.assertEqual(self.read_config()["port"], second)
++        self.assertEqual(svc.start(), second)
++
++    # -- persistence --------------------------------------------------------
++
++    def test_change_port_persists_only_the_port_field(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first, "name": "svc", "level": 3, "tags": ["a"]})
++        svc = self.make_service()
++        svc.start()
++        svc.change_port(second)
++        self.assertEqual(
++            self.read_config(),
++            {"port": second, "name": "svc", "level": 3, "tags": ["a"]},
++        )
++
++    def test_new_service_uses_the_persisted_port(self):
++        first, second = free_port(), free_port()
++        self.write_config({"port": first, "name": "svc"})
++        original = self.make_service()
++        original.start()
++        original.change_port(second)
++        original.stop()
++
++        revived = self.make_service()
++        self.assertEqual(revived.config["port"], second)
++        self.assertEqual(revived.start(), second)
++        self.assertEqual(get(second), b"ok")
++
++    def test_restart_after_stop_does_not_return_to_the_old_port(self):
++        """The headline regression: stop() + start() must use the new port."""
++        first, second = free_port(), free_port()
++        self.write_config({"port": first})
++        svc = self.make_service()
++        svc.start()
++        svc.change_port(second)
++        svc.stop()
++        self.assertEqual(svc.start(), second)
++
++    def test_config_survives_repeated_changes(self):
++        ports = [free_port() for _ in range(4)]
++        self.write_config({"port": ports[0], "name": "svc"})
++        svc = self.make_service()
++        svc.start()
++        for port in ports[1:]:
++            self.assertEqual(svc.change_port(port), port)
++            self.assertEqual(self.read_config()["port"], port)
++        svc.stop()
++        self.assertEqual(self.read_config(), {"port": ports[-1], "name": "svc"})
++
++    def test_no_temporary_files_are_left_behind(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        svc.start()
++        svc.change_port(free_port())
++        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["config.json"])
++
++    # -- stopping -----------------------------------------------------------
++
++    def test_stop_closes_the_listener_and_joins_the_thread(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        port = svc.start()
++        thread = svc.thread
++        svc.stop()
++        self.assertFalse(thread.is_alive())
++        self.assertTrue(wait_until_closed(port))
++        self.assertIsNone(svc.server)
++
++    def test_stop_without_start_is_a_noop(self):
++        self.write_config({"port": 0})
++        Service(self.path).stop()
++
++    def test_stop_is_idempotent(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        svc.start()
++        svc.stop()
++        svc.stop()
++
++    def test_service_can_be_restarted_after_stop(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        for _ in range(3):
++            port = svc.start()
++            self.assertEqual(get(port), b"ok")
++            svc.stop()
++
++    # -- robustness ---------------------------------------------------------
++
++    def test_rapid_start_stop_cycles_do_not_hang(self):
++        """start()/stop() back to back must never deadlock in shutdown()."""
++        self.write_config({"port": 0})
++        for _ in range(50):
++            svc = Service(self.path)
++            svc.start()
++            thread = svc.thread
++            svc.stop()
++            self.assertFalse(thread.is_alive())
++
++    def test_change_port_immediately_after_start(self):
++        self.write_config({"port": 0})
++        for _ in range(25):
++            svc = Service(self.path)
++            svc.start()
++            port = svc.change_port(free_port())
++            self.assertNotEqual(port, 0)
++            svc.stop()
++
++    def test_concurrent_change_port_leaves_a_valid_config(self):
++        self.write_config({"port": 0})
++        svc = self.make_service()
++        svc.start()
++        candidates = [free_port() for _ in range(8)]
++        errors = []
++
++        def change(port):
++            try:
++                svc.change_port(port)
++            except Exception as exc:  # pragma: no cover - failure path
++                errors.append(exc)
++
++        threads = [threading.Thread(target=change, args=(p,)) for p in candidates]
++        for thread in threads:
++            thread.start()
++        for thread in threads:
++            thread.join(timeout=30)
++        svc.stop()
++
++        self.assertEqual(errors, [])
++        self.assertIn(self.read_config()["port"], candidates)
++
++    def test_missing_config_file_falls_back_to_an_os_allocated_port(self):
++        svc = self.make_service()
++        self.assertNotEqual(svc.start(), 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

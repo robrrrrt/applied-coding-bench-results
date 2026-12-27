@@ -1,0 +1,284 @@
+diff --git a/solution.py b/solution.py
+index f9ddb8e..3601a80 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,40 @@
+-from dataclasses import dataclass,field
++from dataclasses import dataclass, field, fields, replace
++
++
+ @dataclass
+ class Output:
+     request: str
+-    delta_text: str=''
+-    delta_ids: list=field(default_factory=list)
+-    text: str=''
+-    tokens: int=0
+-    finished: bool=False
+-    cached: int=0
+-    first_token_at: float=0.0
+-    benchmark_trace: list=field(default_factory=list)
+-    benchmark_width: int=0
+-    finish_reason: str=''
+-def merge(old,new):
+-    return Output(new.request,old.delta_text+new.delta_text,old.delta_ids+new.delta_ids,new.text,new.tokens,new.finished,new.cached)
++    delta_text: str = ''
++    delta_ids: list = field(default_factory=list)
++    text: str = ''
++    tokens: int = 0
++    finished: bool = False
++    cached: int = 0
++    first_token_at: float = 0.0
++    benchmark_trace: list = field(default_factory=list)
++    benchmark_width: int = 0
++    finish_reason: str = ''
++
++
++def merge(old, new):
++    """Combine two queued output records from the same request.
++
++    ``delta_text`` and ``delta_ids`` are concatenated; every other field is
++    carried over from ``new``.  The result is built from ``new``'s full field
++    set rather than a hand-written list of arguments, so metadata fields added
++    to ``Output`` later survive a merge without touching this function.
++
++    Neither input is altered, and the result shares no mutable state with them.
++    """
++    merged = replace(new)
++
++    # ``replace`` copies field values by reference, so give the result its own
++    # list objects before anything can mutate the records we were handed.
++    for f in fields(merged):
++        value = getattr(merged, f.name)
++        if isinstance(value, list):
++            setattr(merged, f.name, list(value))
++
++    merged.delta_text = old.delta_text + new.delta_text
++    merged.delta_ids = [*old.delta_ids, *new.delta_ids]
++    return merged
+diff --git a/test_solution.py b/test_solution.py
+index 9414c67..4a7709c 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,218 @@
++import copy
+ import unittest
++from dataclasses import dataclass
++
+ import solution
++from solution import Output, merge
++
++
++def make_output(**overrides):
++    """A record with every field set to a distinct, non-default value."""
++    record = dict(
++        request='req-1',
++        delta_text='delta',
++        delta_ids=[1, 2],
++        text='full text',
++        tokens=42,
++        finished=True,
++        cached=7,
++        first_token_at=1.5,
++        benchmark_trace=['trace-a', 'trace-b'],
++        benchmark_width=13,
++        finish_reason='stop',
++    )
++    record.update(overrides)
++    return Output(**record)
++
++
++# Every field that merge() must take from the newer record, i.e. everything
++# except the two that are concatenated.
++NEWER_FIELDS = (
++    'request',
++    'text',
++    'tokens',
++    'finished',
++    'cached',
++    'first_token_at',
++    'benchmark_trace',
++    'benchmark_width',
++    'finish_reason',
++)
++
+ 
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+-        self.assertEqual(solution.merge(solution.Output('r',delta_text='a'), solution.Output('r',delta_text='b')).delta_text, 'ab')
++        self.assertEqual(solution.merge(solution.Output('r', delta_text='a'), solution.Output('r', delta_text='b')).delta_text, 'ab')
++
++
++class Deltas(unittest.TestCase):
++    def test_delta_text_concatenated_in_order(self):
++        result = merge(make_output(delta_text='old'), make_output(delta_text='new'))
++        self.assertEqual(result.delta_text, 'oldnew')
++
++    def test_delta_ids_concatenated_in_order(self):
++        result = merge(make_output(delta_ids=[1, 2]), make_output(delta_ids=[3]))
++        self.assertEqual(result.delta_ids, [1, 2, 3])
++
++    def test_empty_deltas(self):
++        result = merge(Output('r'), Output('r'))
++        self.assertEqual(result.delta_text, '')
++        self.assertEqual(result.delta_ids, [])
++
++    def test_deltas_are_not_swapped(self):
++        result = merge(make_output(delta_text='a'), make_output(delta_text='b'))
++        self.assertEqual(result.delta_text, 'ab')
++
++
++class TracePreservation(unittest.TestCase):
++    """The regression: the final trace used to reset on merge."""
++
++    def test_benchmark_trace_survives_merge(self):
++        old = make_output(benchmark_trace=['stale'])
++        new = make_output(benchmark_trace=['fresh'])
++        self.assertEqual(merge(old, new).benchmark_trace, ['fresh'])
++
++    def test_first_token_time_survives_merge(self):
++        old = make_output(first_token_at=0.5)
++        new = make_output(first_token_at=9.75)
++        self.assertEqual(merge(old, new).first_token_at, 9.75)
++
++    def test_finish_data_survives_merge(self):
++        old = make_output(finish_reason='stop', finished=True)
++        new = make_output(finish_reason='length', finished=False)
++        result = merge(old, new)
++        self.assertEqual(result.finish_reason, 'length')
++        self.assertFalse(result.finished)
++
++    def test_benchmark_width_survives_merge(self):
++        new = make_output(benchmark_width=64)
++        self.assertEqual(merge(make_output(benchmark_width=1), new).benchmark_width, 64)
++
++    def test_every_newer_field_is_carried_over(self):
++        old = make_output()
++        new = make_output(
++            request='req-2',
++            text='new text',
++            tokens=99,
++            finished=False,
++            cached=3,
++            first_token_at=9.25,
++            benchmark_trace=['n1', 'n2'],
++            benchmark_width=5,
++            finish_reason='length',
++        )
++        result = merge(old, new)
++        for name in NEWER_FIELDS:
++            self.assertEqual(getattr(result, name), getattr(new, name), name)
++
++    def test_defaults_are_not_invented(self):
++        """A newer record that left metadata unset must not gain values."""
++        new = Output('r', delta_text='b')
++        result = merge(make_output(), new)
++        self.assertEqual(result.benchmark_trace, [])
++        self.assertEqual(result.first_token_at, 0.0)
++        self.assertEqual(result.finish_reason, '')
++
++
++class InputsUnchanged(unittest.TestCase):
++    def test_inputs_are_not_mutated(self):
++        old = make_output(delta_text='a', delta_ids=[1])
++        new = make_output(delta_text='b', delta_ids=[2])
++        old_before = copy.deepcopy(old)
++        new_before = copy.deepcopy(new)
++
++        merge(old, new)
++
++        self.assertEqual(old, old_before)
++        self.assertEqual(new, new_before)
++
++    def test_result_lists_are_not_shared_with_inputs(self):
++        old = make_output(delta_ids=[1], benchmark_trace=['t'])
++        new = make_output(delta_ids=[2], benchmark_trace=['u'])
++
++        result = merge(old, new)
++        result.delta_ids.append(99)
++        result.benchmark_trace.append('mutated')
++
++        self.assertEqual(old.delta_ids, [1])
++        self.assertEqual(new.delta_ids, [2])
++        self.assertEqual(new.benchmark_trace, ['u'])
++
++    def test_shared_input_list_is_not_corrupted(self):
++        shared = [1]
++        old = make_output(delta_ids=shared)
++        new = make_output(delta_ids=shared)
++
++        result = merge(old, new)
++
++        self.assertEqual(result.delta_ids, [1, 1])
++        self.assertEqual(shared, [1])
++
++    def test_merge_is_repeatable(self):
++        old = make_output(delta_text='a', delta_ids=[1], benchmark_trace=['t'])
++        new = make_output(delta_text='b', delta_ids=[2], benchmark_trace=['u'])
++        first = merge(old, new)
++        second = merge(old, new)
++        self.assertEqual(first, second)
++        self.assertEqual(first.delta_text, 'ab')
++
++
++class FutureFields(unittest.TestCase):
++    def test_new_metadata_field_survives_merge(self):
++        @dataclass
++        class Extended(Output):
++            trace_id: str = 'unset'
++
++        old = Extended('r', delta_text='a', trace_id='old-id')
++        new = Extended('r', delta_text='b', trace_id='new-id')
++
++        result = merge(old, new)
++
++        self.assertEqual(result.trace_id, 'new-id')
++        self.assertEqual(result.delta_text, 'ab')
++        self.assertEqual(result.delta_ids, [])
++
++    def test_new_list_field_survives_and_is_not_aliased(self):
++        @dataclass
++        class Extended(Output):
++            trace_id: str = 'unset'
++            extra: list = None
++
++        old = Extended('r', delta_text='a', extra=['x'])
++        new = Extended('r', delta_text='b', extra=['y'])
++
++        result = merge(old, new)
++        result.extra.append('mutated')
++
++        self.assertEqual(result.trace_id, 'unset')
++        self.assertEqual(result.extra, ['y', 'mutated'])
++        self.assertEqual(new.extra, ['y'])
++
++
++class Constructor(unittest.TestCase):
++    def test_positional_constructor_still_works(self):
++        out = Output('r', 'dt', [1], 'txt', 5, True, 2, 3.5, ['tr'], 8, 'stop')
++        self.assertEqual(out.request, 'r')
++        self.assertEqual(out.delta_text, 'dt')
++        self.assertEqual(out.delta_ids, [1])
++        self.assertEqual(out.text, 'txt')
++        self.assertEqual(out.tokens, 5)
++        self.assertTrue(out.finished)
++        self.assertEqual(out.cached, 2)
++        self.assertEqual(out.first_token_at, 3.5)
++        self.assertEqual(out.benchmark_trace, ['tr'])
++        self.assertEqual(out.benchmark_width, 8)
++        self.assertEqual(out.finish_reason, 'stop')
++
++    def test_field_order_is_unchanged(self):
++        names = [f.name for f in Output.__dataclass_fields__.values()]
++        self.assertEqual(
++            names,
++            ['request', 'delta_text', 'delta_ids', 'text', 'tokens', 'finished',
++             'cached', 'first_token_at', 'benchmark_trace', 'benchmark_width',
++             'finish_reason'],
++        )
++
+ 
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

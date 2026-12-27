@@ -1,0 +1,251 @@
+diff --git a/solution.py b/solution.py
+index d622063..4cc397c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,57 @@
+ import json
++
++
+ class Status:
+-    def __init__(self):self.running=False;self.model=None;self.bench=None
+-    def apply(self,payload):
++    """Tracks benchmark run state from polled JSON status responses.
++
++    A response is valid when:
++      * ``running`` is a JSON boolean;
++      * when ``running`` is true, ``current_model`` and ``current_bench_id``
++        are both non-empty strings;
++      * when ``running`` is false, both identifiers are null.
++
++    Extra unrelated fields are allowed. An invalid response leaves the entire
++    prior state unchanged and ``apply`` returns False; a valid update returns
++    True.
++    """
++
++    def __init__(self):
++        self.running = False
++        self.model = None
++        self.bench = None
++
++    def apply(self, payload):
+         try:
+-            d=json.loads(payload)
+-            if type(d['running']) is not bool or not isinstance(d['current_model'],str) or not isinstance(d['current_bench_id'],str):return False
+-            self.running=d['running'];self.model=d['current_model'];self.bench=d['current_bench_id'];return True
+-        except (ValueError,KeyError,TypeError):return False
++            data = json.loads(payload)
++        except (ValueError, TypeError):
++            return False
++
++        if not isinstance(data, dict):
++            return False
++
++        try:
++            running = data["running"]
++            model = data["current_model"]
++            bench = data["current_bench_id"]
++        except KeyError:
++            return False
++
++        if type(running) is not bool:
++            return False
++
++        if running:
++            # Running requires both identifiers to be nonempty strings.
++            if not isinstance(model, str) or not isinstance(bench, str):
++                return False
++            if not model or not bench:
++                return False
++        else:
++            # Idle requires both identifiers to be null.
++            if model is not None or bench is not None:
++                return False
++
++        # Valid update: apply atomically (validation above is complete).
++        self.running = running
++        self.model = model
++        self.bench = bench
++        return True
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..e26d5f0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,175 @@
++"""Regression tests for Status.apply (cancellation polling)."""
++
++import json
++import unittest
++
++from solution import Status
++
++
++def payload(running, model, bench, **extra):
++    d = {"running": running, "current_model": model, "current_bench_id": bench}
++    d.update(extra)
++    return json.dumps(d)
++
++
++class InitialStateTests(unittest.TestCase):
++    def test_initial_state(self):
++        s = Status()
++        self.assertFalse(s.running)
++        self.assertIsNone(s.model)
++        self.assertIsNone(s.bench)
++
++
++class ValidRunningTests(unittest.TestCase):
++    def setUp(self):
++        self.s = Status()
++
++    def test_valid_running_response(self):
++        self.assertTrue(self.s.apply(payload(True, "gpt-x", "bench-1")))
++        self.assertTrue(self.s.running)
++        self.assertEqual(self.s.model, "gpt-x")
++        self.assertEqual(self.s.bench, "bench-1")
++
++    def test_extra_fields_allowed(self):
++        ok = self.s.apply(payload(True, "m", "b", progress=42, message="hi", nested={"a": 1}))
++        self.assertTrue(ok)
++        self.assertTrue(self.s.running)
++        self.assertEqual(self.s.model, "m")
++        self.assertEqual(self.s.bench, "b")
++
++    def test_running_to_running_update(self):
++        self.s.apply(payload(True, "m1", "b1"))
++        self.assertTrue(self.s.apply(payload(True, "m2", "b2")))
++        self.assertEqual(self.s.model, "m2")
++        self.assertEqual(self.s.bench, "b2")
++
++
++class ValidIdleTests(unittest.TestCase):
++    def setUp(self):
++        self.s = Status()
++
++    def test_valid_idle_response(self):
++        self.assertTrue(self.s.apply(payload(False, None, None)))
++        self.assertFalse(self.s.running)
++        self.assertIsNone(self.s.model)
++        self.assertIsNone(self.s.bench)
++
++    def test_idle_response_clears_previous_identifiers(self):
++        # Regression: after cancel the server reports idle (running=false,
++        # identifiers null). Previously this response was rejected, so the
++        # Running row stayed visible.
++        self.s.apply(payload(True, "m1", "b1"))
++        self.assertTrue(self.s.apply(payload(False, None, None)))
++        self.assertFalse(self.s.running)
++        self.assertIsNone(self.s.model)
++        self.assertIsNone(self.s.bench)
++
++    def test_idle_response_with_extra_fields(self):
++        self.assertTrue(self.s.apply(payload(False, None, None, extra=1)))
++        self.assertFalse(self.s.running)
++        self.assertIsNone(self.s.model)
++        self.assertIsNone(self.s.bench)
++
++    def test_repeated_idle_responses(self):
++        self.s.apply(payload(True, "m", "b"))
++        self.assertTrue(self.s.apply(payload(False, None, None)))
++        self.assertTrue(self.s.apply(payload(False, None, None)))
++        self.assertFalse(self.s.running)
++        self.assertIsNone(self.s.model)
++        self.assertIsNone(self.s.bench)
++
++
++class InvalidRunningTests(unittest.TestCase):
++    def setUp(self):
++        self.s = Status()
++        self.s.apply(payload(True, "m1", "b1"))
++
++    def test_running_with_null_identifiers(self):
++        for model, bench in [(None, "b"), ("m", None), (None, None)]:
++            self.assertFalse(self.s.apply(payload(True, model, bench)))
++            self._state_unchanged()
++
++    def test_running_with_empty_identifiers(self):
++        for model, bench in [("", "b"), ("m", ""), ("", "")]:
++            self.assertFalse(self.s.apply(payload(True, model, bench)))
++            self._state_unchanged()
++
++    def test_running_with_non_string_identifiers(self):
++        for model, bench in [(1, "b"), ("m", 2), (True, "b"), ([], "b"), ({"a": 1}, "b")]:
++            self.assertFalse(self.s.apply(payload(True, model, bench)))
++            self._state_unchanged()
++
++    def test_running_field_must_be_boolean(self):
++        for value in [1, 0, "true", "false", None, [], {}, 1.0]:
++            self.assertFalse(self.s.apply(payload(value, "m", "b")))
++            self._state_unchanged()
++
++    def _state_unchanged(self):
++        self.assertTrue(self.s.running)
++        self.assertEqual(self.s.model, "m1")
++        self.assertEqual(self.s.bench, "b1")
++
++
++class InvalidIdleTests(unittest.TestCase):
++    def setUp(self):
++        self.s = Status()
++        self.s.apply(payload(True, "m1", "b1"))
++
++    def test_idle_with_non_null_identifiers(self):
++        for model, bench in [("m", "b"), (None, "b"), ("m", None), ("", ""), (1, None)]:
++            self.assertFalse(self.s.apply(payload(False, model, bench)))
++            self._state_unchanged()
++
++    def _state_unchanged(self):
++        self.assertTrue(self.s.running)
++        self.assertEqual(self.s.model, "m1")
++        self.assertEqual(self.s.bench, "b1")
++
++
++class MalformedPayloadTests(unittest.TestCase):
++    def setUp(self):
++        self.s = Status()
++        self.s.apply(payload(True, "m1", "b1"))
++
++    def test_malformed_json(self):
++        for raw in ["not json", "{", "[]", '{"running": true,}', ""]:
++            self.assertFalse(self.s.apply(raw))
++            self._state_unchanged()
++
++    def test_missing_keys(self):
++        for raw in [
++            json.dumps({"current_model": "m", "current_bench_id": "b"}),
++            json.dumps({"running": True, "current_model": "m"}),
++            json.dumps({"running": True, "current_bench_id": "b"}),
++            json.dumps({}),
++        ]:
++            self.assertFalse(self.s.apply(raw))
++            self._state_unchanged()
++
++    def test_non_object_json(self):
++        for raw in [json.dumps([1, 2, 3]), json.dumps("hello"), json.dumps(5), json.dumps(True), json.dumps(None)]:
++            self.assertFalse(self.s.apply(raw))
++            self._state_unchanged()
++
++    def test_non_string_payload(self):
++        for raw in [None, 5, {"running": True}, ["a"], object()]:
++            self.assertFalse(self.s.apply(raw))
++            self._state_unchanged()
++
++    def _state_unchanged(self):
++        self.assertTrue(self.s.running)
++        self.assertEqual(self.s.model, "m1")
++        self.assertEqual(self.s.bench, "b1")
++
++
++class SupportedBehaviorTests(unittest.TestCase):
++    def test_bytes_payload_supported(self):
++        s = Status()
++        self.assertTrue(s.apply(b'{"running": true, "current_model": "m", "current_bench_id": "b"}'))
++        self.assertTrue(s.running)
++        self.assertEqual(s.model, "m")
++        self.assertEqual(s.bench, "b")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

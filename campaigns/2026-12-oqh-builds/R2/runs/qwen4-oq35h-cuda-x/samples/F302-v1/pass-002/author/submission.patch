@@ -1,0 +1,216 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..a8c6786 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,23 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    """Normalize ``text`` through ``model``'s tokenizer.
++
++    The tokenizer is obtained from the injected ``factory`` boundary, which is
++    called exactly once and receives the caller's explicit ``trust_remote_code``
++    value unchanged -- in both the ordinary and the streaming path. No remote
++    code is executed here; ``factory`` owns that boundary.
++
++    Ordinary calls return the normalized text. Streaming calls return an
++    iterator yielding the normalized text as per-token chunks: since a single
++    token may decode to several Unicode characters, a chunk may have any
++    length, and concatenating the chunks reproduces the ordinary result.
++    """
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    if not stream:
++        return tokenizer.decode(tokens)
++
++    def _chunks():
++        for token in tokens:
++            yield tokenizer.decode([token])
++
++    return _chunks()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..8c81e5e
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,176 @@
++"""Regression tests for :func:`solution.refine`.
++
++Covers the tokenizer-settings contract from ISSUE.md:
++
++* the caller's explicit ``trust_remote_code`` (True or False) is forwarded to
++  the injected ``factory`` unchanged, in both the ordinary and the streaming
++  path (streaming used to force it to False);
++* the factory is called exactly once per ``refine`` call (no double load) and
++  no remote code is executed -- the factory is an injected boundary;
++* ordinary calls return the normalized text; streaming calls return an
++  iterator whose concatenated strings equal that same normalized text;
++* a tokenizer may map one token to several Unicode characters, so streaming
++  chunks are per-token decodings of arbitrary length, not single characters.
++
++Run with:  python3 -m unittest test_solution -v
++"""
++
++import unittest
++
++from solution import refine
++
++
++class RecordingFactory:
++    """Injected factory boundary: records calls, never executes remote code."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code):
++        self.calls.append((model, trust_remote_code))
++        return self.tokenizer
++
++
++class StubTokenizer:
++    """Stub tokenizer with a fixed tokenization.
++
++    ``decode`` maps each token through a vocabulary and concatenates the
++    results, so decoding is linear in the tokens. The vocabulary maps some
++    tokens to several Unicode characters (e.g. the ligature ``"ﬁ"`` decodes
++    to ``"fi"``, and ``"e"`` decodes to ``"e"`` + a combining acute).
++    """
++
++    def __init__(self, tokens, vocab):
++        self._tokens = tokens
++        self._vocab = vocab
++        self.encode_calls = []
++        self.decode_calls = []
++
++    def encode(self, text):
++        self.encode_calls.append(text)
++        return list(self._tokens)
++
++    def decode(self, tokens):
++        self.decode_calls.append(list(tokens))
++        return "".join(self._vocab.get(tok, tok) for tok in tokens)
++
++
++# One token ("ﬁ") decodes to two Unicode characters ("f" + "i").
++LIGATURE_VOCAB = {"ﬁ": "fi", "x": "x", "y": "y"}
++LIGATURE_TOKENS = ["x", "ﬁ", "y"]
++LIGATURE_NORMALIZED = "xfiy"
++LIGATURE_CHUNKS = ["x", "fi", "y"]
++
++# One token ("e") decodes to a base character plus a combining acute
++# (U+0301): a single token mapped to two Unicode code points.
++COMBINING_VOCAB = {"e": "e\u0301"}
++COMBINING_TOKENS = ["e"]
++COMBINING_NORMALIZED = "e\u0301"
++COMBINING_CHUNKS = ["e\u0301"]
++
++
++class TestTrustRemoteCodeForwarding(unittest.TestCase):
++    """The caller's explicit True/False must reach the factory unchanged."""
++
++    def test_true_forwarded_ordinary(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        refine("m", "text", True, factory)
++        self.assertEqual(factory.calls, [("m", True)])
++
++    def test_false_forwarded_ordinary(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        refine("m", "text", False, factory)
++        self.assertEqual(factory.calls, [("m", False)])
++
++    def test_true_forwarded_streaming(self):
++        # Regression: streaming used to force trust_remote_code=False.
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        refine("m", "text", True, factory, stream=True)
++        self.assertEqual(factory.calls, [("m", True)])
++
++    def test_false_forwarded_streaming(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        refine("m", "text", False, factory, stream=True)
++        self.assertEqual(factory.calls, [("m", False)])
++
++    def test_factory_loaded_once_ordinary(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        refine("m", "text", True, factory)
++        self.assertEqual(len(factory.calls), 1)
++
++    def test_factory_loaded_once_streaming(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        list(refine("m", "text", True, factory, stream=True))
++        self.assertEqual(len(factory.calls), 1)
++
++
++class TestOrdinaryRefinement(unittest.TestCase):
++    def test_returns_normalized_text(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        self.assertEqual(refine("m", "text", True, factory), LIGATURE_NORMALIZED)
++
++    def test_encodes_and_decodes_with_the_loaded_tokenizer(self):
++        tokenizer = StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB)
++        refine("m", "some text", False, RecordingFactory(tokenizer))
++        self.assertEqual(tokenizer.encode_calls, ["some text"])
++        self.assertEqual(tokenizer.decode_calls, [LIGATURE_TOKENS])
++
++    def test_empty_text(self):
++        factory = RecordingFactory(StubTokenizer([], LIGATURE_VOCAB))
++        self.assertEqual(refine("m", "", True, factory), "")
++
++
++class TestStreamedRefinement(unittest.TestCase):
++    def test_returns_an_iterator(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        result = refine("m", "text", True, factory, stream=True)
++        self.assertTrue(hasattr(result, "__next__"))
++        self.assertIs(iter(result), result)
++
++    def test_concatenation_equals_ordinary_result(self):
++        tokenizer = StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB)
++        ordinary = refine("m", "text", True, RecordingFactory(tokenizer))
++        streamed = refine("m", "text", True, RecordingFactory(tokenizer), stream=True)
++        self.assertEqual("".join(streamed), ordinary)
++
++    def test_chunks_are_per_token_decodings(self):
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        chunks = list(refine("m", "text", True, factory, stream=True))
++        self.assertEqual(chunks, LIGATURE_CHUNKS)
++
++    def test_multi_character_token_is_not_split(self):
++        # The ligature token "ﬁ" must arrive as its full decoding "fi"
++        # (two characters), not as the raw token nor as single characters.
++        factory = RecordingFactory(StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB))
++        chunks = list(refine("m", "text", True, factory, stream=True))
++        self.assertIn("fi", chunks)
++        self.assertNotIn("ﬁ", chunks)
++        self.assertNotIn("f", chunks)  # the token's characters are not split
++
++    def test_token_decoding_to_combining_sequence(self):
++        ordinary = refine("m", "text", False, RecordingFactory(
++            StubTokenizer(COMBINING_TOKENS, COMBINING_VOCAB)))
++        self.assertEqual(ordinary, COMBINING_NORMALIZED)
++
++        tokenizer = StubTokenizer(COMBINING_TOKENS, COMBINING_VOCAB)
++        chunks = list(refine("m", "text", True, RecordingFactory(tokenizer),
++                             stream=True))
++        self.assertEqual(chunks, COMBINING_CHUNKS)
++        self.assertEqual("".join(chunks), ordinary)
++
++    def test_stream_decodes_each_token_through_the_same_tokenizer(self):
++        tokenizer = StubTokenizer(LIGATURE_TOKENS, LIGATURE_VOCAB)
++        list(refine("m", "text", True, RecordingFactory(tokenizer), stream=True))
++        self.assertEqual(tokenizer.decode_calls,
++                         [[token] for token in LIGATURE_TOKENS])
++
++    def test_empty_text_streams_nothing(self):
++        factory = RecordingFactory(StubTokenizer([], LIGATURE_VOCAB))
++        chunks = list(refine("m", "", True, factory, stream=True))
++        self.assertEqual(chunks, [])
++        self.assertEqual("".join(chunks), "")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

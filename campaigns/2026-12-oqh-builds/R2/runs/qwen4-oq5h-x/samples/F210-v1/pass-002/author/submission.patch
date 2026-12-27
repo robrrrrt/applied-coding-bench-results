@@ -1,0 +1,284 @@
+diff --git a/solution.py b/solution.py
+index 12366df..a6fb3e3 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,39 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    """An async resource whose backend is released exactly once on close().
++
++    ``close()`` may be called concurrently. The first call starts the shared
++    release; every other caller -- concurrent or later -- waits for that same
++    release to finish. Cancelling one waiter never cancels the shared release,
++    so the remaining waiters still complete. If the release fails, the same
++    exception is re-raised to all current and later callers; the failure is
++    never swallowed and no second release is ever started.
++    """
++
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        # The single shared release task, created by the first close() call.
++        self._release_task = None
++
+     async def close(self):
+-        if self.closed:return
++        if self._release_task is None:
++            # There is no await between the check and the assignment, so on a
++            # single event loop concurrent callers cannot both start a release:
++            # exactly one task is ever created.
++            self._release_task = asyncio.ensure_future(self._release_once())
++        # Shield the shared task: cancelling this waiter raises
++        # CancelledError here but leaves the shared release running, so other
++        # waiters (and later callers) still observe its outcome. Awaiting the
++        # task also replays its result: None on success, the same exception on
++        # failure, for every current and later caller.
++        await asyncio.shield(self._release_task)
++
++    async def _release_once(self):
+         await self.release()
+-        self.closed=True
++        # Only a successful release marks the resource closed. On failure the
++        # exception stays attached to the task and is re-raised to every
++        # caller, current and later, without starting a second release.
++        self.closed = True
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2024187
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,229 @@
++"""Regression tests for concurrent Resource.close() teardown semantics.
++
++Covers the contract from ISSUE.md:
++  * the backend is released exactly once, no matter how many callers;
++  * every caller waits for that same release to finish;
++  * a cancelled waiter must not cancel the shared release;
++  * a release failure propagates the same exception to all current and
++    later callers, without silently succeeding or starting a second release.
++"""
++
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class ResourceCloseTests(unittest.IsolatedAsyncioTestCase):
++    # --- supported baseline behavior -------------------------------------
++
++    async def test_single_close_releases_once(self):
++        calls = []
++
++        async def release():
++            calls.append(1)
++
++        r = Resource(release)
++        self.assertFalse(r.closed)
++        result = await r.close()
++        self.assertIsNone(result)
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(r.closed)
++
++    async def test_close_after_success_is_noop(self):
++        calls = []
++
++        async def release():
++            calls.append(1)
++
++        r = Resource(release)
++        await r.close()
++        self.assertIsNone(await r.close())
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(r.closed)
++
++    # --- exactly-once release under concurrency --------------------------
++
++    async def test_concurrent_close_releases_exactly_once(self):
++        n = 8
++        started = asyncio.Event()
++        gate = asyncio.Event()
++        calls = []
++
++        async def release():
++            calls.append(1)
++            started.set()
++            await gate.wait()
++
++        r = Resource(release)
++        entered = 0
++
++        async def closer():
++            nonlocal entered
++            entered += 1
++            await r.close()
++
++        tasks = [asyncio.create_task(closer()) for _ in range(n)]
++        await started.wait()
++        await asyncio.sleep(0)  # let every caller reach its wait point
++        self.assertEqual(entered, n)
++        # Exactly one release was started, and nobody finished early.
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(any(t.done() for t in tasks))
++        gate.set()
++        await asyncio.gather(*tasks)
++        # Every caller waited for the same single release.
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(r.closed)
++
++    async def test_many_concurrent_callers_release_once(self):
++        n = 50
++        started = asyncio.Event()
++        gate = asyncio.Event()
++        calls = []
++
++        async def release():
++            calls.append(1)
++            started.set()
++            await gate.wait()
++
++        r = Resource(release)
++        tasks = [asyncio.create_task(r.close()) for _ in range(n)]
++        await started.wait()
++        await asyncio.sleep(0)
++        self.assertEqual(len(calls), 1)
++        gate.set()
++        await asyncio.gather(*tasks)
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(r.closed)
++
++    # --- cancellation of a waiter ----------------------------------------
++
++    async def test_cancelled_waiter_does_not_cancel_shared_release(self):
++        started = asyncio.Event()
++        gate = asyncio.Event()
++        calls = []
++
++        async def release():
++            calls.append(1)
++            started.set()
++            await gate.wait()
++
++        r = Resource(release)
++        a = asyncio.create_task(r.close())
++        b = asyncio.create_task(r.close())
++        await started.wait()
++        await asyncio.sleep(0)  # let b reach its wait point
++
++        a.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await a
++
++        # The shared release survived a's cancellation; b still completes
++        # by waiting for that same release.
++        gate.set()
++        await b
++        self.assertEqual(len(calls), 1)
++        self.assertTrue(r.closed)
++
++    async def test_cancelling_only_waiter_leaves_release_running(self):
++        started = asyncio.Event()
++        gate = asyncio.Event()
++        finished = asyncio.Event()
++        calls = []
++
++        async def release():
++            calls.append(1)
++            started.set()
++            await gate.wait()
++            finished.set()
++
++        r = Resource(release)
++        a = asyncio.create_task(r.close())
++        await started.wait()
++        a.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await a
++
++        # No waiter is left, but the shared release still runs to completion.
++        gate.set()
++        await asyncio.wait_for(finished.wait(), timeout=5)
++        self.assertTrue(r.closed)
++        self.assertEqual(len(calls), 1)
++        # A later caller observes the successful release, not a new one.
++        self.assertIsNone(await r.close())
++        self.assertEqual(len(calls), 1)
++
++    # --- failure propagation ---------------------------------------------
++
++    async def test_failure_propagates_to_concurrent_waiters(self):
++        boom = RuntimeError("release failed")
++        calls = []
++
++        async def release():
++            calls.append(1)
++            raise boom
++
++        r = Resource(release)
++        a = asyncio.create_task(r.close())
++        b = asyncio.create_task(r.close())
++        for task in (a, b):
++            with self.assertRaises(RuntimeError) as ctx:
++                await task
++            self.assertIs(ctx.exception, boom)
++        # The failure did not trigger a second release.
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(r.closed)
++
++    async def test_failure_propagates_to_later_callers(self):
++        boom = RuntimeError("release failed")
++        calls = []
++
++        async def release():
++            calls.append(1)
++            raise boom
++
++        r = Resource(release)
++        with self.assertRaises(RuntimeError) as ctx:
++            await r.close()
++        self.assertIs(ctx.exception, boom)
++        # Later callers see the same failure instead of silently succeeding
++        # or starting a second release.
++        for _ in range(3):
++            with self.assertRaises(RuntimeError) as ctx:
++                await r.close()
++            self.assertIs(ctx.exception, boom)
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(r.closed)
++
++    async def test_failure_with_cancelled_waiter(self):
++        boom = RuntimeError("release failed")
++        started = asyncio.Event()
++        gate = asyncio.Event()
++        calls = []
++
++        async def release():
++            calls.append(1)
++            started.set()
++            await gate.wait()
++            raise boom
++
++        r = Resource(release)
++        a = asyncio.create_task(r.close())
++        b = asyncio.create_task(r.close())
++        await started.wait()
++        await asyncio.sleep(0)
++        a.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await a
++        # The surviving waiter still sees the release failure.
++        gate.set()
++        with self.assertRaises(RuntimeError) as ctx:
++            await b
++        self.assertIs(ctx.exception, boom)
++        self.assertEqual(len(calls), 1)
++        self.assertFalse(r.closed)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

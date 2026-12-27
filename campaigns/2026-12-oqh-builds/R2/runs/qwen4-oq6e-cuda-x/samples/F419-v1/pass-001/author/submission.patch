@@ -1,0 +1,118 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..a3cfdb0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,35 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# generate.py writes three files into GEN_DIR: count, value.h and stamp.
++# Every one of them must be listed as an OUTPUT of the custom command. When an
++# output is missing from this list (value.h and count were), Ninja has no rule
++# to recreate it after it is deleted, so deleting value.h broke the build
++# instead of regenerating it.
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/stamp" "${GEN_DIR}/value.h" "${GEN_DIR}/count"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS
++  "${GEN_DIR}/stamp"
++  "${GEN_DIR}/value.h"
++  "${GEN_DIR}/count")
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++# main.c includes the generated header, so the object file must be invalidated
++# when value.h changes (e.g. is deleted and regenerated).
++set_source_files_properties(main.c PROPERTIES OBJECT_DEPENDS "${GEN_DIR}/value.h")
++
++# Regression test: deleting generated/value.h must regenerate it on the next
++# build, and an unchanged build must stay a no-op. Run with: ctest
++enable_testing()
++find_program(BASH_PROGRAM bash)
++if(BASH_PROGRAM)
++  set(REBUILD_TEST_CMD "${BASH_PROGRAM}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.sh")
++else()
++  set(REBUILD_TEST_CMD "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.sh")
++endif()
++add_test(NAME incremental_rebuild
++  COMMAND ${REBUILD_TEST_CMD} "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_COMMAND}")
+diff --git a/tests/test_incremental_rebuild.sh b/tests/test_incremental_rebuild.sh
+new file mode 100755
+index 0000000..90b85a2
+--- /dev/null
++++ b/tests/test_incremental_rebuild.sh
+@@ -0,0 +1,69 @@
++#!/usr/bin/env bash
++#
++# Regression test for the CMake incremental-rebuild fix.
++#
++# It reproduces the exact scenario from the issue:
++#   1. Configure + build a clean tree with CMake/Ninja.
++#   2. The demo executable must print 42.
++#   3. Delete ONLY generated/value.h (the included header).
++#   4. Rebuild: the generator must re-run and regenerate value.h; the demo
++#      must still build and print 42.  (Before the fix this step FAILED,
++#      because value.h was not declared as a custom-command output, so Ninja
++#      had no rule to recreate it.)
++#   5. Build again with no changes: this must be a no-op -- the generator must
++#      NOT be invoked again.  (This rules out the "regenerate on every build"
++#      non-fix.)
++#
++# Usage: test_incremental_rebuild.sh <source_dir> [cmake_command]
++#
++set -euo pipefail
++
++SRC="${1:?usage: $0 <source_dir> [cmake_command]}"
++CMAKE_CMD="${2:-cmake}"
++
++if ! command -v ninja >/dev/null 2>&1; then
++  echo "SKIP: ninja not found in PATH"
++  exit 0
++fi
++
++WORK="$(mktemp -d)"
++trap 'rm -rf "$WORK"' EXIT
++BUILD="$WORK/build"
++
++fail() { echo "FAIL: $*" >&2; exit 1; }
++
++# --- 1. Configure + clean build -------------------------------------------------
++"$CMAKE_CMD" -G Ninja -S "$SRC" -B "$BUILD" >"$WORK/configure.log" 2>&1 \
++  || fail "configure failed (see $WORK/configure.log)"
++"$CMAKE_CMD" --build "$BUILD" >"$WORK/build1.log" 2>&1 \
++  || fail "initial build failed (see $WORK/build1.log)"
++
++# --- 2. Demo prints 42 ----------------------------------------------------------
++out="$("$BUILD/demo" 2>&1)"
++[ "$out" = "42" ] || fail "demo printed '$out', expected '42'"
++
++count1="$(cat "$BUILD/generated/count")"
++
++# --- 3. Delete ONLY the header --------------------------------------------------
++rm "$BUILD/generated/value.h"
++[ -e "$BUILD/generated/stamp" ] || fail "stamp should still exist before rebuild"
++[ -e "$BUILD/generated/count" ] || fail "count should still exist before rebuild"
++
++# --- 4. Rebuild must regenerate value.h and still produce a working demo --------
++"$CMAKE_CMD" --build "$BUILD" >"$WORK/build2.log" 2>&1 \
++  || fail "rebuild after deleting value.h failed (see $WORK/build2.log)"
++[ -e "$BUILD/generated/value.h" ] || fail "value.h was not regenerated"
++out="$("$BUILD/demo" 2>&1)"
++[ "$out" = "42" ] || fail "demo printed '$out' after rebuild, expected '42'"
++count2="$(cat "$BUILD/generated/count")"
++[ "$count2" -gt "$count1" ] \
++  || fail "generator did not re-run on rebuild (count $count1 -> $count2)"
++
++# --- 5. Unchanged build must be a no-op: generator must NOT run again -----------
++"$CMAKE_CMD" --build "$BUILD" >"$WORK/build3.log" 2>&1 \
++  || fail "third build failed (see $WORK/build3.log)"
++count3="$(cat "$BUILD/generated/count")"
++[ "$count3" -eq "$count2" ] \
++  || fail "generator re-invoked on unchanged build (count $count2 -> $count3)"
++
++echo "PASS: incremental rebuild behaves correctly"
+\ No newline at end of file

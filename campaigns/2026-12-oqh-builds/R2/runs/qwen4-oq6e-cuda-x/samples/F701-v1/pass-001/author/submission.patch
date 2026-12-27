@@ -1,0 +1,145 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..0e90a1f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,29 @@
+ import select
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        if not self.poller.poll(timeout):
++            return b''
++        # One edge can cover more than one receive buffer: drain until
++        # EAGAIN (no more data right now) or EOF, then return everything.
++        chunks = []
++        while True:
++            try:
++                data = self.sock.recv(65536)
++            except BlockingIOError:
++                break
++            if not data:  # EOF
++                break
++            chunks.append(data)
++        return b''.join(chunks)
++
++    def close(self):
++        self.poller.close()
++        self.sock.settimeout(self.old)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f111b5f
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,96 @@
++import socket
++import unittest
++
++from solution import EdgeReader
++
++
++class EdgeReaderTests(unittest.TestCase):
++    def make_pair(self):
++        a, b = socket.socketpair()
++        self.addCleanup(a.close)
++        self.addCleanup(b.close)
++        return a, b
++
++    def test_drains_multiple_buffers_covered_by_one_edge(self):
++        # A single edge can cover more than one receive buffer: write two
++        # chunks before the first read_ready and expect both back. The old
++        # implementation returned only the first recv() (<= 4096 bytes).
++        a, b = self.make_pair()
++        a.sendall(b'AAAA' * 2048)  # 8 KiB
++        a.sendall(b'BBBB' * 2048)  # 8 KiB more, same edge
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertEqual(r.read_ready(1.0), b'AAAA' * 2048 + b'BBBB' * 2048)
++
++    def test_drains_beyond_single_recv_buffer(self):
++        # Payload larger than one recv buffer forces the drain loop to
++        # iterate: everything queued must come back in one call.
++        a, b = self.make_pair()
++        for s in (a, b):
++            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
++            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
++        payload = bytes(range(256)) * 1024  # 256 KiB, sent as 4 chunks
++        for i in range(4):
++            a.sendall(payload[i * 65536:(i + 1) * 65536])
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertEqual(r.read_ready(2.0), payload)
++
++    def test_timeout_with_no_event_returns_empty(self):
++        a, b = self.make_pair()
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertEqual(r.read_ready(0.05), b'')
++
++    def test_eof_returns_available_then_empty(self):
++        a, b = self.make_pair()
++        a.sendall(b'bye')
++        a.shutdown(socket.SHUT_WR)
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertEqual(r.read_ready(1.0), b'bye')
++        # EOF edge already consumed; no further events -> empty, no error.
++        self.assertEqual(r.read_ready(0.05), b'')
++
++    def test_new_edge_after_drain_is_read(self):
++        a, b = self.make_pair()
++        a.sendall(b'first')
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertEqual(r.read_ready(1.0), b'first')
++        a.sendall(b'second')
++        self.assertEqual(r.read_ready(1.0), b'second')
++        # Drained again; no new edge -> empty.
++        self.assertEqual(r.read_ready(0.05), b'')
++
++    def test_socket_is_nonblocking_while_active(self):
++        a, b = self.make_pair()
++        r = EdgeReader(b)
++        self.addCleanup(r.close)
++        self.assertFalse(b.getblocking())
++        self.assertEqual(b.gettimeout(), 0.0)
++
++    def test_close_keeps_socket_open_and_restores_timeout(self):
++        a, b = self.make_pair()
++        b.settimeout(0.5)
++        r = EdgeReader(b)
++        r.close()
++        # Original timeout restored.
++        self.assertEqual(b.gettimeout(), 0.5)
++        # Socket still open and usable.
++        a.sendall(b'still here')
++        self.assertEqual(b.recv(64), b'still here')
++
++    def test_close_restores_default_blocking_mode(self):
++        a, b = self.make_pair()
++        r = EdgeReader(b)
++        r.close()
++        self.assertTrue(b.getblocking())
++        self.assertIsNone(b.gettimeout())
++        a.sendall(b'x')
++        b.settimeout(1.0)
++        self.assertEqual(b.recv(64), b'x')
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

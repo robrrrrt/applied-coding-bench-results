@@ -1,0 +1,223 @@
+diff --git a/solution.py b/solution.py
+index c5f635a..eea1f3d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,7 +1,61 @@
+ import json
+-def select_server_pid(owners,health_body):
++
++
++def select_server_pid(owners, health_body):
++    """Identify the server's own PID from its health response.
++
++    ``owners`` is the collection of numeric listener PIDs observed for the
++    server. ``health_body`` is the JSON health response: either a JSON string
++    or an already-decoded mapping.
++
++    The response is accepted only when all of the following hold:
++
++    * ``status`` is ``healthy`` or ``loading``;
++    * the keys ``default_model``, ``engine_pool`` and ``mcp`` are present;
++    * ``pid`` is a positive integer. Booleans are rejected even though they
++      subclass ``int`` in Python, so ``true``/``false`` never pass as PIDs.
++
++    The PID is returned only when it is one of ``owners``. Every other case
++    -- missing, malformed or unrelated responses, a PID that is not among the
++    listeners, or an empty/absent ``owners`` -- yields ``None``. The first
++    listener is never selected merely because some response looks healthy.
++
++    This function only validates identity: it sends no signals and adopts no
++    process.
++    """
++    data = _decode_health(health_body)
++    if not isinstance(data, dict):
++        return None
++
++    if data.get('status') not in ('healthy', 'loading'):
++        return None
++
++    for key in ('default_model', 'engine_pool', 'mcp'):
++        if key not in data:
++            return None
++
++    pid = data.get('pid')
++    # bool is a subclass of int; reject it explicitly so true/false are not
++    # mistaken for PIDs. Then require a genuine positive integer.
++    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
++        return None
++
+     try:
+-        data=json.loads(health_body)
+-        if data.get('status') in ('healthy','loading') and owners:return owners[0]
+-    except (ValueError,TypeError,AttributeError):pass
++        if owners and pid in owners:
++            return pid
++    except TypeError:
++        # owners was not iterable (e.g. a bare number); treat as no match.
++        return None
+     return None
++
++
++def _decode_health(health_body):
++    """Decode the health response to a mapping; ``None`` when unusable."""
++    if isinstance(health_body, dict):
++        return health_body
++    try:
++        return json.loads(health_body)
++    except (ValueError, TypeError):
++        # ValueError: malformed JSON. TypeError: body was not str/bytes
++        # (None, numbers, containers, ...).
++        return None
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f5f21e0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,145 @@
++"""Regression tests for select_server_pid.
++
++These lock in the repaired behavior: the server's PID is returned only when
++the health response is well-formed and its PID is actually one of the numeric
++listener PIDs. The first listener is never selected just because a response
++looks healthy.
++"""
++import json
++import unittest
++
++from solution import select_server_pid
++
++
++def _health(**overrides):
++    """A valid health response with the required keys, overridable."""
++    body = {
++        'status': 'healthy',
++        'default_model': 'starter-model',
++        'engine_pool': 'starter-pool',
++        'mcp': {'servers': []},
++        'pid': 4242,
++    }
++    body.update(overrides)
++    return body
++
++
++def _json(**overrides):
++    return json.dumps(_health(**overrides))
++
++
++class SelectServerPidTests(unittest.TestCase):
++    # --- happy path -------------------------------------------------------
++    def test_returns_pid_when_it_is_among_owners(self):
++        self.assertEqual(select_server_pid([999, 4242, 7], _json(pid=4242)), 4242)
++
++    def test_loading_status_is_also_valid(self):
++        self.assertEqual(
++            select_server_pid([4242], _json(status='loading', pid=4242)), 4242
++        )
++
++    def test_pid_may_be_first_or_last_owner(self):
++        self.assertEqual(select_server_pid([4242, 1, 2], _json(pid=4242)), 4242)
++        self.assertEqual(select_server_pid([1, 2, 4242], _json(pid=4242)), 4242)
++
++    def test_accepts_already_decoded_mapping(self):
++        self.assertEqual(select_server_pid([4242], _health(pid=4242)), 4242)
++
++    # --- the core regression: never fall back to the first listener -------
++    def test_does_not_return_first_owner_when_pid_absent(self):
++        # The buggy implementation returned owners[0] for any healthy body.
++        self.assertIsNone(select_server_pid([111, 222, 333], _json(pid=4242)))
++
++    def test_does_not_return_first_owner_when_pid_is_not_first(self):
++        # PID is present but not owners[0]; must return the PID, not owners[0].
++        self.assertEqual(select_server_pid([111, 4242], _json(pid=4242)), 4242)
++
++    # --- status validation ------------------------------------------------
++    def test_unhealthy_status_rejected(self):
++        self.assertIsNone(
++            select_server_pid([4242], _json(status='unhealthy', pid=4242))
++        )
++
++    def test_missing_status_rejected(self):
++        body = _health(pid=4242)
++        del body['status']
++        self.assertIsNone(select_server_pid([4242], json.dumps(body)))
++
++    def test_wrong_status_type_rejected(self):
++        self.assertIsNone(select_server_pid([4242], _json(status=1, pid=4242)))
++
++    # --- required keys ----------------------------------------------------
++    def test_missing_default_model_rejected(self):
++        body = _health(pid=4242)
++        del body['default_model']
++        self.assertIsNone(select_server_pid([4242], json.dumps(body)))
++
++    def test_missing_engine_pool_rejected(self):
++        body = _health(pid=4242)
++        del body['engine_pool']
++        self.assertIsNone(select_server_pid([4242], json.dumps(body)))
++
++    def test_missing_mcp_rejected(self):
++        body = _health(pid=4242)
++        del body['mcp']
++        self.assertIsNone(select_server_pid([4242], json.dumps(body)))
++
++    # --- pid validation ---------------------------------------------------
++    def test_zero_pid_rejected(self):
++        self.assertIsNone(select_server_pid([0, 4242], _json(pid=0)))
++
++    def test_negative_pid_rejected(self):
++        self.assertIsNone(select_server_pid([-1, 4242], _json(pid=-1)))
++
++    def test_boolean_pid_rejected(self):
++        # Booleans masquerade as integers in Python; they must be rejected.
++        self.assertIsNone(select_server_pid([True, 1], _json(pid=True)))
++        self.assertIsNone(select_server_pid([False, 0], _json(pid=False)))
++
++    def test_non_integer_pid_rejected(self):
++        self.assertIsNone(select_server_pid([4242], _json(pid='4242')))
++        self.assertIsNone(select_server_pid([4242], _json(pid=42.42)))
++        self.assertIsNone(select_server_pid([4242], _json(pid=None)))
++
++    def test_missing_pid_rejected(self):
++        body = _health()
++        del body['pid']
++        self.assertIsNone(select_server_pid([4242], json.dumps(body)))
++
++    # --- malformed / unrelated input --------------------------------------
++    def test_malformed_json_rejected(self):
++        self.assertIsNone(select_server_pid([4242], '{"status": "healthy",'))
++        self.assertIsNone(select_server_pid([4242], 'not-json-at-all'))
++
++    def test_non_object_json_rejected(self):
++        self.assertIsNone(select_server_pid([4242], '[1, 2, 3]'))
++        self.assertIsNone(select_server_pid([4242], '"healthy"'))
++        self.assertIsNone(select_server_pid([4242], '42'))
++        self.assertIsNone(select_server_pid([4242], 'null'))
++
++    def test_non_string_body_rejected(self):
++        self.assertIsNone(select_server_pid([4242], None))
++        self.assertIsNone(select_server_pid([4242], 4242))
++        self.assertIsNone(select_server_pid([4242], ['a']))
++
++    def test_empty_body_rejected(self):
++        self.assertIsNone(select_server_pid([4242], ''))
++
++    def test_unrelated_healthy_server_rejected(self):
++        # A perfectly valid health response from a *different* server whose
++        # PID is not among our listeners.
++        self.assertIsNone(select_server_pid([1, 2, 3], _json(pid=999)))
++
++    # --- owners edge cases ------------------------------------------------
++    def test_empty_owners_rejected(self):
++        self.assertIsNone(select_server_pid([], _json(pid=4242)))
++
++    def test_none_owners_rejected(self):
++        self.assertIsNone(select_server_pid(None, _json(pid=4242)))
++
++    def test_non_iterable_owners_rejected(self):
++        self.assertIsNone(select_server_pid(4242, _json(pid=4242)))
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

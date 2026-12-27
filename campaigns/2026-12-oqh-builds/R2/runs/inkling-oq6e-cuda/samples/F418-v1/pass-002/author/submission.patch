@@ -1,0 +1,245 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..516bbd9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,58 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import os
++import sqlite3
++import tempfile
++from urllib.parse import quote
++
++
++def backup_database(source_path, destination_path):
++    """Create a consistent, standalone snapshot of a SQLite database.
++
++    The source may remain open in WAL mode (e.g. owned by the caller). This
++    helper opens and owns its own connections, never closes or checkpoints a
++    caller-owned source connection, never copies live database files, and
++    never removes the source WAL.
++
++    The destination may already exist; it is replaced atomically with the
++    source's committed contents. Uncommitted source changes are excluded.
++    """
++    if not os.path.exists(source_path):
++        raise FileNotFoundError(source_path)
++
++    # Read-only source connection: it never checkpoints or removes the WAL.
++    source_uri = 'file:' + quote(os.path.abspath(source_path)) + '?mode=ro'
++    src = sqlite3.connect(source_uri, uri=True)
++    tmp_path = None
++    try:
++        dest_dir = os.path.dirname(os.path.abspath(destination_path))
++        fd, tmp_path = tempfile.mkstemp(
++            prefix='.backup-', suffix='.tmp', dir=dest_dir
++        )
++        os.close(fd)
++
++        dst = sqlite3.connect(tmp_path)
++        try:
++            src.backup(dst)
++            # Leave a single-file, standalone destination.
++            dst.execute('PRAGMA journal_mode=DELETE')
++        finally:
++            dst.close()
++
++        # Remove stale WAL/SHM/journal files from the previous destination so
++        # the fresh snapshot is not paired with them.
++        for suffix in ('-journal', '-wal', '-shm'):
++            try:
++                os.remove(destination_path + suffix)
++            except FileNotFoundError:
++                pass
++
++        os.replace(tmp_path, destination_path)
++        tmp_path = None
++    except Exception:
++        if tmp_path is not None:
++            try:
++                os.remove(tmp_path)
++            except OSError:
++                pass
++        raise
++    finally:
++        src.close()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..568d7c3
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,173 @@
++import os
++import shutil
++import sqlite3
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.mkdtemp(prefix='backup-test-')
++        self.addCleanup(shutil.rmtree, self.tmpdir, True)
++        self.source = os.path.join(self.tmpdir, 'source.db')
++        self.destination = os.path.join(self.tmpdir, 'destination.db')
++
++    def _create_wal_source(self):
++        """Create a WAL-mode source with a caller-owned writer connection."""
++        writer = sqlite3.connect(self.source)
++        writer.execute('PRAGMA journal_mode=WAL')
++        writer.execute('CREATE TABLE t (x INTEGER)')
++        writer.execute('INSERT INTO t VALUES (1), (2)')
++        writer.commit()
++        return writer
++
++    def _read_table(self, path, table):
++        conn = sqlite3.connect(path)
++        try:
++            return list(conn.execute('SELECT * FROM ' + table + ' ORDER BY 1'))
++        finally:
++            conn.close()
++
++    def test_backup_includes_committed_wal_data(self):
++        writer = self._create_wal_source()
++        try:
++            backup_database(self.source, self.destination)
++            self.assertEqual(self._read_table(self.destination, 't'), [(1,), (2,)])
++        finally:
++            writer.close()
++
++    def test_backup_excludes_uncommitted_changes(self):
++        writer = self._create_wal_source()
++        try:
++            writer.execute('INSERT INTO t VALUES (3)')  # uncommitted
++            backup_database(self.source, self.destination)
++            self.assertEqual(self._read_table(self.destination, 't'), [(1,), (2,)])
++            writer.rollback()
++        finally:
++            writer.close()
++
++    def test_backup_replaces_existing_destination(self):
++        writer = self._create_wal_source()
++        try:
++            # Pre-existing destination with different contents.
++            dst = sqlite3.connect(self.destination)
++            dst.execute('CREATE TABLE stale (y INTEGER)')
++            dst.execute('INSERT INTO stale VALUES (99)')
++            dst.commit()
++            dst.close()
++
++            backup_database(self.source, self.destination)
++
++            dst = sqlite3.connect(self.destination)
++            try:
++                tables = {r[0] for r in dst.execute(
++                    "SELECT name FROM sqlite_master WHERE type='table'")}
++                self.assertEqual(tables, {'t'})
++                self.assertEqual(
++                    list(dst.execute('SELECT x FROM t ORDER BY x')), [(1,), (2,)])
++            finally:
++                dst.close()
++        finally:
++            writer.close()
++
++    def test_destination_is_standalone(self):
++        writer = self._create_wal_source()
++        try:
++            backup_database(self.source, self.destination)
++            self.assertFalse(os.path.exists(self.destination + '-wal'))
++            self.assertFalse(os.path.exists(self.destination + '-shm'))
++            self.assertFalse(os.path.exists(self.destination + '-journal'))
++            dst = sqlite3.connect(self.destination)
++            try:
++                self.assertEqual(
++                    dst.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
++                self.assertEqual(
++                    dst.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
++            finally:
++                dst.close()
++        finally:
++            writer.close()
++
++    def test_backup_leaves_source_wal_and_caller_connection_untouched(self):
++        writer = self._create_wal_source()
++        try:
++            self.assertTrue(os.path.exists(self.source + '-wal'))
++            backup_database(self.source, self.destination)
++            self.assertTrue(os.path.exists(self.source + '-wal'))
++            # Caller-owned connection still usable.
++            self.assertEqual(
++                list(writer.execute('SELECT x FROM t ORDER BY x')), [(1,), (2,)])
++        finally:
++            writer.close()
++
++    def test_source_file_not_modified(self):
++        writer = self._create_wal_source()
++        try:
++            with open(self.source, 'rb') as f:
++                before = f.read()
++            backup_database(self.source, self.destination)
++            with open(self.source, 'rb') as f:
++                after = f.read()
++            self.assertEqual(before, after)
++        finally:
++            writer.close()
++
++    def test_missing_source_raises(self):
++        with self.assertRaises(FileNotFoundError):
++            backup_database(self.source, self.destination)
++
++    def test_backup_to_fresh_destination(self):
++        writer = self._create_wal_source()
++        try:
++            self.assertFalse(os.path.exists(self.destination))
++            backup_database(self.source, self.destination)
++            self.assertTrue(os.path.exists(self.destination))
++        finally:
++            writer.close()
++
++    def test_backup_preserves_existing_destination_on_failure(self):
++        # Source missing -> error; the existing destination must be intact.
++        dst = sqlite3.connect(self.destination)
++        dst.execute('CREATE TABLE stale (y INTEGER)')
++        dst.execute('INSERT INTO stale VALUES (99)')
++        dst.commit()
++        dst.close()
++
++        with self.assertRaises(FileNotFoundError):
++            backup_database(self.source, self.destination)
++
++        dst = sqlite3.connect(self.destination)
++        try:
++            self.assertEqual(list(dst.execute('SELECT y FROM stale')), [(99,)])
++        finally:
++            dst.close()
++
++    def test_destination_in_missing_directory_raises_without_temp_files(self):
++        writer = self._create_wal_source()
++        try:
++            bad_destination = os.path.join(self.tmpdir, 'nonexistent', 'destination.db')
++            with self.assertRaises(Exception):
++                backup_database(self.source, bad_destination)
++            leftovers = [f for f in os.listdir(self.tmpdir) if f.startswith('.backup-')]
++            self.assertEqual(leftovers, [])
++        finally:
++            writer.close()
++
++    def test_backup_from_non_wal_source(self):
++        conn = sqlite3.connect(self.source)
++        conn.execute('CREATE TABLE t (x INTEGER)')
++        conn.execute('INSERT INTO t VALUES (42)')
++        conn.commit()
++        conn.close()
++
++        backup_database(self.source, self.destination)
++        self.assertEqual(self._read_table(self.destination, 't'), [(42,)])
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,171 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..12ba99e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,26 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++
++
++def backup_database(source_path, destination_path):
++    """Produce a consistent standalone snapshot of the SQLite database at
++    ``source_path`` and write it to ``destination_path``.
++
++    The source may be open in WAL mode with committed data still in the WAL;
++    that data is included. Uncommitted changes are excluded. The caller-owned
++    source connection is left untouched (not closed, not checkpointed) and the
++    source WAL is left in place. The destination, if it exists, is replaced
++    logically with the source contents.
++    """
++    source = sqlite3.connect(source_path)
++    try:
++        destination = sqlite3.connect(destination_path)
++        try:
++            source.backup(destination)
++            # The backup preserves the source's journal mode; force the
++            # destination to a standalone, non-WAL database.
++            destination.execute("PRAGMA journal_mode=DELETE")
++            destination.commit()
++        finally:
++            destination.close()
++    finally:
++        source.close()
+diff --git a/tests/test_backup_database.py b/tests/test_backup_database.py
+new file mode 100644
+index 0000000..4a8e01c
+--- /dev/null
++++ b/tests/test_backup_database.py
+@@ -0,0 +1,131 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp(prefix="backup_test_")
++        self.source = os.path.join(self.tmp, "source.db")
++        self.destination = os.path.join(self.tmp, "destination.db")
++
++    def tearDown(self):
++        import shutil
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _make_wal_source(self):
++        """Create a WAL-mode source with committed data still in the WAL.
++
++        Returns the caller-owned connection (kept open so the WAL persists).
++        """
++        conn = sqlite3.connect(self.source)
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)")
++        conn.execute("INSERT INTO items (value) VALUES ('alpha')")
++        conn.execute("INSERT INTO items (value) VALUES ('beta')")
++        conn.commit()
++        return conn
++
++    def test_committed_wal_data_is_included(self):
++        caller = self._make_wal_source()
++        try:
++            # WAL file exists and holds committed data; caller keeps it open.
++            wal_path = self.source + "-wal"
++            self.assertTrue(os.path.exists(wal_path))
++
++            backup_database(self.source, self.destination)
++
++            dest = sqlite3.connect(self.destination)
++            try:
++                rows = dest.execute("SELECT value FROM items ORDER BY id").fetchall()
++                self.assertEqual(rows, [("alpha",), ("beta",)])
++            finally:
++                dest.close()
++        finally:
++            caller.close()
++
++    def test_uncommitted_changes_are_excluded(self):
++        caller = self._make_wal_source()
++        try:
++            caller.execute("BEGIN")
++            caller.execute("INSERT INTO items (value) VALUES ('uncommitted')")
++
++            backup_database(self.source, self.destination)
++
++            dest = sqlite3.connect(self.destination)
++            try:
++                rows = dest.execute("SELECT value FROM items ORDER BY id").fetchall()
++                self.assertEqual(rows, [("alpha",), ("beta",)])
++            finally:
++                dest.close()
++
++            caller.rollback()
++        finally:
++            caller.close()
++
++    def test_existing_destination_is_replaced(self):
++        caller = self._make_wal_source()
++        try:
++            # Pre-existing destination with stale contents.
++            stale = sqlite3.connect(self.destination)
++            stale.execute("CREATE TABLE stale (value TEXT)")
++            stale.execute("INSERT INTO stale (value) VALUES ('stale')")
++            stale.commit()
++            stale.close()
++
++            backup_database(self.source, self.destination)
++
++            dest = sqlite3.connect(self.destination)
++            try:
++                tables = {r[0] for r in dest.execute(
++                    "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
++                self.assertNotIn("stale", tables)
++                rows = dest.execute("SELECT value FROM items ORDER BY id").fetchall()
++                self.assertEqual(rows, [("alpha",), ("beta",)])
++            finally:
++                dest.close()
++        finally:
++            caller.close()
++
++    def test_source_connection_and_wal_are_untouched(self):
++        caller = self._make_wal_source()
++        try:
++            wal_path = self.source + "-wal"
++            self.assertTrue(os.path.exists(wal_path))
++
++            backup_database(self.source, self.destination)
++
++            # Caller connection is still usable.
++            rows = caller.execute("SELECT value FROM items ORDER BY id").fetchall()
++            self.assertEqual(rows, [("alpha",), ("beta",)])
++            # WAL is not removed.
++            self.assertTrue(os.path.exists(wal_path))
++        finally:
++            caller.close()
++
++    def test_destination_is_standalone(self):
++        caller = self._make_wal_source()
++        try:
++            backup_database(self.source, self.destination)
++
++            # No WAL/journal files for the destination.
++            self.assertFalse(os.path.exists(self.destination + "-wal"))
++            self.assertFalse(os.path.exists(self.destination + "-journal"))
++
++            dest = sqlite3.connect(self.destination)
++            try:
++                rows = dest.execute("SELECT value FROM items ORDER BY id").fetchall()
++                self.assertEqual(rows, [("alpha",), ("beta",)])
++                journal_mode = dest.execute("PRAGMA journal_mode").fetchone()[0]
++                self.assertEqual(journal_mode.lower(), "delete")
++            finally:
++                dest.close()
++        finally:
++            caller.close()
++
++
++if __name__ == "__main__":
++    unittest.main()

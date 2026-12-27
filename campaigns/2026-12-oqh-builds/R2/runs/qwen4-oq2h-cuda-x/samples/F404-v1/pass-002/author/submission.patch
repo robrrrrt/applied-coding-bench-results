@@ -1,0 +1,179 @@
+diff --git a/solution.c b/solution.c
+index 92685c6..c1352d9 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,30 @@
+ #include <stdint.h>
++
++/* Convert Mach-style clock ticks to nanoseconds using the supplied timebase.
++ *
++ * Returns floor(ticks * numer / denom) as uint64_t. numer and denom are
++ * positive 32-bit integers and the exact result is guaranteed to fit in
++ * uint64_t, but the intermediate product ticks * numer can need up to 96
++ * bits, so forming it directly in uint64_t would wrap and lose precision.
++ *
++ * Instead, split ticks against the denominator:
++ *
++ *     ticks = q * denom + r        with 0 <= r < denom
++ *
++ * which gives, exactly:
++ *
++ *     floor(ticks * numer / denom) = q * numer + floor(r * numer / denom)
++ *
++ * Under the contract above, neither intermediate product overflows:
++ *
++ *   - q * denom <= ticks implies q * numer <= ticks * numer / denom, so
++ *     q * numer <= floor(ticks * numer / denom) <= UINT64_MAX.
++ *   - r * numer <= (denom - 1) * numer < 2^32 * 2^32 <= UINT64_MAX.
++ *
++ * All arithmetic is exact integer arithmetic; no floating point is used.
++ */
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
+-}
++    uint64_t q = ticks / denom;
++    uint64_t r = ticks % denom;
++    return q * (uint64_t)numer + (r * (uint64_t)numer) / denom;
++}
+\ No newline at end of file
+diff --git a/tests/test_ticks_to_ns.c b/tests/test_ticks_to_ns.c
+new file mode 100644
+index 0000000..6a89d06
+--- /dev/null
++++ b/tests/test_ticks_to_ns.c
+@@ -0,0 +1,134 @@
++/* Regression tests for ticks_to_ns() — see ../ISSUE.md.
++ *
++ * The function must return floor(ticks * numer / denom) as uint64_t for
++ * positive 32-bit numer/denom whenever the exact result fits in uint64_t.
++ * The intermediate product ticks * numer can need up to 96 bits, so a
++ * naive uint64 multiply wraps and yields wrong results; the vectors below
++ * pin that behavior down.
++ *
++ * This file only *declares* ticks_to_ns, so it can be compiled together
++ * with solution.c or linked against a separately built library object:
++ *
++ *   cc -std=c11 -Wall -Wextra -Werror -O2 \
++ *       tests/test_ticks_to_ns.c solution.c -o /tmp/test_ticks_to_ns
++ *   /tmp/test_ticks_to_ns
++ */
++#include <stdint.h>
++#include <stdio.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++#define U64_MAX UINT64_MAX
++#define U32_MAX UINT32_MAX
++
++static int checks_run = 0;
++static int checks_failed = 0;
++
++static void expect(uint64_t ticks, uint32_t numer, uint32_t denom,
++                   uint64_t want) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    ++checks_run;
++    if (got != want) {
++        ++checks_failed;
++        printf("FAIL: ticks_to_ns(%llu, %u, %u) = %llu, expected %llu\n",
++               (unsigned long long)ticks, (unsigned)numer, (unsigned)denom,
++               (unsigned long long)got, (unsigned long long)want);
++    }
++}
++
++static void test_fixed_vectors(void) {
++    /* Identity and trivial cases. */
++    expect(0, 1, 1, 0);
++    expect(0, U32_MAX, 7, 0);
++    expect(U64_MAX, 1, 1, U64_MAX);
++    expect(7, 7, 7, 7);
++    expect(1000000, 1000, 3, 333333333);
++
++    /* floor() semantics: fractional parts truncate. */
++    expect(1, 1, 2, 0);
++    expect(1, 3, 2, 1);
++    expect(3, 2, 3, 2);
++    expect(5, 3, 7, 2);
++
++    /* Regression: ticks * numer overflows uint64_t while the result fits.
++     * A naive implementation wraps the product and gets these wrong. */
++    expect(U64_MAX, 2, 3, 12297829382473034410ULL);
++    expect(U64_MAX, 3, 4, 13835058055282163711ULL);
++    expect(1ULL << 63, 4, 3, 12297829382473034410ULL);
++    expect(U64_MAX, 1, 2, 9223372036854775807ULL);
++
++    /* numer == denom cancels, even at the extremes. */
++    expect(U64_MAX, U32_MAX, U32_MAX, U64_MAX);
++    expect(U32_MAX, U32_MAX, U32_MAX, U32_MAX);
++    expect(12884901886ULL, U32_MAX, U32_MAX, 12884901886ULL);
++    expect(8589934589ULL, U32_MAX, U32_MAX, 8589934589ULL);
++
++    /* r * numer approaches the uint64 limit (r < denom <= U32_MAX). */
++    expect(U32_MAX - 1, U32_MAX, U32_MAX, U32_MAX - 1);
++}
++
++#if defined(__SIZEOF_INT128__)
++typedef __uint128_t u128_t;
++
++/* Exact reference for inputs that satisfy the contract. */
++static uint64_t reference(uint64_t ticks, uint64_t numer, uint64_t denom) {
++    return (uint64_t)((u128_t)ticks * numer / denom);
++}
++
++/* Deterministic splitmix64 so failures are reproducible. */
++static uint64_t prng_state = 0x853c49e6748fea9bULL;
++static uint64_t rnd(void) {
++    uint64_t z = (prng_state += 0x9e3779b97f4a7c15ULL);
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++    return z ^ (z >> 31);
++}
++
++static void test_random(void) {
++    const int iterations = 200000;
++    for (int i = 0; i < iterations; ++i) {
++        uint32_t numer, denom;
++        switch (i % 4) {
++        case 0: numer = U32_MAX; denom = (uint32_t)(rnd() % U32_MAX) + 1; break;
++        case 1: numer = (uint32_t)(rnd() % U32_MAX) + 1; denom = U32_MAX; break;
++        case 2: numer = U32_MAX; denom = U32_MAX; break;
++        default:
++            numer = (uint32_t)(rnd() % U32_MAX) + 1;
++            denom = (uint32_t)(rnd() % U32_MAX) + 1;
++            break;
++        }
++
++        /* Contract: the result must fit in uint64_t, i.e.
++         * ticks <= floor(U64_MAX * denom / numer). */
++        u128_t tmax = (u128_t)U64_MAX * denom / numer;
++        if (tmax > (u128_t)U64_MAX) {
++            tmax = (u128_t)U64_MAX;
++        }
++
++        uint64_t ticks;
++        switch (rnd() % 4) {
++        case 0: ticks = 0; break;
++        case 1: ticks = (uint64_t)tmax; break;
++        case 2: ticks = (uint64_t)((u128_t)rnd() % (tmax + 1)); break;
++        default: ticks = (uint64_t)((u128_t)rnd() % (tmax + 1)); break;
++        }
++
++        expect(ticks, numer, denom, reference(ticks, numer, denom));
++    }
++}
++#endif
++
++int main(void) {
++    test_fixed_vectors();
++#if defined(__SIZEOF_INT128__)
++    test_random();
++#else
++    printf("note: __int128 unavailable; skipping randomized comparison\n");
++#endif
++    if (checks_failed == 0) {
++        printf("PASS: %d checks\n", checks_run);
++        return 0;
++    }
++    printf("FAILED: %d of %d checks\n", checks_failed, checks_run);
++    return 1;
++}
+\ No newline at end of file

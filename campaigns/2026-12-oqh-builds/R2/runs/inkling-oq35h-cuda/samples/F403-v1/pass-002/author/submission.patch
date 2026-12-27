@@ -1,0 +1,190 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..ad541c3 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,41 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    old = sock.gettimeout()
++    sock.setblocking(False)
++    out = []
+     try:
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(
++                sock.fileno(),
++                filter=select.KQ_FILTER_READ,
++                flags=select.KQ_EV_ADD | select.KQ_EV_ENABLE | select.KQ_EV_CLEAR,
++            )
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                remain = deadline - time.monotonic()
++                if remain <= 0:
++                    raise TimeoutError()
++                events = queue.control(None, 1, remain)
++                if not events:
++                    raise TimeoutError()
++                eof = bool(events[0].flags & select.KQ_EV_EOF)
++                # Drain everything currently available, including data that
++                # arrived before the EOF notification.
++                while True:
++                    try:
++                        data = sock.recv(4096)
++                    except BlockingIOError:
++                        break
++                    if not data:
++                        return b''.join(out)
++                    out.append(data)
++                if eof:
++                    # EOF was signalled but there is no more data to read.
++                    return b''.join(out)
++    finally:
++        sock.settimeout(old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d8e7600
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,123 @@
++import socket
++import threading
++import time
++import unittest
++
++from solution import read_to_eof
++
++
++def pair():
++    a, b = socket.socketpair()
++    return a, b
++
++
++def run_peer(b, chunks, delay=0.05, close=True):
++    """Send chunks from b, then close it (peer's writing side)."""
++    def _run():
++        for chunk in chunks:
++            b.sendall(chunk)
++            if delay:
++                time.sleep(delay)
++        if close:
++            b.close()
++    t = threading.Thread(target=_run, daemon=True)
++    t.start()
++    return t
++
++
++class ReadToEofTests(unittest.TestCase):
++    def test_eof_with_buffered_data(self):
++        # Regression: EV_EOF can accompany unread buffered bytes; they must not
++        # be discarded.
++        a, b = pair()
++        try:
++            b.sendall(b"buffered-data")
++            b.close()
++            self.assertEqual(read_to_eof(a, timeout=2), b"buffered-data")
++        finally:
++            a.close()
++
++    def test_empty_stream_returns_empty_bytes(self):
++        a, b = pair()
++        try:
++            b.close()
++            self.assertEqual(read_to_eof(a, timeout=2), b"")
++        finally:
++            a.close()
++
++    def test_data_in_multiple_chunks(self):
++        a, b = pair()
++        try:
++            run_peer(b, [b"chunk1-", b"chunk2-", b"chunk3"])
++            self.assertEqual(read_to_eof(a, timeout=2), b"chunk1-chunk2-chunk3")
++        finally:
++            a.close()
++
++    def test_timeout_raises_and_restores_state(self):
++        a, b = pair()
++        try:
++            a.settimeout(0.5)
++            with self.assertRaises(TimeoutError):
++                read_to_eof(a, timeout=0.2)
++            self.assertEqual(a.gettimeout(), 0.5)
++        finally:
++            a.close()
++            b.close()
++
++    def test_restores_blocking_mode_on_return(self):
++        a, b = pair()
++        try:
++            self.assertIsNone(a.gettimeout())
++            b.sendall(b"x")
++            b.close()
++            self.assertEqual(read_to_eof(a, timeout=2), b"x")
++            self.assertIsNone(a.gettimeout())
++        finally:
++            a.close()
++
++    def test_restores_blocking_mode_on_error(self):
++        a, b = pair()
++        try:
++            self.assertIsNone(a.gettimeout())
++            with self.assertRaises(TimeoutError):
++                read_to_eof(a, timeout=0.2)
++            self.assertIsNone(a.gettimeout())
++        finally:
++            a.close()
++            b.close()
++
++    def test_socket_remains_open(self):
++        a, b = pair()
++        try:
++            b.sendall(b"x")
++            b.close()
++            read_to_eof(a, timeout=2)
++            self.assertNotEqual(a.fileno(), -1)
++        finally:
++            a.close()
++
++    def test_socket_remains_open_on_timeout(self):
++        a, b = pair()
++        try:
++            with self.assertRaises(TimeoutError):
++                read_to_eof(a, timeout=0.2)
++            self.assertNotEqual(a.fileno(), -1)
++        finally:
++            a.close()
++            b.close()
++
++    def test_nonblocking_socket_restored(self):
++        a, b = pair()
++        try:
++            a.setblocking(False)
++            self.assertEqual(a.gettimeout(), 0.0)
++            b.sendall(b"x")
++            b.close()
++            self.assertEqual(read_to_eof(a, timeout=2), b"x")
++            self.assertEqual(a.gettimeout(), 0.0)
++        finally:
++            a.close()
++
++
++if __name__ == "__main__":
++    unittest.main()

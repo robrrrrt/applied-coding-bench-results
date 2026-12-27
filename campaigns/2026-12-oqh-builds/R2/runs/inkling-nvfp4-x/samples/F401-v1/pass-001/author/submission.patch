@@ -1,0 +1,233 @@
+diff --git a/solution.py b/solution.py
+index a48dd01..459c2c6 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,46 @@
++import os
+ from pathlib import Path
+-def apply_event(root,index,relative_path,flags):
+-    result=dict(index);p=Path(root)/relative_path
+-    if p.is_file() and not p.is_symlink():result[relative_path]=p.read_text()
+-    else:result.pop(relative_path,None)
++
++MustScanSubDirs = 0x2  # bit 1
++
++
++def apply_event(root, index, relative_path, flags):
++    result = dict(index)
++    root_path = Path(root)
++    rel = relative_path.strip('/')
++
++    if flags & MustScanSubDirs:
++        prefix = rel
++        # Drop every existing entry at or under the affected subtree.
++        for key in list(result):
++            if key == prefix or key.startswith(prefix + '/'):
++                del result[key]
++
++        target = root_path / rel
++        if target.is_symlink():
++            return result
++
++        if target.is_dir():
++            for dirpath, dirnames, filenames in os.walk(target):
++                # Never descend into symlinked directories.
++                dirnames[:] = [
++                    d for d in dirnames
++                    if not (Path(dirpath) / d).is_symlink()
++                ]
++                for filename in filenames:
++                    file_path = Path(dirpath) / filename
++                    if file_path.is_symlink() or not file_path.is_file():
++                        continue
++                    key = file_path.relative_to(root_path).as_posix()
++                    result[key] = file_path.read_text(encoding='utf-8')
++        elif target.is_file():
++            result[rel] = target.read_text(encoding='utf-8')
++        # Otherwise the subtree is gone; old entries are already removed.
++        return result
++
++    target = root_path / rel
++    if target.is_file() and not target.is_symlink():
++        result[rel] = target.read_text(encoding='utf-8')
++    else:
++        result.pop(rel, None)
+     return result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..292e152
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,172 @@
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import apply_event, MustScanSubDirs
++
++
++class ApplyEventTestBase(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++
++    def write(self, rel, content):
++        path = self.root / rel
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(content, encoding='utf-8')
++        return path
++
++    def mkdir(self, rel):
++        (self.root / rel).mkdir(parents=True, exist_ok=True)
++
++    def symlink(self, rel, target):
++        path = self.root / rel
++        path.parent.mkdir(parents=True, exist_ok=True)
++        os.symlink(target, path)
++        return path
++
++
++class OrdinaryEventTests(ApplyEventTestBase):
++    def test_updates_existing_file(self):
++        self.write('a/b.txt', 'new')
++        result = apply_event(self.root, {'a/b.txt': 'old'}, 'a/b.txt', 0)
++        self.assertEqual(result, {'a/b.txt': 'new'})
++
++    def test_adds_new_file(self):
++        self.write('a/b.txt', 'content')
++        result = apply_event(self.root, {}, 'a/b.txt', 0)
++        self.assertEqual(result, {'a/b.txt': 'content'})
++
++    def test_removes_deleted_file(self):
++        result = apply_event(self.root, {'a/b.txt': 'old'}, 'a/b.txt', 0)
++        self.assertEqual(result, {})
++
++    def test_does_not_mutate_input_index(self):
++        self.write('a/b.txt', 'new')
++        index = {'a/b.txt': 'old', 'c/d.txt': 'keep'}
++        result = apply_event(self.root, index, 'a/b.txt', 0)
++        self.assertEqual(index, {'a/b.txt': 'old', 'c/d.txt': 'keep'})
++        self.assertIsNot(result, index)
++
++    def test_other_paths_retain_prior_values(self):
++        self.write('a/b.txt', 'new')
++        result = apply_event(self.root, {'a/b.txt': 'old', 'c/d.txt': 'keep'}, 'a/b.txt', 0)
++        self.assertEqual(result['c/d.txt'], 'keep')
++
++    def test_symlink_file_is_excluded(self):
++        self.write('real.txt', 'real')
++        self.symlink('link.txt', 'real.txt')
++        result = apply_event(self.root, {'link.txt': 'stale'}, 'link.txt', 0)
++        self.assertNotIn('link.txt', result)
++
++    def test_symlink_file_not_added(self):
++        self.write('real.txt', 'real')
++        self.symlink('link.txt', 'real.txt')
++        result = apply_event(self.root, {}, 'link.txt', 0)
++        self.assertNotIn('link.txt', result)
++
++    def test_symlink_to_outside_root_is_excluded(self):
++        outside = self.root.parent / 'outside-secret.txt'
++        outside.write_text('secret', encoding='utf-8')
++        try:
++            self.symlink('link.txt', str(outside))
++            result = apply_event(self.root, {}, 'link.txt', 0)
++            self.assertNotIn('link.txt', result)
++        finally:
++            outside.unlink()
++
++    def test_directory_path_removes_entry(self):
++        self.mkdir('a')
++        result = apply_event(self.root, {'a': 'stale'}, 'a', 0)
++        self.assertNotIn('a', result)
++
++
++class MustScanSubDirsTests(ApplyEventTestBase):
++    def test_refreshes_and_adds_nested_files(self):
++        self.write('a/b.txt', 'updated')
++        self.write('a/c/d.txt', 'nested')
++        index = {'a/b.txt': 'stale', 'a/c/d.txt': 'stale'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result['a/b.txt'], 'updated')
++        self.assertEqual(result['a/c/d.txt'], 'nested')
++
++    def test_removes_vanished_files(self):
++        self.write('a/b.txt', 'kept')
++        index = {'a/b.txt': 'stale', 'a/gone.txt': 'stale', 'a/c/gone2.txt': 'stale'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result, {'a/b.txt': 'kept'})
++
++    def test_deleted_subtree_removes_old_entries(self):
++        index = {'a/b.txt': 'old', 'a/c/d.txt': 'old', 'ab/e.txt': 'keep'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result, {'ab/e.txt': 'keep'})
++
++    def test_sibling_ab_unaffected(self):
++        self.write('a/b.txt', 'new')
++        self.write('ab/e.txt', 'sibling')
++        index = {'a/b.txt': 'old', 'ab/e.txt': 'old'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result['a/b.txt'], 'new')
++        self.assertEqual(result['ab/e.txt'], 'old')
++
++    def test_does_not_mutate_input_index(self):
++        self.write('a/b.txt', 'new')
++        index = {'a/b.txt': 'old', 'ab/e.txt': 'keep'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(index, {'a/b.txt': 'old', 'ab/e.txt': 'keep'})
++        self.assertIsNot(result, index)
++
++    def test_symlinked_directory_not_descended(self):
++        self.write('a/real.txt', 'real')
++        self.write('outside-dir/secret.txt', 'secret')
++        self.symlink('a/linkdir', str(self.root / 'outside-dir'))
++        index = {'a/real.txt': 'old', 'a/linkdir/secret.txt': 'stale'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result, {'a/real.txt': 'real'})
++
++    def test_symlinked_file_excluded(self):
++        self.write('a/real.txt', 'real')
++        self.write('a/target.txt', 'target')
++        self.symlink('a/link.txt', 'target.txt')
++        index = {'a/real.txt': 'old', 'a/link.txt': 'stale'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result, {'a/real.txt': 'real', 'a/target.txt': 'target'})
++
++    def test_symlink_to_outside_root_excluded(self):
++        outside = self.root.parent / 'outside-sub.txt'
++        outside.write_text('secret', encoding='utf-8')
++        try:
++            self.write('a/real.txt', 'real')
++            self.symlink('a/link.txt', str(outside))
++            index = {'a/real.txt': 'old', 'a/link.txt': 'stale'}
++            result = apply_event(self.root, index, 'a', MustScanSubDirs)
++            self.assertEqual(result, {'a/real.txt': 'real'})
++        finally:
++            outside.unlink()
++
++    def test_regular_file_target_with_must_scan(self):
++        self.write('a/b.txt', 'new')
++        result = apply_event(self.root, {'a/b.txt': 'old'}, 'a/b.txt', MustScanSubDirs)
++        self.assertEqual(result, {'a/b.txt': 'new'})
++
++    def test_deleted_regular_file_with_must_scan(self):
++        result = apply_event(self.root, {'a/b.txt': 'old'}, 'a/b.txt', MustScanSubDirs)
++        self.assertEqual(result, {})
++
++    def test_deeply_nested_files_recursed(self):
++        self.write('a/x/y/z/deep.txt', 'deep')
++        result = apply_event(self.root, {}, 'a', MustScanSubDirs)
++        self.assertEqual(result, {'a/x/y/z/deep.txt': 'deep'})
++
++    def test_other_subtrees_retain_prior_values(self):
++        self.write('a/b.txt', 'new')
++        self.write('b/c.txt', 'untouched')
++        index = {'a/b.txt': 'old', 'b/c.txt': 'old'}
++        result = apply_event(self.root, index, 'a', MustScanSubDirs)
++        self.assertEqual(result['b/c.txt'], 'old')
++
++
++if __name__ == '__main__':
++    unittest.main()

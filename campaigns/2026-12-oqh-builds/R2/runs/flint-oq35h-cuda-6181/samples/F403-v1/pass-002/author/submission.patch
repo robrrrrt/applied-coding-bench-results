@@ -1,0 +1,189 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..4440a15 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,41 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    old = sock.gettimeout()
++    sock.setblocking(False)
++    out = []
+     try:
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(
++                sock.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD
++            )
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
++            eof = False
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
++                if eof:
++                    # An EV_EOF may arrive while bytes are still buffered in the
++                    # receive queue; keep reading until the peer is really done.
++                    data = sock.recv(4096)
++                    if not data:
++                        return b"".join(out)
++                    out.append(data)
++                    continue
++                remain = deadline - time.monotonic()
++                if remain <= 0:
++                    raise TimeoutError()
++                events = queue.control(None, 1, remain)
++                if not events:
++                    raise TimeoutError()
++                if events[0].flags & select.KQ_EV_EOF:
++                    eof = True
++                    continue
++                data = sock.recv(4096)
++                if not data:
++                    return b"".join(out)
+                 out.append(data)
+-    finally:sock.settimeout(old)
++    finally:
++        sock.settimeout(old)
+diff --git a/test_read_to_eof.py b/test_read_to_eof.py
+new file mode 100644
+index 0000000..b3c390b
+--- /dev/null
++++ b/test_read_to_eof.py
+@@ -0,0 +1,122 @@
++import socket
++import threading
++import time
++import unittest
++
++from solution import read_to_eof
++
++
++def _serve_once(handler):
++    server = socket.socket()
++    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
++    server.bind(("127.0.0.1", 0))
++    server.listen(1)
++    port = server.getsockname()[1]
++
++    def run():
++        conn, _ = server.accept()
++        try:
++            handler(conn)
++        finally:
++            conn.close()
++        server.close()
++
++    thread = threading.Thread(target=run)
++    thread.start()
++    client = socket.create_connection(("127.0.0.1", port))
++    return client, thread
++
++
++class ReadToEofTests(unittest.TestCase):
++    def tearDown(self):
++        # Defensive: make sure no stray server threads are left running.
++        time.sleep(0.2)
++
++    def test_returns_buffered_bytes_accompanying_eof(self):
++        # Regression: an EV_EOF may arrive while bytes are still buffered;
++        # they must not be discarded.
++        def handler(conn):
++            conn.sendall(b"hello-tcp")
++            conn.close()
++
++        client, thread = _serve_once(handler)
++        try:
++            self.assertEqual(read_to_eof(client, timeout=2), b"hello-tcp")
++        finally:
++            client.close()
++            thread.join(timeout=5)
++
++    def test_unix_socketpair_data_then_close(self):
++        a, b = socket.socketpair()
++        b.sendall(b"hello")
++        b.close()
++        try:
++            self.assertEqual(read_to_eof(a, timeout=2), b"hello")
++        finally:
++            a.close()
++
++    def test_empty_stream_returns_empty_bytes(self):
++        def handler(conn):
++            conn.close()
++
++        client, thread = _serve_once(handler)
++        try:
++            self.assertEqual(read_to_eof(client, timeout=2), b"")
++        finally:
++            client.close()
++            thread.join(timeout=5)
++
++    def test_multiple_chunks_then_close(self):
++        def handler(conn):
++            conn.sendall(b"hello-")
++            time.sleep(0.05)
++            conn.sendall(b"world")
++            conn.close()
++
++        client, thread = _serve_once(handler)
++        try:
++            self.assertEqual(read_to_eof(client, timeout=2), b"hello-world")
++        finally:
++            client.close()
++            thread.join(timeout=5)
++
++    def test_large_payload_all_bytes_received(self):
++        payload = b"x" * (256 * 1024)
++
++        def handler(conn):
++            conn.sendall(payload)
++            conn.close()
++
++        client, thread = _serve_once(handler)
++        try:
++            self.assertEqual(read_to_eof(client, timeout=10), payload)
++        finally:
++            client.close()
++            thread.join(timeout=10)
++
++    def test_timeout_raises_timeout_error(self):
++        def handler(conn):
++            time.sleep(10)
++
++        client, thread = _serve_once(handler)
++        try:
++            with self.assertRaises(TimeoutError):
++                read_to_eof(client, timeout=0.5)
++        finally:
++            client.close()
++            thread.join(timeout=5)
++
++    def test_caller_socket_state_restored(self):
++        client, thread = _serve_once(lambda conn: (conn.close()))
++        try:
++            client.settimeout(5.0)
++            self.assertEqual(read_to_eof(client, timeout=2), b"")
++            self.assertEqual(client.gettimeout(), 5.0)
++            self.assertNotEqual(client.fileno(), -1)
++        finally:
++            client.close()
++            thread.join(timeout=5)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

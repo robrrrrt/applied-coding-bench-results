@@ -1,0 +1,365 @@
+diff --git a/solution.py b/solution.py
+index ab4560b..bc96baa 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,50 @@
+-import json,os,sys
++"""Spawn-safe worker startup.
++
++Importing this module is inert: no worker processes are created until
++``run_jobs`` is called.  ``run_jobs`` builds a ``spawn``-context pool,
++maps ``work`` over the input, and closes/joins the pool before returning,
++so the result is a list of ``(square, worker_pid)`` pairs in input order.
++
++The ``spawn`` start method is used explicitly (rather than relying on the
++platform default) so the behaviour is identical on macOS and Linux, and no
++``fork`` is involved.
++"""
++
++import json
++import os
++import sys
+ from multiprocessing import get_context
+-def work(value):return value*value,os.getpid()
+-POOL=get_context('spawn').Pool(2)
+-def run_jobs(values):return POOL.map(work,values)
+-if __name__=='__main__':print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
++
++
++def work(value):
++    """Return ``(value * value, pid_of_worker)``.
++
++    Defined at module scope so it is picklable by reference, which the
++    ``spawn`` start method requires when shipping the callable to workers.
++    """
++    return value * value, os.getpid()
++
++
++def run_jobs(values):
++    """Square every value using spawned worker processes.
++
++    Returns a list of ``(square, worker_pid)`` tuples in input order.  The
++    pool is created per call and is closed and joined before this function
++    returns, so no worker outlives the call.  Empty input yields an empty
++    list without spawning any worker.
++    """
++    values = list(values)
++    if not values:
++        return []
++
++    ctx = get_context('spawn')
++    pool = ctx.Pool(2)
++    try:
++        return pool.map(work, values)
++    finally:
++        pool.close()
++        pool.join()
++
++
++if __name__ == '__main__':
++    print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..21e92d5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,299 @@
++"""Regression tests for spawn-safe worker startup (solution.py).
++
++These tests cover the bug where importing ``solution`` started worker
++processes at module scope.  Under the ``spawn`` start method every child
++re-imports the parent's main module, so a module-level pool caused
++recursive process explosion.  The fix makes import inert and creates the
++pool inside ``run_jobs``.
++
++Anything that actually spawns workers is exercised in a subprocess whose
++main module is a real, guarded file, so the tests behave the same whether
++they are run directly, via ``unittest``, or via ``pytest``.
++"""
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import unittest
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++SOLUTION = os.path.join(HERE, 'solution.py')
++
++# Make ``solution`` importable no matter how the test suite is launched.
++if HERE not in sys.path:
++    sys.path.insert(0, HERE)
++
++
++# ---------------------------------------------------------------------------
++# Subprocess helpers
++# ---------------------------------------------------------------------------
++
++def _run(args, timeout=90):
++    """Run ``args`` with ``HERE`` on PYTHONPATH; return (rc, stdout, stderr).
++
++    A ``None`` return code signals a timeout.
++    """
++    env = os.environ.copy()
++    env['PYTHONPATH'] = HERE + os.pathsep + env.get('PYTHONPATH', '')
++    try:
++        proc = subprocess.run(
++            args,
++            capture_output=True,
++            text=True,
++            timeout=timeout,
++            env=env,
++            cwd=HERE,
++        )
++        return proc.returncode, proc.stdout, proc.stderr
++    except subprocess.TimeoutExpired:
++        return None, '', 'subprocess timed out after %ss' % timeout
++
++
++def _write_temp_script(body):
++    """Write ``body`` to a temporary ``.py`` file and return its path."""
++    fd, path = tempfile.mkstemp(suffix='.py', prefix='solution_test_')
++    with os.fdopen(fd, 'w') as f:
++        f.write(body)
++    return path
++
++
++def _run_script(script, args=(), timeout=90):
++    """Run ``script`` as a real main module in a subprocess.
++
++    Returns ``(rc, stdout, stderr)``.  The temp file is removed afterwards.
++    """
++    path = _write_temp_script(script)
++    try:
++        return _run([sys.executable, path, *args], timeout=timeout)
++    finally:
++        os.unlink(path)
++
++
++# ---------------------------------------------------------------------------
++# Main-module scripts used by the tests (all guarded so spawned workers can
++# re-import them without re-running the test body).
++# ---------------------------------------------------------------------------
++
++_RUN_JOBS_SCRIPT = textwrap.dedent('''\
++    import json
++    import sys
++
++    import solution
++
++
++    if __name__ == '__main__':
++        values = json.loads(sys.argv[1])
++        print(json.dumps(solution.run_jobs(values)))
++''')
++
++_MAIN_PID_SCRIPT = textwrap.dedent('''\
++    import json
++    import os
++    import sys
++
++    import solution
++
++
++    if __name__ == '__main__':
++        values = json.loads(sys.argv[1])
++        result = solution.run_jobs(values)
++        print(json.dumps({'main_pid': os.getpid(), 'result': result}))
++''')
++
++_CHILDREN_SCRIPT = textwrap.dedent('''\
++    import json
++    import multiprocessing
++    import sys
++
++    import solution
++
++
++    if __name__ == '__main__':
++        values = json.loads(sys.argv[1])
++        solution.run_jobs(values)
++        print(json.dumps({'children': len(multiprocessing.active_children())}))
++''')
++
++_SPAWN_SPY_SCRIPT = textwrap.dedent('''\
++    import json
++    import sys
++
++    import solution
++
++    contexts = []
++    _real_get_context = solution.get_context
++
++
++    def _spy_get_context(name=None):
++        contexts.append(name)
++        return _real_get_context(name)
++
++
++    solution.get_context = _spy_get_context
++
++    if __name__ == '__main__':
++        values = json.loads(sys.argv[1])
++        result = solution.run_jobs(values)
++        print(json.dumps({'contexts': contexts, 'result': result}))
++''')
++
++_IMPORT_INERT_SCRIPT = textwrap.dedent('''\
++    import multiprocessing
++
++    created = []
++    real_get_context = multiprocessing.get_context
++
++
++    class _SpyContext:
++        def __init__(self, name):
++            self._real = real_get_context(name)
++
++        def Pool(self, *a, **k):
++            created.append('context.Pool')
++            raise AssertionError('worker pool created during import')
++
++        def Process(self, *a, **k):
++            created.append('context.Process')
++            raise AssertionError('worker process created during import')
++
++
++    def _spy_get_context(name=None):
++        return _SpyContext(name)
++
++
++    def _spy_pool(*a, **k):
++        created.append('Pool')
++        raise AssertionError('Pool created during import')
++
++
++    def _spy_process(*a, **k):
++        created.append('Process')
++        raise AssertionError('Process created during import')
++
++
++    multiprocessing.get_context = _spy_get_context
++    multiprocessing.Pool = _spy_pool
++    multiprocessing.Process = _spy_process
++
++    import solution
++
++    assert created == [], 'import triggered process creation: %r' % created
++    assert multiprocessing.active_children() == [], 'import left live children'
++    print('INERT')
++''')
++
++
++# ---------------------------------------------------------------------------
++# Tests
++# ---------------------------------------------------------------------------
++
++class TestImportIsInert(unittest.TestCase):
++    """Importing solution must not start any worker processes."""
++
++    def test_import_does_not_create_workers(self):
++        rc, out, err = _run_script(_IMPORT_INERT_SCRIPT)
++        self.assertEqual(rc, 0, 'importing solution was not inert:\n%s' % err)
++        self.assertIn('INERT', out)
++
++
++class TestPublicAPI(unittest.TestCase):
++    """The public API (work, run_jobs) is preserved."""
++
++    def test_module_exposes_run_jobs_and_work(self):
++        import solution
++        self.assertTrue(callable(solution.run_jobs))
++        self.assertTrue(callable(solution.work))
++
++    def test_work_squares_and_reports_current_pid(self):
++        import solution
++        square, pid = solution.work(7)
++        self.assertEqual(square, 49)
++        self.assertEqual(pid, os.getpid())
++
++
++class TestRunJobs(unittest.TestCase):
++    """run_jobs uses spawned workers and returns ordered (square, pid) pairs."""
++
++    def test_returns_squares_and_worker_pids_in_order(self):
++        values = [2, -3, 0, 4]
++        rc, out, err = _run_script(_RUN_JOBS_SCRIPT, [json.dumps(values)])
++        self.assertEqual(rc, 0, err)
++        result = json.loads(out.strip())
++        self.assertEqual([square for square, _ in result], [4, 9, 0, 16])
++        self.assertEqual(len(result), len(values))
++        for _square, pid in result:
++            self.assertIsInstance(pid, int)
++            self.assertGreater(pid, 0)
++
++    def test_handles_larger_input(self):
++        values = list(range(1, 11))
++        rc, out, err = _run_script(_RUN_JOBS_SCRIPT, [json.dumps(values)])
++        self.assertEqual(rc, 0, err)
++        result = json.loads(out.strip())
++        self.assertEqual(
++            [square for square, _ in result],
++            [v * v for v in values],
++        )
++
++    def test_worker_pids_differ_from_main_process(self):
++        rc, out, err = _run_script(_MAIN_PID_SCRIPT, [json.dumps([2, 3])])
++        self.assertEqual(rc, 0, err)
++        payload = json.loads(out.strip())
++        main_pid = payload['main_pid']
++        self.assertTrue(payload['result'])
++        for _square, pid in payload['result']:
++            self.assertNotEqual(pid, main_pid)
++
++    def test_empty_input_returns_empty_list(self):
++        rc, out, err = _run_script(_RUN_JOBS_SCRIPT, [json.dumps([])])
++        self.assertEqual(rc, 0, err)
++        self.assertEqual(json.loads(out.strip()), [])
++
++    def test_pool_is_closed_and_joined(self):
++        rc, out, err = _run_script(_CHILDREN_SCRIPT, [json.dumps([2, 3, 4])])
++        self.assertEqual(rc, 0, err)
++        payload = json.loads(out.strip())
++        self.assertEqual(
++            payload['children'], 0,
++            'worker processes outlived run_jobs',
++        )
++
++
++class TestUsesSpawnNotFork(unittest.TestCase):
++    """run_jobs must request the spawn context (never fork)."""
++
++    def test_run_jobs_requests_spawn_context(self):
++        rc, out, err = _run_script(_SPAWN_SPY_SCRIPT, [json.dumps([2, 3])])
++        self.assertEqual(rc, 0, err)
++        payload = json.loads(out.strip())
++        self.assertTrue(
++            payload['contexts'],
++            'run_jobs did not request a multiprocessing context',
++        )
++        for name in payload['contexts']:
++            self.assertEqual(name, 'spawn')
++
++
++class TestCLI(unittest.TestCase):
++    """The CLI prints the same array of pairs as JSON."""
++
++    def test_cli_prints_pairs_for_array(self):
++        rc, out, err = _run([sys.executable, SOLUTION, '[1, 2, 3]'])
++        self.assertEqual(rc, 0, err)
++        result = json.loads(out.strip())
++        self.assertEqual([square for square, _ in result], [1, 4, 9])
++        self.assertEqual(len(result), 3)
++        for _square, pid in result:
++            self.assertGreater(pid, 0)
++
++    def test_cli_empty_array(self):
++        rc, out, err = _run([sys.executable, SOLUTION, '[]'])
++        self.assertEqual(rc, 0, err)
++        self.assertEqual(json.loads(out.strip()), [])
++
++
++if __name__ == '__main__':
++    unittest.main()

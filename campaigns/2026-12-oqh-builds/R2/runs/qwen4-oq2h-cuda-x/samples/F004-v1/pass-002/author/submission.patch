@@ -1,0 +1,125 @@
+diff --git a/accounting.py b/accounting.py
+index 8dcc536..6e5e738 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -6,7 +6,8 @@ def distribution(samples):
+     samples.sort()
+     if not samples:
+         return {"count": 0, "p95": 0}
+-    return {"count": len(samples), "p95": samples[int((len(samples) - 1) * .95)]}
++    rank = math.ceil(0.95 * len(samples))
++    return {"count": len(samples), "p95": samples[rank - 1]}
+ 
+ 
+ def summarize(samples, threshold):
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..fe0b380
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "distribution selected p95 with samples[int((len(samples) - 1) * .95)], a floor-interpolation index, instead of the nearest-rank contract rank ceil(0.95*N) with 1-based ranks. For short lists the chosen rank is one too low: summarize([1, 2], 0) returned p95=1 (index 0) where the contract requires rank ceil(1.9)=2, i.e. p95=2; n=3..19 were likewise wrong, while n=1 and n=20/21 happened to agree. Fixed in distribution by selecting samples[math.ceil(0.95 * len(samples)) - 1], verified against an exact Fraction-based reference for n up to 200000."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "summarize copies the caller's samples into working = list(samples) and passes that buffer to distribution, which sorts it in place via samples.sort() before reading the percentile, so the p95 is always read from sorted data. summarize not calling sort directly is expected: in-place sorting of the working buffer is distribution's documented contract, and the list copy also guarantees the caller's samples are never mutated. No defect exists in summarize; none was changed."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index 191e769..e53e404 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,6 +1,88 @@
+ import unittest
+ from accounting import summarize, distribution
+ 
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+         self.assertEqual(summarize([1], 1), {"count": 1, "p95": 1, "slow": False})
++
++
++class NearestRankP95(unittest.TestCase):
++    """Contract: sort N samples, select rank ceil(0.95*N), ranks start at 1."""
++
++    def test_empty_input(self):
++        self.assertEqual(summarize([], 5), {"count": 0, "p95": 0, "slow": False})
++        self.assertEqual(distribution([]), {"count": 0, "p95": 0})
++
++    def test_single_sample(self):
++        # ceil(0.95*1) = 1 -> rank 1
++        self.assertEqual(summarize([7], 7), {"count": 1, "p95": 7, "slow": False})
++
++    def test_short_lists_use_nearest_rank(self):
++        # These are the ranks the old int((n-1)*0.95) formula got wrong.
++        self.assertEqual(summarize([1, 2], 0)["p95"], 2)  # ceil(1.9) = 2
++        self.assertEqual(summarize([1, 2, 3], 0)["p95"], 3)  # ceil(2.85) = 3
++        self.assertEqual(summarize([1, 2, 3, 4], 0)["p95"], 4)  # ceil(3.8) = 4
++        self.assertEqual(summarize([10, 20, 30, 40, 50], 0)["p95"], 50)  # ceil(4.75) = 5
++        self.assertEqual(summarize(list(range(1, 20)), 0)["p95"], 19)  # ceil(18.05) = 19
++
++    def test_rank_boundaries(self):
++        # Multiples of 20: ceil(0.95*n) is exact.
++        self.assertEqual(summarize(list(range(1, 21)), 0)["p95"], 19)  # ceil(19) = 19
++        self.assertEqual(summarize(list(range(1, 22)), 0)["p95"], 20)  # ceil(19.95) = 20
++        self.assertEqual(summarize(list(range(1, 101)), 0)["p95"], 95)  # n=100: ceil(95) = 95
++        self.assertEqual(summarize(list(range(1, 103)), 0)["p95"], 97)  # n=102: ceil(96.9) = 97
++        self.assertEqual(summarize(list(range(1, 1002)), 0)["p95"], 951)  # n=1001: ceil(950.95) = 951
++
++    def test_unsorted_input_is_sorted_before_selecting(self):
++        self.assertEqual(summarize([5, 1, 4, 2, 3], 0)["p95"], 5)
++        self.assertEqual(summarize([30, 10, 20], 0)["p95"], 30)
++
++    def test_duplicates_and_negatives(self):
++        self.assertEqual(summarize([-5, -1, -3], 0)["p95"], -1)
++        self.assertEqual(summarize([2, 2, 2, 2, 2], 2), {"count": 5, "p95": 2, "slow": False})
++
++
++class SlowFlag(unittest.TestCase):
++    def test_slow_only_when_strictly_greater(self):
++        # p95 == threshold -> not slow
++        self.assertEqual(summarize([1, 2, 3], 3), {"count": 3, "p95": 3, "slow": False})
++        # p95 > threshold -> slow
++        self.assertEqual(summarize([1, 2, 3], 2), {"count": 3, "p95": 3, "slow": True})
++        # p95 < threshold -> not slow
++        self.assertEqual(summarize([1, 2, 3], 10), {"count": 3, "p95": 3, "slow": False})
++
++    def test_empty_is_never_slow(self):
++        self.assertEqual(summarize([], -100), {"count": 0, "p95": 0, "slow": False})
++
++
++class CallerSamplesUnchanged(unittest.TestCase):
++    def test_summarize_does_not_mutate_caller_samples(self):
++        samples = [5, 3, 1, 4, 2]
++        original = list(samples)
++        result = summarize(samples, 0)
++        self.assertEqual(samples, original)
++        self.assertEqual(result["p95"], 5)
++
++    def test_summarize_does_not_mutate_empty_caller_list(self):
++        samples = []
++        summarize(samples, 0)
++        self.assertEqual(samples, [])
++
++
++class DistributionInPlaceContract(unittest.TestCase):
++    def test_distribution_sorts_working_buffer_in_place(self):
++        buffer = [3, 1, 2]
++        result = distribution(buffer)
++        self.assertEqual(buffer, [1, 2, 3])
++        self.assertEqual(result, {"count": 3, "p95": 3})
++
++    def test_distribution_summary_fields(self):
++        buffer = [4, 1, 3, 2]
++        result = distribution(buffer)
++        self.assertEqual(buffer, [1, 2, 3, 4])
++        self.assertEqual(result, {"count": 4, "p95": 4})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

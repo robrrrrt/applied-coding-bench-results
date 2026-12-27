@@ -1,0 +1,184 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..8de2bbe 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,29 @@
+ import zlib
++
++_WBITS = 16 + zlib.MAX_WBITS
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    data = b"".join(chunks)
++    if not data:
++        return b""
++
++    out = []
++    buffer = data
++    while True:
++        decoder = zlib.decompressobj(_WBITS)
++        try:
++            out.append(decoder.decompress(buffer))
++            tail = decoder.flush()
++        except zlib.error as exc:
++            raise ValueError(f"corrupt gzip data: {exc}") from exc
++        if not decoder.eof:
++            raise ValueError("truncated gzip data")
++        out[-1] += tail
++        buffer = decoder.unused_data
++        if not buffer:
++            break
++        if not buffer.strip(b"\x00"):
++            # Only zero padding may follow the final member.
++            break
++    return b"".join(out)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..06401a8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,140 @@
++import gzip
++import io
++import unittest
++
++from solution import decode_gzip
++
++
++def make_gzip(data, compresslevel=9):
++    buf = io.BytesIO()
++    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=compresslevel) as f:
++        f.write(data)
++    return buf.getvalue()
++
++
++def split_chunks(data, sizes):
++    chunks = []
++    pos = 0
++    i = 0
++    while pos < len(data):
++        size = sizes[i % len(sizes)]
++        chunks.append(data[pos:pos + size])
++        pos += size
++        i += 1
++    return chunks
++
++
++class DecodeGzipTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b"")
++        self.assertEqual(decode_gzip([b""]), b"")
++        self.assertEqual(decode_gzip([b"", b""]), b"")
++
++    def test_single_member(self):
++        member = make_gzip(b"hello world")
++        self.assertEqual(decode_gzip([member]), b"hello world")
++
++    def test_single_member_large_payload(self):
++        payload = bytes(range(256)) * 40
++        member = make_gzip(payload)
++        self.assertEqual(decode_gzip([member]), payload)
++
++    def test_single_member_compresslevel_1(self):
++        member = make_gzip(b"compressible" * 100, compresslevel=1)
++        self.assertEqual(decode_gzip([member]), b"compressible" * 100)
++
++    def test_single_member_chunk_split_midway(self):
++        member = make_gzip(b"chunk me please")
++        self.assertEqual(decode_gzip([member[:4], member[4:]]), b"chunk me please")
++
++    def test_single_member_chunk_split_in_footer(self):
++        member = make_gzip(b"footer split")
++        self.assertEqual(decode_gzip([member[:-6], member[-6:]]), b"footer split")
++
++    def test_single_member_chunk_split_in_header(self):
++        member = make_gzip(b"header split")
++        self.assertEqual(decode_gzip([member[:2], member[2:8], member[8:]]), b"header split")
++
++    def test_single_member_byte_by_byte(self):
++        member = make_gzip(b"byte by byte")
++        chunks = [member[i:i + 1] for i in range(len(member))]
++        self.assertEqual(decode_gzip(chunks), b"byte by byte")
++
++    def test_single_member_random_chunks(self):
++        member = make_gzip(b"random chunk boundaries here")
++        chunks = split_chunks(member, [1, 2, 3, 5, 7, 11])
++        self.assertEqual(decode_gzip(chunks), b"random chunk boundaries here")
++
++    def test_concatenated_members(self):
++        data = b"hello world" + b"bye world" + b"!"
++        members = [make_gzip(part) for part in (b"hello world", b"bye world", b"!")]
++        self.assertEqual(decode_gzip([b"".join(members)]), b"hello worldbye world!")
++
++    def test_concatenated_members_empty_middle(self):
++        members = [make_gzip(b"hello"), make_gzip(b""), make_gzip(b"world")]
++        self.assertEqual(decode_gzip([b"".join(members)]), b"helloworld")
++
++    def test_concatenated_members_only_empty(self):
++        members = [make_gzip(b"") for _ in range(3)]
++        self.assertEqual(decode_gzip([b"".join(members)]), b"")
++
++    def test_empty_member_between_real_members(self):
++        members = [make_gzip(b"first"), make_gzip(b""), make_gzip(b"last")]
++        self.assertEqual(decode_gzip([b"".join(members)]), b"firstlast")
++
++    def test_members_split_across_chunks(self):
++        members = [make_gzip(b"alpha"), make_gzip(b"beta"), make_gzip(b"gamma")]
++        stream = b"".join(members)
++        chunks = split_chunks(stream, [2, 3, 4, 6])
++        self.assertEqual(decode_gzip(chunks), b"alphabetagamma")
++
++    def test_zero_padding_at_end_permitted(self):
++        member = make_gzip(b"padding me")
++        for pad in (b"\x00", b"\x00\x00\x00\x00", b"\x00" * 13):
++            self.assertEqual(decode_gzip([member + pad]), b"padding me")
++
++    def test_zero_padding_after_multiple_members(self):
++        stream = make_gzip(b"one") + make_gzip(b"two") + b"\x00\x00\x00"
++        self.assertEqual(decode_gzip([stream]), b"onetwo")
++
++    def test_nonzero_trailing_garbage_rejected(self):
++        member = make_gzip(b"hello")
++        for garbage in (b"X", b"\x01\x02\x03", b"garbage data here"):
++            with self.assertRaises(ValueError):
++                decode_gzip([member + garbage])
++
++    def test_corrupt_checksum_rejected(self):
++        member = bytearray(make_gzip(b"hello world"))
++        member[-1] ^= 0xFF  # corrupt ISIZE
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(member)])
++        member = bytearray(make_gzip(b"hello world"))
++        member[-6] ^= 0xFF  # corrupt CRC
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(member)])
++
++    def test_truncated_member_rejected(self):
++        member = make_gzip(b"hello world")
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:-4]])
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:-1]])
++        with self.assertRaises(ValueError):
++            decode_gzip([member[:10]])
++
++    def test_bad_magic_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x00\x00\x00\x00\x00\x00\x00\x00"])
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x1f\x8b\x08\x00"])
++
++    def test_corrupt_second_member_rejected(self):
++        stream = make_gzip(b"first") + make_gzip(b"second")
++        corrupted = bytearray(stream)
++        corrupted[-5] ^= 0x01
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(corrupted)])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,256 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..fff2dad 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,22 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    """Normalize ``text`` with a tokenizer built by ``factory``.
++
++    ``factory`` is an injected boundary: it is called exactly once with the
++    caller's explicit ``trust_remote_code`` value (True or False) forwarded
++    unchanged in both ordinary and streaming mode, and no remote code is
++    executed here.  Ordinary calls return the normalized text; streaming
++    calls return an iterator whose concatenated strings are the same
++    normalized text, yielding one decoded token per piece (a single token may
++    map to several Unicode characters, so pieces are not single characters).
++    """
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++    if not stream:
++        return normalized
++
++    def stream_tokens():
++        for token in tokens:
++            yield tokenizer.decode([token])
++
++    return stream_tokens()
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..9132b33
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,216 @@
++"""Regression tests for tokenizer settings in streamed refinement (ISSUE.md).
++
++Covers:
++- ``factory(model, trust_remote_code=...)`` forwards the caller's explicit
++  True/False unchanged in both ordinary and streaming mode (the streaming
++  path used to drop the setting and pass False).
++- the tokenizer is loaded exactly once per ``refine()`` call (no double load,
++  no remote code executed: ``factory`` is an injected boundary).
++- ordinary refinement returns the normalized text.
++- streaming refinement returns an iterator whose concatenated strings are the
++  same normalized text, yielded one decoded token per piece; a single token
++  may map to several Unicode characters, so pieces are not single characters.
++
++Standard library only (``unittest``); no third-party packages required.
++"""
++
++import unittest
++
++from solution import refine
++
++# U+0301 COMBINING ACUTE ACCENT. "e" + this is one token that maps to two
++# Unicode code points, exercising the "one token -> several characters" case.
++COMBINING_ACUTE = chr(0x301)
++TWO_CHAR_TOKEN = "e" + COMBINING_ACUTE
++
++
++class RecordingFactory:
++    """Injected factory boundary: records every call, never runs remote code."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code=None):
++        self.calls.append((model, trust_remote_code))
++        return self.tokenizer
++
++
++class WordTokenizer:
++    """Identity round-trip tokenizer over whitespace-separated words."""
++
++    def __init__(self, words):
++        self.words = words
++        self.index = {word: i for i, word in enumerate(words)}
++        self.encoded = []
++        self.decoded = []
++
++    def encode(self, text):
++        self.encoded.append(text)
++        return [self.index[word] for word in text.split()]
++
++    def decode(self, tokens):
++        self.decoded.append(list(tokens))
++        return " ".join(self.words[token] for token in tokens)
++
++
++class MultiCharTokenizer:
++    """One token maps to several Unicode characters; encode is fixed for control."""
++
++    VOCAB = [TWO_CHAR_TOKEN, "abc", "x"]  # 2-char, 3-char and 1-char token strings
++
++    def __init__(self):
++        self.encoded = []
++        self.decoded = []
++
++    def encode(self, text):
++        self.encoded.append(text)
++        return [0, 1, 2]
++
++    def decode(self, tokens):
++        self.decoded.append(list(tokens))
++        return "".join(self.VOCAB[token] for token in tokens)
++
++
++class AdditiveTokenizer:
++    """Tokenizer whose decode concatenates token strings (additive) — the model
++    implied by ISSUE.md, where each token maps to a string and decode joins
++    them.  Per-token streaming pieces therefore concatenate exactly to the
++    normalized text."""
++
++    def __init__(self, vocab):
++        self.vocab = vocab  # list: token id -> token string
++
++    def encode(self, text):
++        return list(range(len(self.vocab)))
++
++    def decode(self, tokens):
++        return "".join(self.vocab[token] for token in tokens)
++
++
++class UpperTokenizer:
++    """decode() transforms the text, so the normalized text differs from input."""
++
++    def encode(self, text):
++        return list(text)
++
++    def decode(self, tokens):
++        return "".join(tokens).upper()
++
++
++class EmptyTokenizer:
++    def encode(self, text):
++        return []
++
++    def decode(self, tokens):
++        return ""
++
++
++class TestTrustRemoteCodeForwarding(unittest.TestCase):
++    def test_true_forwarded_in_ordinary_mode(self):
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", True, factory)
++        self.assertEqual(factory.calls, [("model-x", True)])
++
++    def test_true_forwarded_in_stream_mode(self):
++        # regression: streaming used to discard the caller's value and pass False
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", True, factory, stream=True)
++        self.assertEqual(factory.calls, [("model-x", True)])
++
++    def test_false_forwarded_in_ordinary_mode(self):
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", False, factory)
++        self.assertEqual(factory.calls, [("model-x", False)])
++
++    def test_false_forwarded_in_stream_mode(self):
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", False, factory, stream=True)
++        self.assertEqual(factory.calls, [("model-x", False)])
++
++    def test_factory_loaded_exactly_once_stream(self):
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", True, factory, stream=True)
++        self.assertEqual(len(factory.calls), 1)
++
++    def test_factory_loaded_exactly_once_ordinary(self):
++        factory = RecordingFactory(WordTokenizer(["a", "b"]))
++        refine("model-x", "a b", True, factory)
++        self.assertEqual(len(factory.calls), 1)
++
++
++class TestOrdinaryRefinement(unittest.TestCase):
++    def test_returns_normalized_text(self):
++        factory = RecordingFactory(WordTokenizer(["hello", "world"]))
++        result = refine("m", "hello world", False, factory)
++        self.assertIsInstance(result, str)
++        self.assertEqual(result, "hello world")
++
++    def test_encode_decode_run_on_factory_tokenizer(self):
++        tokenizer = WordTokenizer(["hello", "world"])
++        factory = RecordingFactory(tokenizer)
++        refine("m", "hello world", False, factory)
++        self.assertEqual(tokenizer.encoded, ["hello world"])
++        self.assertEqual(tokenizer.decoded, [[0, 1]])
++
++    def test_normalized_may_differ_from_input(self):
++        factory = RecordingFactory(UpperTokenizer())
++        self.assertEqual(refine("m", "hello", False, factory), "HELLO")
++
++
++class TestStreamedRefinement(unittest.TestCase):
++    def test_returns_iterator_not_string(self):
++        result = refine(
++            "m", "a b", True, RecordingFactory(WordTokenizer(["a", "b"])), stream=True
++        )
++        self.assertNotIsInstance(result, str)
++        self.assertTrue(hasattr(result, "__iter__"))
++        self.assertTrue(hasattr(result, "__next__"))
++
++    def test_concatenation_matches_ordinary_result(self):
++        # additive tokenizer: per-token pieces concatenate exactly to the
++        # normalized text returned by the ordinary path
++        vocab = ["ab", "cd", "ef"]
++        ordinary = refine("m", "x", False, RecordingFactory(AdditiveTokenizer(vocab)))
++        streamed = refine(
++            "m", "x", True, RecordingFactory(AdditiveTokenizer(vocab)), stream=True
++        )
++        self.assertEqual(ordinary, "abcdef")
++        self.assertEqual("".join(streamed), ordinary)
++
++    def test_yields_one_piece_per_token(self):
++        factory = RecordingFactory(MultiCharTokenizer())
++        pieces = list(refine("m", "anything", True, factory, stream=True))
++        self.assertEqual(pieces, [TWO_CHAR_TOKEN, "abc", "x"])
++
++    def test_multi_char_token_piece_is_not_split(self):
++        # regression: a token may map to several Unicode characters; the streamed
++        # piece must carry all of them, not one character per token
++        factory = RecordingFactory(MultiCharTokenizer())
++        pieces = list(refine("m", "anything", True, factory, stream=True))
++        self.assertEqual(pieces[0], TWO_CHAR_TOKEN)
++        self.assertEqual(len(pieces[0]), 2)
++        self.assertNotEqual(pieces, list(TWO_CHAR_TOKEN + "abcx"))
++
++    def test_stream_concatenation_equals_normalized(self):
++        ordinary = refine("m", "anything", False, RecordingFactory(MultiCharTokenizer()))
++        streamed = refine(
++            "m", "anything", True, RecordingFactory(MultiCharTokenizer()), stream=True
++        )
++        self.assertEqual(ordinary, TWO_CHAR_TOKEN + "abcx")
++        self.assertEqual("".join(streamed), ordinary)
++
++    def test_empty_text(self):
++        ordinary = refine("m", "", False, RecordingFactory(EmptyTokenizer()))
++        streamed = refine("m", "", True, RecordingFactory(EmptyTokenizer()), stream=True)
++        self.assertEqual(ordinary, "")
++        self.assertEqual("".join(streamed), "")
++
++    def test_stream_forwards_trust_remote_code(self):
++        factory = RecordingFactory(MultiCharTokenizer())
++        list(refine("m", "x", True, factory, stream=True))
++        self.assertEqual(factory.calls, [("m", True)])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

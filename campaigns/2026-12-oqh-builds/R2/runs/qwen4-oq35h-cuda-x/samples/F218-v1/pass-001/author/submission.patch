@@ -1,0 +1,178 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..94b1b76 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ __pycache__/
+ *.pyc
++test_solution
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..40bb069
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,15 @@
++CC ?= cc
++CFLAGS ?= -O2 -Wall -Wextra
++
++# solution.c is the library's single translation unit; the test binary
++# links it together with the test driver.
++test_solution: test_solution.c solution.c
++	$(CC) $(CFLAGS) -o $@ test_solution.c solution.c
++
++test: test_solution
++	./test_solution
++
++clean:
++	rm -f test_solution
++
++.PHONY: test clean
+\ No newline at end of file
+diff --git a/solution.c b/solution.c
+index afc8d8e..690cd4f 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,5 +1,7 @@
+ #include <stdint.h>
+ uint64_t gather_offset(uint32_t row, uint32_t stride, uint32_t column) {
+-    uint32_t base = row * stride;
+-    return base + column;
++    /* Widen to uint64_t before multiplying: row * stride in 32-bit
++     * arithmetic would wrap for large logical tensors. */
++    uint64_t base = (uint64_t)row * (uint64_t)stride;
++    return base + (uint64_t)column;
+ }
+diff --git a/test_solution.c b/test_solution.c
+new file mode 100644
+index 0000000..37b89fb
+--- /dev/null
++++ b/test_solution.c
+@@ -0,0 +1,127 @@
++/* Regression tests for gather_offset() in solution.c.
++ *
++ * Build & run:  make test
++ *     (or:  cc -O2 -Wall -Wextra -o test_solution test_solution.c solution.c
++ *            && ./test_solution )
++ *
++ * The original bug computed row * stride in uint32_t arithmetic, so the
++ * product wrapped at 2^32 before being widened. These tests pin down both
++ * the small-tensor behavior (unchanged) and the wide-tensor behavior
++ * (row * stride + column computed exactly, no intermediate truncation).
++ */
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++
++/* solution.c is the library's single translation unit and ships no header,
++ * so declare the public API here and link against solution.c. */
++uint64_t gather_offset(uint32_t row, uint32_t stride, uint32_t column);
++
++static int checks;
++static int failures;
++
++static void check(uint32_t row, uint32_t stride, uint32_t column,
++                  uint64_t expected) {
++    checks++;
++    uint64_t got = gather_offset(row, stride, column);
++    if (got != expected) {
++        failures++;
++        printf("FAIL: gather_offset(%" PRIu32 ", %" PRIu32 ", %" PRIu32 ")"
++               " = %" PRIu64 ", expected %" PRIu64 "\n",
++               row, stride, column, got, expected);
++    }
++}
++
++/* Independent oracle for the sweep. Where unsigned __int128 is available it
++ * computes the exact mathematical value; otherwise the 64-bit expression is
++ * exact for every input the problem guarantees (the true result fits in
++ * uint64_t). */
++static uint64_t reference(uint32_t row, uint32_t stride, uint32_t column) {
++#if defined(__SIZEOF_INT128__) && defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wpedantic"
++    return (uint64_t)((unsigned __int128)row * (unsigned __int128)stride
++                      + (unsigned __int128)column);
++#pragma GCC diagnostic pop
++#else
++    return (uint64_t)row * (uint64_t)stride + (uint64_t)column;
++#endif
++}
++
++static void check_against_reference(uint32_t row, uint32_t stride,
++                                    uint32_t column) {
++    check(row, stride, column, reference(row, stride, column));
++}
++
++static uint32_t lcg_state = 0x12345678u;
++static uint32_t lcg(void) {
++    lcg_state = lcg_state * 1664525u + 1013904223u;
++    return lcg_state;
++}
++
++int main(void) {
++    const uint32_t U32_MAX = 0xFFFFFFFFu;
++
++    /* --- Small tensors: supported behavior must be unchanged. --- */
++    check(0, 1, 0, 0);
++    check(1, 5, 3, 8);
++    check(2, 10, 3, 23);
++    check(0, U32_MAX, U32_MAX - 1, 4294967294u);
++    /* Product exactly UINT32_MAX: no overflow, old code was already right. */
++    check(2, 2147483647u, 0, 4294967294u);
++    check(65535, 65536, 65535, 4294967295u);
++
++    /* --- Wide tensors: the regression. row * stride overflows uint32_t. --- */
++    /* 65536 * 65536 == 2^32: wrapped to 0 in 32-bit arithmetic. */
++    check(65536, 65536, 0, 4294967296ull);
++    check(65536, 65536, 5, 4294967301ull);
++    /* 2 * 2^31 == 2^32 exactly. */
++    check(2, 2147483648u, 0, 4294967296ull);
++    /* Sum exceeds UINT32_MAX even though the product does not. */
++    check(1, U32_MAX, U32_MAX - 1, 8589934589ull);
++    check(3, 2147483648u, 1, 6442450945ull);
++    check(65537, 65536, 1, 4295032833ull);
++    /* Largest inputs: (2^32-1)^2 + (2^32-2), still fits in uint64_t. */
++    check(U32_MAX, U32_MAX, U32_MAX - 1, 18446744069414584319ull);
++
++    /* --- Deterministic grid around the wrap boundaries. --- */
++    {
++        static const uint32_t edges[] = {
++            0, 1, 2, 65535, 65536, 65537,
++            2147483647u, 2147483648u, 2147483649u,
++            4294967294u, 4294967295u
++        };
++        for (size_t i = 0; i < sizeof edges / sizeof edges[0]; i++) {
++            for (size_t j = 0; j < sizeof edges / sizeof edges[0]; j++) {
++                uint32_t row = edges[i];
++                uint32_t stride = edges[j];
++                if (stride == 0) {
++                    continue; /* column < stride requires stride >= 1 */
++                }
++                check_against_reference(row, stride, 0);
++                if (stride > 1) {
++                    check_against_reference(row, stride, 1);
++                    check_against_reference(row, stride, stride - 1);
++                }
++            }
++        }
++    }
++
++    /* --- Randomized sweep over the full uint32_t domain. --- */
++    for (int n = 0; n < 200000; n++) {
++        uint32_t row = lcg();
++        uint32_t stride = lcg();
++        if (stride == 0) {
++            stride = 1;
++        }
++        uint32_t column = lcg() % stride; /* column < stride */
++        check_against_reference(row, stride, column);
++    }
++
++    if (failures == 0) {
++        printf("PASS: %d checks\n", checks);
++        return 0;
++    }
++    printf("FAIL: %d of %d checks failed\n", failures, checks);
++    return 1;
++}
+\ No newline at end of file

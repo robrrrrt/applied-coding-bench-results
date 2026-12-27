@@ -1,0 +1,201 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..98f8a17 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,10 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    # Upsert: insert a new parent, or update the name of an existing one in
++    # place. Do NOT use INSERT OR REPLACE here -- it resolves the id conflict
++    # by DELETE + INSERT, and the DELETE fires the child table's
++    # ON DELETE CASCADE, destroying child rows on every rename.
++    connection.execute(
++        'INSERT INTO parent(id, name) VALUES (?, ?) '
++        'ON CONFLICT(id) DO UPDATE SET name = excluded.name',
++        (id, name),
++    )
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..bfac8dc
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,177 @@
++"""Regression tests for save_parent().
++
++The core bug: the original implementation used INSERT OR REPLACE, which
++resolves an id conflict by DELETE + INSERT. The DELETE fires the child
++table's ON DELETE CASCADE, so renaming a parent destroyed all of its
++child rows. The fix upserts (ON CONFLICT(id) DO UPDATE) so the row is
++updated in place and no cascade fires.
++
++Tests use only the standard library (unittest + sqlite3).
++"""
++
++import sqlite3
++import unittest
++
++from solution import save_parent
++
++SCHEMA = """
++CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
++CREATE TABLE child(
++    id INTEGER PRIMARY KEY,
++    parent_id REFERENCES parent(id) ON DELETE CASCADE,
++    value TEXT
++);
++"""
++
++
++def make_connection():
++    conn = sqlite3.connect(':memory:')
++    conn.execute('PRAGMA foreign_keys = ON')
++    conn.executescript(SCHEMA)
++    return conn
++
++
++class SaveParentTests(unittest.TestCase):
++    def setUp(self):
++        self.conn = make_connection()
++        self.addCleanup(self.conn.close)
++
++    def parents(self):
++        return self.conn.execute(
++            'SELECT id, name FROM parent ORDER BY id').fetchall()
++
++    def children(self, parent_id):
++        return self.conn.execute(
++            'SELECT id, parent_id, value FROM child '
++            'WHERE parent_id = ? ORDER BY id', (parent_id,)).fetchall()
++
++    # --- insert path -----------------------------------------------------
++
++    def test_creates_new_parent(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.commit()
++        self.assertEqual(self.parents(), [(1, 'alpha')])
++
++    def test_creates_multiple_parents(self):
++        save_parent(self.conn, 1, 'alpha')
++        save_parent(self.conn, 2, 'beta')
++        self.conn.commit()
++        self.assertEqual(self.parents(), [(1, 'alpha'), (2, 'beta')])
++
++    # --- update path -----------------------------------------------------
++
++    def test_updates_existing_parent_name_preserving_id(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.commit()
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.commit()
++        self.assertEqual(self.parents(), [(1, 'renamed')])
++
++    def test_returns_none(self):
++        self.assertIsNone(save_parent(self.conn, 1, 'alpha'))
++        self.assertIsNone(save_parent(self.conn, 1, 'beta'))
++
++    # --- the regression: children must survive a rename -------------------
++
++    def test_rename_preserves_child_rows(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'keep-me')")
++        self.conn.commit()
++
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.commit()
++
++        self.assertEqual(self.parents(), [(1, 'renamed')])
++        self.assertEqual(
++            self.children(1), [(10, 1, 'keep-me')])
++
++    def test_repeated_renames_preserve_child_rows(self):
++        save_parent(self.conn, 1, 'v0')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'keep-me')")
++        self.conn.commit()
++
++        for name in ('v1', 'v2', 'v3'):
++            save_parent(self.conn, 1, name)
++            self.conn.commit()
++            self.assertEqual(self.children(1), [(10, 1, 'keep-me')])
++
++        self.assertEqual(self.parents(), [(1, 'v3')])
++
++    def test_upsert_with_same_name_preserves_child_rows(self):
++        # INSERT OR REPLACE deleted children even when the name was
++        # unchanged; an in-place update must not either.
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'keep-me')")
++        self.conn.commit()
++
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.commit()
++
++        self.assertEqual(self.parents(), [(1, 'alpha')])
++        self.assertEqual(self.children(1), [(10, 1, 'keep-me')])
++
++    def test_rename_does_not_affect_other_parents_children(self):
++        save_parent(self.conn, 1, 'alpha')
++        save_parent(self.conn, 2, 'beta')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'a-child')")
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (20, 2, 'b-child')")
++        self.conn.commit()
++
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.commit()
++
++        self.assertEqual(self.children(1), [(10, 1, 'a-child')])
++        self.assertEqual(self.children(2), [(20, 2, 'b-child')])
++
++    def test_children_can_be_added_after_rename(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.commit()
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'new')")
++        self.conn.commit()
++        self.assertEqual(self.children(1), [(10, 1, 'new')])
++
++    # --- transaction ownership: the caller commits/rolls back -------------
++
++    def test_helper_does_not_commit(self):
++        save_parent(self.conn, 1, 'alpha')
++        # The helper must leave the caller's transaction open.
++        self.assertTrue(self.conn.in_transaction)
++
++    def test_caller_rollback_undoes_save_parent(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.rollback()
++        self.assertEqual(self.parents(), [])
++
++    def test_works_inside_callers_transaction(self):
++        # Parent, child, and rename all in one caller-owned transaction.
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'keep-me')")
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.commit()
++
++        self.assertEqual(self.parents(), [(1, 'renamed')])
++        self.assertEqual(self.children(1), [(10, 1, 'keep-me')])
++
++    def test_rollback_after_rename_restores_children(self):
++        save_parent(self.conn, 1, 'alpha')
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (10, 1, 'keep-me')")
++        self.conn.commit()
++
++        save_parent(self.conn, 1, 'renamed')
++        self.conn.rollback()
++
++        self.assertEqual(self.parents(), [(1, 'alpha')])
++        self.assertEqual(self.children(1), [(10, 1, 'keep-me')])
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

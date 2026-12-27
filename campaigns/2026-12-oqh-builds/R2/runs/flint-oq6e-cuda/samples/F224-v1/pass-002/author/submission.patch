@@ -1,0 +1,159 @@
+diff --git a/solution.py b/solution.py
+index 8971343..d28738d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -6,13 +6,17 @@ class Handler(BaseHTTPRequestHandler):
+         body=b'ok';self.send_response(200);self.end_headers();self.wfile.write(body)
+     def log_message(self,*args):pass
+ class Service:
+-    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
++    def __init__(self,path):
++        self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None;self.thread=None
+     def start(self):
+         self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+         self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
+         return self.server.server_port
+     def stop(self):
+-        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
++        server=self.server;thread=self.thread;self.server=None;self.thread=None
++        if server is None:return
++        server.shutdown();server.server_close();thread.join()
+     def change_port(self,port):
++        self.config['port']=port
+         data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
+-        if self.server:self.stop();return self.start()
++        if self.server is not None:self.stop();return self.start()
+\ No newline at end of file
+diff --git a/test_service.py b/test_service.py
+new file mode 100644
+index 0000000..652a706
+--- /dev/null
++++ b/test_service.py
+@@ -0,0 +1,126 @@
++import json
++import socket
++import tempfile
++import unittest
++import urllib.request
++from pathlib import Path
++
++from solution import Service
++
++
++def free_port():
++    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
++    s.bind(('127.0.0.1', 0))
++    port = s.getsockname()[1]
++    s.close()
++    return port
++
++
++class ServiceTests(unittest.TestCase):
++    def setUp(self):
++        self.tmpdir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmpdir.cleanup)
++        self.path = Path(self.tmpdir.name) / 'config.json'
++
++    def write_config(self, port, **extra):
++        data = {'port': port}
++        data.update(extra)
++        self.path.write_text(json.dumps(data))
++        return data
++
++    def read_config(self):
++        return json.loads(self.path.read_text())
++
++    def request(self, port):
++        with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=5) as resp:
++            return resp.status, resp.read()
++
++    def test_start_binds_saved_port_and_returns_actual_port(self):
++        port = free_port()
++        self.write_config(port)
++        svc = Service(str(self.path))
++        self.assertEqual(svc.start(), port)
++        self.assertEqual(self.request(port), (200, b'ok'))
++        svc.stop()
++
++    def test_start_with_zero_port_returns_ephemeral_port(self):
++        self.write_config(0)
++        svc = Service(str(self.path))
++        bound = svc.start()
++        self.assertGreater(bound, 0)
++        self.assertEqual(self.request(bound), (200, b'ok'))
++        svc.stop()
++
++    def test_new_service_uses_persisted_port_and_settings(self):
++        port = free_port()
++        self.write_config(port, host='example.com', workers=4)
++        svc = Service(str(self.path))
++        self.assertEqual(svc.start(), port)
++        cfg = self.read_config()
++        self.assertEqual(cfg['port'], port)
++        self.assertEqual(cfg['host'], 'example.com')
++        self.assertEqual(cfg['workers'], 4)
++        svc.stop()
++
++    def test_change_port_persists_and_restarts_on_new_port(self):
++        port_a = free_port()
++        port_b = free_port()
++        self.write_config(port_a)
++        svc = Service(str(self.path))
++        self.assertEqual(svc.start(), port_a)
++        self.assertEqual(svc.change_port(port_b), port_b)
++        self.assertEqual(self.read_config()['port'], port_b)
++        self.assertEqual(self.request(port_b), (200, b'ok'))
++        svc.stop()
++
++    def test_change_port_updates_in_memory_config_when_stopped(self):
++        port_a = free_port()
++        port_b = free_port()
++        self.write_config(port_a)
++        svc = Service(str(self.path))
++        svc.start()
++        svc.stop()
++        self.assertIsNone(svc.change_port(port_b))
++        self.assertEqual(self.read_config()['port'], port_b)
++        svc2 = Service(str(self.path))
++        self.assertEqual(svc2.start(), port_b)
++        svc2.stop()
++
++    def test_change_port_preserves_unrelated_settings(self):
++        port_a = free_port()
++        port_b = free_port()
++        self.write_config(port_a, host='example.com', workers=4, log_level='debug')
++        svc = Service(str(self.path))
++        svc.start()
++        svc.change_port(port_b)
++        svc.stop()
++        cfg = self.read_config()
++        self.assertEqual(cfg['port'], port_b)
++        self.assertEqual(cfg['host'], 'example.com')
++        self.assertEqual(cfg['workers'], 4)
++        self.assertEqual(cfg['log_level'], 'debug')
++
++    def test_stop_is_idempotent_and_service_remains_stopped(self):
++        port = free_port()
++        self.write_config(port)
++        svc = Service(str(self.path))
++        svc.start()
++        svc.stop()
++        svc.stop()
++        self.assertIsNone(svc.server)
++        self.assertIsNone(svc.thread)
++        self.assertIsNone(svc.change_port(port + 1))
++        self.assertIsNone(svc.server)
++
++    def test_stop_joins_server_thread(self):
++        port = free_port()
++        self.write_config(port)
++        svc = Service(str(self.path))
++        svc.start()
++        thread = svc.thread
++        svc.stop()
++        self.assertFalse(thread.is_alive())
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

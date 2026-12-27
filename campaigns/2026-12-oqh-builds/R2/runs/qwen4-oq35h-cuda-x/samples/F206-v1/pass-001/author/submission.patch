@@ -1,0 +1,231 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..1ec2798 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,32 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    """Raised by an engine that cannot serve a request."""
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    """Route ``prompt`` to the requested engine, falling back when unavailable.
++
++    ``requested`` is resolved through a single alias lookup. The public
++    ``model`` in the response body always stays the requested name. When the
++    request is served by an engine other than the resolved one, the body gains
++    ``serving_model_id`` and the headers gain ``x-serving-model``.
++    ``accounting['engine']`` always names the engine that actually served.
++    """
++    resolved = aliases.get(requested, requested)
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++        served = resolved
++    except Unavailable:
++        served = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if served != resolved:
++        body['serving_model_id'] = served
++        headers['x-serving-model'] = served
++
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': served, 'tokens': tokens},
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..9dd9f2f
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,181 @@
++"""Regression tests for the fallback engine identity rules."""
++
++import unittest
++
++from solution import Unavailable, complete
++
++
++class FakeEngine:
++    """Engine stub that records calls and can fail a fixed number of times."""
++
++    def __init__(self, text='text', tokens=7, raises=None, raise_times=1):
++        self.text = text
++        self.tokens = tokens
++        self.raises = raises
++        self.raise_times = raise_times
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        if self.raises is not None and len(self.calls) <= self.raise_times:
++            raise self.raises
++        return self.text, self.tokens
++
++
++class TestHappyPath(unittest.TestCase):
++    def test_direct_engine_no_alias(self):
++        engine = FakeEngine(text='hello', tokens=3)
++        result = complete('gpt', {}, {'gpt': engine}, 'backup', 'p')
++
++        self.assertEqual(result['body'], {'model': 'gpt', 'text': 'hello', 'tokens': 3})
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting'], {'engine': 'gpt', 'tokens': 3})
++        self.assertEqual(engine.calls, ['p'])
++
++    def test_alias_resolution_keeps_public_model_and_records_actual_engine(self):
++        engine = FakeEngine(text='hi', tokens=5)
++        result = complete('gpt', {'gpt': 'claude-opus'}, {'claude-opus': engine}, 'backup', 'p')
++
++        self.assertEqual(result['body']['model'], 'gpt')
++        self.assertEqual(result['accounting']['engine'], 'claude-opus')
++        self.assertEqual(engine.calls, ['p'])
++
++    def test_ordinary_alias_resolution_never_adds_serving_fields(self):
++        engine = FakeEngine()
++        result = complete('gpt', {'gpt': 'claude-opus'}, {'claude-opus': engine}, 'backup', 'p')
++
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertNotIn('x-serving-model', result['headers'])
++        self.assertEqual(result['headers'], {})
++
++    def test_empty_aliases_and_identity_alias(self):
++        engine = FakeEngine()
++        for aliases in ({}, {'gpt': 'gpt'}):
++            with self.subTest(aliases=aliases):
++                result = complete('gpt', aliases, {'gpt': engine}, 'backup', 'p')
++                self.assertNotIn('serving_model_id', result['body'])
++                self.assertEqual(result['headers'], {})
++                self.assertEqual(result['accounting']['engine'], 'gpt')
++
++    def test_fallback_engine_is_never_called_when_primary_succeeds(self):
++        primary = FakeEngine()
++        backup = FakeEngine()
++        complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++
++        self.assertEqual(backup.calls, [])
++
++    def test_return_shape_is_exactly_body_headers_accounting(self):
++        result = complete('gpt', {}, {'gpt': FakeEngine()}, 'backup', 'p')
++        self.assertEqual(set(result), {'body', 'headers', 'accounting'})
++        self.assertEqual(set(result['body']), {'model', 'text', 'tokens'})
++        self.assertEqual(set(result['accounting']), {'engine', 'tokens'})
++
++    def test_generated_text_and_token_counts_are_preserved_verbatim(self):
++        text = 'line one\nline two — ünicode ✓'
++        for tokens in (0, 1, 4096):
++            with self.subTest(tokens=tokens):
++                engine = FakeEngine(text=text, tokens=tokens)
++                result = complete('gpt', {}, {'gpt': engine}, 'backup', 'p')
++                self.assertIs(result['body']['text'], text)
++                self.assertEqual(result['body']['tokens'], tokens)
++                self.assertEqual(result['accounting']['tokens'], tokens)
++
++
++class TestFallbackToDifferentEngine(unittest.TestCase):
++    def test_fallback_adds_serving_model_id_and_header(self):
++        primary = FakeEngine(raises=Unavailable('down'))
++        backup = FakeEngine(text='from backup', tokens=11)
++        result = complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++
++        self.assertEqual(result['body'], {
++            'model': 'gpt',
++            'text': 'from backup',
++            'tokens': 11,
++            'serving_model_id': 'backup',
++        })
++        self.assertEqual(result['headers'], {'x-serving-model': 'backup'})
++        self.assertEqual(result['accounting'], {'engine': 'backup', 'tokens': 11})
++
++    def test_public_model_stays_requested_after_fallback(self):
++        primary = FakeEngine(raises=Unavailable('down'))
++        backup = FakeEngine()
++        result = complete('gpt-4o', {}, {'gpt-4o': primary, 'backup': backup}, 'backup', 'p')
++
++        self.assertEqual(result['body']['model'], 'gpt-4o')
++        self.assertNotEqual(result['body']['model'], result['body']['serving_model_id'])
++
++    def test_fallback_after_alias_resolution_reports_actual_engine(self):
++        aliased = FakeEngine(raises=Unavailable('down'))
++        backup = FakeEngine(text='b', tokens=2)
++        result = complete('gpt', {'gpt': 'claude-opus'},
++                          {'claude-opus': aliased, 'backup': backup}, 'backup', 'p')
++
++        self.assertEqual(result['body']['model'], 'gpt')
++        self.assertEqual(result['body']['serving_model_id'], 'backup')
++        self.assertEqual(result['headers']['x-serving-model'], 'backup')
++        self.assertEqual(result['accounting']['engine'], 'backup')
++        self.assertEqual(aliased.calls, ['p'])
++        self.assertEqual(backup.calls, ['p'])
++
++    def test_fallback_text_and_tokens_come_from_the_serving_engine(self):
++        primary = FakeEngine(text='primary', tokens=1, raises=Unavailable('down'))
++        backup = FakeEngine(text='backup', tokens=99)
++        result = complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++
++        self.assertEqual(result['body']['text'], 'backup')
++        self.assertEqual(result['body']['tokens'], 99)
++        self.assertEqual(result['accounting']['tokens'], 99)
++
++    def test_fallback_to_same_engine_as_resolved_adds_no_serving_fields(self):
++        """Alias resolves to the fallback engine, so it is not a *different* engine."""
++        flaky = FakeEngine(text='recovered', tokens=4, raises=Unavailable('blip'), raise_times=1)
++        result = complete('gpt', {'gpt': 'shared'}, {'shared': flaky}, 'shared', 'p')
++
++        self.assertEqual(result['body'], {'model': 'gpt', 'text': 'recovered', 'tokens': 4})
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting']['engine'], 'shared')
++        self.assertEqual(len(flaky.calls), 2)
++
++    def test_fallback_to_same_engine_as_requested_adds_no_serving_fields(self):
++        flaky = FakeEngine(text='recovered', tokens=4, raises=Unavailable('blip'), raise_times=1)
++        result = complete('gpt', {}, {'gpt': flaky}, 'gpt', 'p')
++
++        self.assertNotIn('serving_model_id', result['body'])
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting']['engine'], 'gpt')
++
++
++class TestErrorPropagation(unittest.TestCase):
++    def test_only_unavailable_activates_fallback(self):
++        for error in (ValueError('bad'), KeyError('k'), RuntimeError('boom')):
++            with self.subTest(error=type(error).__name__):
++                primary = FakeEngine(raises=error)
++                backup = FakeEngine()
++                with self.assertRaises(type(error)):
++                    complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++                self.assertEqual(backup.calls, [])
++
++    def test_fallback_unavailable_propagates(self):
++        primary = FakeEngine(raises=Unavailable('down'))
++        backup = FakeEngine(raises=Unavailable('also down'))
++        with self.assertRaises(Unavailable):
++            complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++        self.assertEqual(backup.calls, ['p'])
++
++    def test_fallback_other_error_propagates(self):
++        primary = FakeEngine(raises=Unavailable('down'))
++        backup = FakeEngine(raises=ValueError('bad backup'))
++        with self.assertRaises(ValueError):
++            complete('gpt', {}, {'gpt': primary, 'backup': backup}, 'backup', 'p')
++
++    def test_missing_engine_raises_key_error(self):
++        with self.assertRaises(KeyError):
++            complete('gpt', {}, {}, 'backup', 'p')
++
++    def test_unavailable_is_an_exception_subclass(self):
++        self.assertTrue(issubclass(Unavailable, Exception))
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

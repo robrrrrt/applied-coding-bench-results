@@ -1,0 +1,252 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..95bd114 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,46 @@
++"""Case-sensitive file index.
++
++``index_files(directory)`` returns a ``dict`` mapping each regular
++file's relative POSIX path (e.g. ``"docs/Readme.md"``) to its raw bytes.
++
++Filesystem path identity is preserved exactly: names are never
++lowercased, casefolded, or otherwise normalized, so on a case-sensitive
++volume ``Readme`` and ``README`` are distinct entries, including in
++nested directories.  Symlinks are excluded: symlinked files and broken
++symlinks are not indexed, and symlinked directories are not traversed
++(so cyclic symlinks cannot cause infinite recursion).
++"""
++
++import os
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    """Return ``{relative POSIX path: bytes}`` for regular files under *directory*.
++
++    *directory* may be a ``str`` or a ``pathlib.Path``.  A missing or
++    unlistable directory yields an empty mapping; unreadable files raise.
++    """
++    root = Path(directory)
++    index = {}
++    pending_dirs = [root]
++    while pending_dirs:
++        current = pending_dirs.pop()
++        file_paths = []
++        try:
++            with os.scandir(current) as entries:
++                for entry in entries:
++                    if entry.is_symlink():
++                        continue
++                    if entry.is_dir(follow_symlinks=False):
++                        pending_dirs.append(Path(entry.path))
++                    elif entry.is_file(follow_symlinks=False):
++                        file_paths.append(Path(entry.path))
++        except OSError:
++            # A directory that cannot be listed (missing or unreadable)
++            # contributes no files; this matches the lenient behavior of
++            # pathlib's rglob used by the original implementation.
++            continue
++        for path in file_paths:
++            index[path.relative_to(root).as_posix()] = path.read_bytes()
++    return index
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..010c87e
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,192 @@
++"""Regression tests for ``solution.index_files``.
++
++Run with either::
++
++    python3 -m unittest test_solution -v
++    python3 test_solution.py
++
++The headline regression is case folding: the original implementation
++called ``casefold()`` on every key, collapsing ``Readme`` and ``README``
++into one entry.  Tests that need two files differing only in case in the
++*same* directory are skipped automatically when the temporary directory
++does not live on a case-sensitive volume; the mixed-case key assertions
++guard the regression on any volume.
++"""
++
++import os
++import shutil
++import sys
++import tempfile
++import unittest
++import unicodedata
++from pathlib import Path
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from solution import index_files
++
++
++def write_file(path, data=b"x"):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_bytes(data)
++
++
++def volume_is_case_sensitive(directory):
++    """Return True if files differing only in case can coexist under *directory*."""
++    root = Path(directory)
++    upper = root / "CaseProbe"
++    lower = root / "caseprobe"
++    try:
++        upper.write_bytes(b"upper")
++        lower.write_bytes(b"lower")
++        # On a case-insensitive volume both writes hit the same file,
++        # so the first name now reads back the second's content.
++        return upper.read_bytes() == b"upper"
++    finally:
++        upper.unlink(missing_ok=True)
++        lower.unlink(missing_ok=True)
++
++
++class IndexFilesTest(unittest.TestCase):
++    def setUp(self):
++        self.root = Path(tempfile.mkdtemp(prefix="index-files-test-"))
++        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
++
++    # --- basic behavior --------------------------------------------------
++
++    def test_empty_directory(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_missing_directory_returns_empty(self):
++        self.assertEqual(index_files(self.root / "does-not-exist"), {})
++
++    def test_flat_files(self):
++        write_file(self.root / "alpha.txt", b"A")
++        write_file(self.root / "beta.txt", b"B")
++        self.assertEqual(
++            index_files(self.root), {"alpha.txt": b"A", "beta.txt": b"B"}
++        )
++
++    def test_nested_files_use_relative_posix_paths(self):
++        write_file(self.root / "a" / "b" / "c.txt", b"deep")
++        result = index_files(self.root)
++        self.assertEqual(result, {"a/b/c.txt": b"deep"})
++        for key in result:
++            self.assertFalse(key.startswith("/"))
++            self.assertFalse(key.startswith("./"))
++            self.assertNotIn("\\", key)
++
++    def test_values_are_bytes(self):
++        write_file(self.root / "f.bin", b"\x00\x01")
++        result = index_files(self.root)
++        self.assertIsInstance(next(iter(result.values())), bytes)
++
++    def test_binary_roundtrip(self):
++        data = bytes(range(256))
++        write_file(self.root / "bin.dat", data)
++        self.assertEqual(index_files(self.root), {"bin.dat": data})
++
++    def test_empty_file(self):
++        write_file(self.root / "empty", b"")
++        self.assertEqual(index_files(self.root), {"empty": b""})
++
++    def test_hidden_files_and_directories_included(self):
++        write_file(self.root / ".hidden", b"h")
++        write_file(self.root / ".config" / "settings", b"s")
++        self.assertEqual(
++            index_files(self.root),
++            {".hidden": b"h", ".config/settings": b"s"},
++        )
++
++    def test_accepts_str_or_path(self):
++        write_file(self.root / "f.txt", b"1")
++        expected = {"f.txt": b"1"}
++        self.assertEqual(index_files(str(self.root)), expected)
++        self.assertEqual(index_files(self.root), expected)
++
++    def test_special_characters_in_names(self):
++        write_file(self.root / "with space.txt", b"sp")
++        name = "ünïcode-éè.txt"
++        write_file(self.root / name, b"u")
++        result = index_files(self.root)
++        self.assertEqual(len(result), 2)
++        self.assertEqual(result["with space.txt"], b"sp")
++        keys = [unicodedata.normalize("NFC", k) for k in result]
++        self.assertIn(unicodedata.normalize("NFC", name), keys)
++
++    # --- case sensitivity (the regression) --------------------------------
++
++    def test_keys_preserve_case(self):
++        write_file(self.root / "Readme", b"1")
++        write_file(self.root / "MiXeD-CASE.TXT", b"2")
++        write_file(self.root / "sub" / "README", b"3")
++        self.assertEqual(
++            index_files(self.root),
++            {"Readme": b"1", "MiXeD-CASE.TXT": b"2", "sub/README": b"3"},
++        )
++
++    def test_case_variants_in_same_directory(self):
++        if not volume_is_case_sensitive(self.root):
++            self.skipTest(
++                "volume is case-insensitive; case-variant files cannot coexist"
++            )
++        write_file(self.root / "Readme", b"upper")
++        write_file(self.root / "README", b"caps")
++        write_file(self.root / "readme", b"lower")
++        write_file(self.root / "sub" / "Readme", b"nested")
++        write_file(self.root / "sub" / "README", b"nested-caps")
++        self.assertEqual(
++            index_files(self.root),
++            {
++                "Readme": b"upper",
++                "README": b"caps",
++                "readme": b"lower",
++                "sub/Readme": b"nested",
++                "sub/README": b"nested-caps",
++            },
++        )
++
++    # --- symlinks ----------------------------------------------------------
++
++    def test_symlink_to_file_excluded(self):
++        write_file(self.root / "real.txt", b"real")
++        os.symlink(self.root / "real.txt", self.root / "link.txt")
++        self.assertEqual(index_files(self.root), {"real.txt": b"real"})
++
++    def test_broken_symlink_excluded(self):
++        os.symlink(self.root / "missing-target", self.root / "broken")
++        self.assertEqual(index_files(self.root), {})
++
++    def test_symlink_to_directory_not_traversed(self):
++        write_file(self.root / "real" / "file.txt", b"x")
++        os.symlink(self.root / "real", self.root / "alias")
++        result = index_files(self.root)
++        self.assertEqual(result, {"real/file.txt": b"x"})
++        self.assertNotIn("alias", result)
++        self.assertNotIn("alias/file.txt", result)
++
++    def test_cyclic_symlink_terminates(self):
++        write_file(self.root / "file.txt", b"x")
++        os.symlink(self.root, self.root / "self-loop")
++        self.assertEqual(index_files(self.root), {"file.txt": b"x"})
++
++    def test_symlink_to_file_outside_tree_excluded(self):
++        outside = Path(tempfile.mkdtemp(prefix="index-files-outside-"))
++        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
++        write_file(outside / "secret.txt", b"s")
++        os.symlink(outside / "secret.txt", self.root / "external")
++        self.assertEqual(index_files(self.root), {})
++
++    # --- non-regular files ---------------------------------------------------
++
++    def test_fifo_excluded(self):
++        try:
++            os.mkfifo(self.root / "pipe")
++        except OSError as exc:  # pragma: no cover - environment dependent
++            self.skipTest(f"cannot create fifo: {exc}")
++        write_file(self.root / "real.txt", b"r")
++        self.assertEqual(index_files(self.root), {"real.txt": b"r"})
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

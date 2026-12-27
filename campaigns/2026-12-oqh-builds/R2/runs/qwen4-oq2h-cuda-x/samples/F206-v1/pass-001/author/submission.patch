@@ -1,0 +1,238 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..c5279dc 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,33 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    # Resolve the requested engine through exactly one alias lookup.
++    resolved = aliases.get(requested, requested)
++
++    # Track the engine that actually serves the request.
++    actual = resolved
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        # Only Unavailable activates fallback; any other error propagates.
++        # Errors raised by the fallback engine itself also propagate.
++        actual = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    # The public model name always stays the requested name.
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++
++    # Only when we fall back to a *different* actual engine do we expose the
++    # serving identity. Ordinary alias resolution must not add these fields.
++    if actual != resolved:
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': actual, 'tokens': tokens},
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..004bf1c
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,188 @@
++"""Regression tests for the fallback engine identity behavior.
++
++Covers every clause of the spec:
++- routing through a single alias lookup
++- only Unavailable activates fallback
++- public `model` stays the requested name
++- serving identity (body `serving_model_id` + `x-serving-model` header) appears
++  only on fallback to a *different* actual engine
++- `accounting.engine` always records the actual engine
++- generated text and token counts are preserved
++- fallback errors propagate
++"""
++
++import unittest
++
++from solution import Unavailable, complete
++
++
++class OkEngine:
++    """Engine that always succeeds."""
++
++    def __init__(self, text, tokens):
++        self._text = text
++        self._tokens = tokens
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        return self._text, self._tokens
++
++
++class UnavailableEngine:
++    """Engine that always raises Unavailable."""
++
++    def __init__(self):
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        raise Unavailable("engine unavailable")
++
++
++class BoomEngine:
++    """Engine that raises a non-Unavailable error."""
++
++    def generate(self, prompt):
++        raise ValueError("boom")
++
++
++class FlakyEngine:
++    """Raises Unavailable on the first call, succeeds afterwards."""
++
++    def __init__(self, text, tokens):
++        self._text = text
++        self._tokens = tokens
++        self._calls = 0
++
++    def generate(self, prompt):
++        self._calls += 1
++        if self._calls == 1:
++            raise Unavailable("temporarily unavailable")
++        return self._text, self._tokens
++
++
++class TestDirectRouting(unittest.TestCase):
++    def test_direct_engine_no_alias_no_fallback(self):
++        engines = {"m1": OkEngine("hello", 5)}
++        result = complete("m1", {}, engines, "m2", "prompt")
++
++        self.assertEqual(result["body"]["model"], "m1")
++        self.assertEqual(result["body"]["text"], "hello")
++        self.assertEqual(result["body"]["tokens"], 5)
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"]["engine"], "m1")
++        self.assertEqual(result["accounting"]["tokens"], 5)
++
++
++class TestAliasResolution(unittest.TestCase):
++    def test_alias_resolution_does_not_add_serving_identity(self):
++        engines = {"real": OkEngine("hi", 3)}
++        aliases = {"alias": "real"}
++        result = complete("alias", aliases, engines, "other", "prompt")
++
++        # Public model stays the requested (alias) name.
++        self.assertEqual(result["body"]["model"], "alias")
++        self.assertEqual(result["body"]["text"], "hi")
++        self.assertEqual(result["body"]["tokens"], 3)
++        # Ordinary alias resolution must NOT add serving identity fields.
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        # accounting records the actual engine (the alias target).
++        self.assertEqual(result["accounting"]["engine"], "real")
++        self.assertEqual(result["accounting"]["tokens"], 3)
++
++    def test_alias_lookup_is_single_not_chained(self):
++        # 'a' -> 'b' and 'b' -> 'c'. A single lookup resolves 'a' to 'b' only;
++        # it must NOT chain on to 'c'. Since 'b' is not an engine, KeyError.
++        engines = {"c": OkEngine("x", 1)}
++        aliases = {"a": "b", "b": "c"}
++        with self.assertRaises(KeyError):
++            complete("a", aliases, engines, "fallback", "p")
++
++        # When the single-lookup target IS an engine, it serves directly.
++        engines2 = {"b": OkEngine("y", 2)}
++        aliases2 = {"a": "b", "b": "c"}
++        result = complete("a", aliases2, engines2, "fallback", "p")
++        self.assertEqual(result["accounting"]["engine"], "b")
++
++
++class TestFallbackToDifferentEngine(unittest.TestCase):
++    def test_fallback_adds_serving_identity_and_records_actual_engine(self):
++        engines = {"m1": UnavailableEngine(), "m2": OkEngine("fallback text", 7)}
++        result = complete("m1", {}, engines, "m2", "prompt")
++
++        # Public model stays the requested name.
++        self.assertEqual(result["body"]["model"], "m1")
++        # Generated text and token counts preserved from the fallback engine.
++        self.assertEqual(result["body"]["text"], "fallback text")
++        self.assertEqual(result["body"]["tokens"], 7)
++        # Serving identity present on fallback to a different engine.
++        self.assertEqual(result["body"]["serving_model_id"], "m2")
++        self.assertEqual(result["headers"]["x-serving-model"], "m2")
++        # accounting records the actual engine (the fallback).
++        self.assertEqual(result["accounting"]["engine"], "m2")
++        self.assertEqual(result["accounting"]["tokens"], 7)
++
++    def test_fallback_with_alias_resolves_then_falls_back(self):
++        engines = {"real1": UnavailableEngine(), "real2": OkEngine("t", 2)}
++        aliases = {"a1": "real1", "a2": "real2"}
++        result = complete("a1", aliases, engines, "real2", "prompt")
++
++        self.assertEqual(result["body"]["model"], "a1")
++        self.assertEqual(result["body"]["text"], "t")
++        self.assertEqual(result["body"]["tokens"], 2)
++        self.assertEqual(result["body"]["serving_model_id"], "real2")
++        self.assertEqual(result["headers"]["x-serving-model"], "real2")
++        self.assertEqual(result["accounting"]["engine"], "real2")
++
++
++class TestFallbackSameEngine(unittest.TestCase):
++    def test_fallback_to_same_engine_adds_no_serving_identity(self):
++        # resolved == fallback: the actual engine is not *different*, so no
++        # serving identity fields are added even though fallback ran.
++        engines = {"m1": FlakyEngine("recovered", 4)}
++        result = complete("m1", {}, engines, "m1", "prompt")
++
++        self.assertEqual(result["body"]["model"], "m1")
++        self.assertEqual(result["body"]["text"], "recovered")
++        self.assertEqual(result["body"]["tokens"], 4)
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"]["engine"], "m1")
++
++
++class TestErrorPropagation(unittest.TestCase):
++    def test_only_unavailable_activates_fallback(self):
++        # A non-Unavailable error from the primary engine must propagate and
++        # must NOT trigger fallback.
++        primary = BoomEngine()
++        engines = {"m1": primary, "m2": OkEngine("should not run", 1)}
++        with self.assertRaises(ValueError):
++            complete("m1", {}, engines, "m2", "prompt")
++        # Fallback engine was never called.
++        self.assertEqual(engines["m2"].calls, [])
++
++    def test_fallback_unavailable_propagates(self):
++        engines = {"m1": UnavailableEngine(), "m2": UnavailableEngine()}
++        with self.assertRaises(Unavailable):
++            complete("m1", {}, engines, "m2", "prompt")
++
++    def test_fallback_other_error_propagates(self):
++        engines = {"m1": UnavailableEngine(), "m2": BoomEngine()}
++        with self.assertRaises(ValueError):
++            complete("m1", {}, engines, "m2", "prompt")
++
++
++class TestReturnShape(unittest.TestCase):
++    def test_result_has_body_headers_accounting(self):
++        engines = {"m1": OkEngine("x", 1)}
++        result = complete("m1", {}, engines, "m2", "p")
++        self.assertEqual(set(result.keys()), {"body", "headers", "accounting"})
++        self.assertEqual(set(result["body"].keys()), {"model", "text", "tokens"})
++        self.assertEqual(set(result["accounting"].keys()), {"engine", "tokens"})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

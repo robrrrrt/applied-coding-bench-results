@@ -1,0 +1,172 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..92f4779 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,29 @@
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        if not self.poller.poll(timeout):
++            return b''
++        data = bytearray()
++        while True:
++            try:
++                chunk = self.sock.recv(4096)
++            except BlockingIOError:
++                break
++            if not chunk:
++                # EOF
++                break
++            data.extend(chunk)
++        return bytes(data)
++
++    def close(self):
++        self.poller.close()
++        self.sock.settimeout(self.old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0ff1be3
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,125 @@
++import socket
++import threading
++import time
++import unittest
++
++from solution import EdgeReader
++
++
++def make_pair():
++    a, b = socket.socketpair()
++    return a, b
++
++
++class EdgeReaderTests(unittest.TestCase):
++    def test_drains_multiple_buffers_in_one_edge(self):
++        # One edge should cover more than one receive buffer.
++        a, b = make_pair()
++        try:
++            payload = b'x' * 100_000  # ~25 recv buffers
++            sender = threading.Thread(target=lambda: b.sendall(payload))
++            sender.start()
++            reader = EdgeReader(a)
++            try:
++                data = reader.read_ready(5.0)
++            finally:
++                sender.join(timeout=5)
++                reader.close()
++            self.assertEqual(data, payload)
++        finally:
++            a.close()
++            b.close()
++
++    def test_timeout_returns_empty_bytes(self):
++        a, b = make_pair()
++        try:
++            reader = EdgeReader(a)
++            try:
++                start = time.monotonic()
++                data = reader.read_ready(0.05)
++                elapsed = time.monotonic() - start
++            finally:
++                reader.close()
++            self.assertEqual(data, b'')
++            self.assertGreaterEqual(elapsed, 0.05)
++        finally:
++            a.close()
++            b.close()
++
++    def test_eof_returns_remaining_bytes(self):
++        a, b = make_pair()
++        try:
++            payload = b'hello' * 1000  # 5000 bytes
++            b.sendall(payload)
++            b.shutdown(socket.SHUT_WR)
++            reader = EdgeReader(a)
++            try:
++                data = reader.read_ready(5.0)
++            finally:
++                reader.close()
++            self.assertEqual(data, payload)
++        finally:
++            a.close()
++            b.close()
++
++    def test_new_edge_after_drain(self):
++        a, b = make_pair()
++        try:
++            reader = EdgeReader(a)
++            try:
++                b.sendall(b'first')
++                self.assertEqual(reader.read_ready(5.0), b'first')
++                b.sendall(b'second')
++                self.assertEqual(reader.read_ready(5.0), b'second')
++            finally:
++                reader.close()
++        finally:
++            a.close()
++            b.close()
++
++    def test_close_restores_original_timeout_and_keeps_socket_open(self):
++        a, b = make_pair()
++        try:
++            a.settimeout(0.25)
++            reader = EdgeReader(a)
++            self.assertEqual(a.gettimeout(), 0.0)
++            reader.close()
++            self.assertEqual(a.gettimeout(), 0.25)
++            self.assertGreaterEqual(a.fileno(), 0)
++        finally:
++            a.close()
++            b.close()
++
++    def test_close_restores_blocking_mode(self):
++        a, b = make_pair()
++        try:
++            # default is blocking (timeout None)
++            self.assertIsNone(a.gettimeout())
++            reader = EdgeReader(a)
++            reader.close()
++            self.assertIsNone(a.gettimeout())
++            self.assertGreaterEqual(a.fileno(), 0)
++        finally:
++            a.close()
++            b.close()
++
++    def test_partial_data_then_more_data_same_edge(self):
++        # Data arrives in two bursts before read_ready is called;
++        # a single edge must drain both.
++        a, b = make_pair()
++        try:
++            b.sendall(b'A' * 6000)
++            b.sendall(b'B' * 6000)
++            reader = EdgeReader(a)
++            try:
++                data = reader.read_ready(5.0)
++            finally:
++                reader.close()
++            self.assertEqual(data, b'A' * 6000 + b'B' * 6000)
++        finally:
++            a.close()
++            b.close()
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,263 @@
+diff --git a/solution.py b/solution.py
+index ce4cd98..2262bae 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,38 @@
+ import asyncio
++
++
+ class StoreQueue:
+-    def __init__(self):self.pending=[]
+-    def submit(self,work):
+-        task=asyncio.ensure_future(work);self.pending.append(task);return task
++    """A queue of awaitable work items that is drained in batches.
++
++    ``submit(work)`` schedules ``work`` on the running event loop and returns
++    its task. ``drain()`` takes the current queue as one batch, waits for every
++    task in that snapshot, and then raises the first failure in submission
++    order if any. Tasks submitted while a drain is in progress belong to the
++    next drain; a drained batch is not replayed.
++    """
++
++    def __init__(self):
++        self.pending = []
++
++    def submit(self, work):
++        task = asyncio.ensure_future(work)
++        self.pending.append(task)
++        return task
++
+     async def drain(self):
+-        batch=self.pending;self.pending=[]
+-        await asyncio.gather(*batch,return_exceptions=True)
++        # Snapshot the current queue. Rebinding self.pending to a fresh list
++        # means anything submitted while this drain is in flight lands in the
++        # next drain instead of this batch.
++        batch = self.pending
++        self.pending = []
++
++        # Wait for every task in the snapshot. return_exceptions=True keeps the
++        # whole batch running to completion, so successful later tasks finish
++        # before any failure is reported, and so no failure is silently
++        # discarded. Results stay in submission order.
++        results = await asyncio.gather(*batch, return_exceptions=True)
++
++        # Raise the first failure in submission order, if any.
++        for result in results:
++            if isinstance(result, BaseException):
++                raise result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ee16d56
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,208 @@
++"""Regression tests for StoreQueue's asynchronous drain contract.
++
++Each test maps to a clause of the fixture's contract:
++  - submit(work) accepts an awaitable and returns its scheduled task.
++  - drain() takes the current queue as one batch and waits for every task.
++  - drain() raises the first failure in *submission* order, if any.
++  - Successful later tasks still finish before an earlier failure is raised.
++  - Tasks submitted while a drain is in progress belong to the next drain.
++  - A completed failure is never silently discarded.
++  - A drained batch is not replayed.
++"""
++
++import asyncio
++import unittest
++
++from solution import StoreQueue
++
++
++class StoreQueueTests(unittest.IsolatedAsyncioTestCase):
++    async def test_submit_returns_scheduled_task(self):
++        queue = StoreQueue()
++
++        async def work():
++            return 7
++
++        task = queue.submit(work())
++        self.assertIsInstance(task, asyncio.Task)
++        await queue.drain()
++        self.assertEqual(task.result(), 7)
++
++    async def test_successful_drain_returns_none(self):
++        queue = StoreQueue()
++
++        async def work():
++            return 42
++
++        queue.submit(work())
++        self.assertIsNone(await queue.drain())
++
++    async def test_empty_drain_is_noop(self):
++        queue = StoreQueue()
++        self.assertIsNone(await queue.drain())
++
++    async def test_failure_is_not_silently_discarded(self):
++        queue = StoreQueue()
++
++        async def work():
++            raise KeyError("missing")
++
++        queue.submit(work())
++        with self.assertRaises(KeyError):
++            await queue.drain()
++
++    async def test_drain_waits_for_every_task_in_batch(self):
++        queue = StoreQueue()
++        done = []
++
++        async def fail():
++            raise ValueError("x")
++
++        async def ok_a():
++            await asyncio.sleep(0)
++            done.append("a")
++
++        async def ok_b():
++            await asyncio.sleep(0)
++            done.append("b")
++
++        queue.submit(fail())
++        queue.submit(ok_a())
++        queue.submit(ok_b())
++
++        with self.assertRaises(ValueError):
++            await queue.drain()
++
++        # Every task in the batch ran to completion before the failure surfaced.
++        self.assertEqual(sorted(done), ["a", "b"])
++
++    async def test_later_success_finishes_before_failure_is_raised(self):
++        queue = StoreQueue()
++        effects = []
++
++        async def fail_early():
++            raise ValueError("boom")
++
++        async def succeed_late():
++            # Yield so this task completes *after* the earlier failure.
++            await asyncio.sleep(0)
++            effects.append("late-success")
++
++        queue.submit(fail_early())
++        queue.submit(succeed_late())
++
++        with self.assertRaises(ValueError):
++            await queue.drain()
++
++        # The later successful task finished before the caller saw the failure.
++        self.assertEqual(effects, ["late-success"])
++
++    async def test_drain_raises_first_failure_in_submission_order(self):
++        queue = StoreQueue()
++        release_first = asyncio.Event()
++        release_second = asyncio.Event()
++
++        async def fail_first():
++            await release_first.wait()
++            raise ValueError("first-submitted")
++
++        async def fail_second():
++            await release_second.wait()
++            raise ValueError("second-submitted")
++
++        # fail_first is submitted first but will fail *later* in time.
++        queue.submit(fail_first())
++        # fail_second is submitted second but will fail *earlier* in time.
++        second_task = queue.submit(fail_second())
++
++        drain_task = asyncio.ensure_future(queue.drain())
++        await asyncio.sleep(0)  # let both tasks start and suspend
++
++        # Make the second-submitted task fail first, in time.
++        release_second.set()
++        while not second_task.done():
++            await asyncio.sleep(0)
++
++        # Now let the first-submitted task fail.
++        release_first.set()
++
++        with self.assertRaises(ValueError) as ctx:
++            await drain_task
++
++        # Submission order wins over completion order.
++        self.assertEqual(str(ctx.exception), "first-submitted")
++
++    async def test_submit_during_drain_belongs_to_next_drain(self):
++        queue = StoreQueue()
++        started = asyncio.Event()
++        release = asyncio.Event()
++        gate = asyncio.Event()
++        order = []
++
++        async def slow():
++            started.set()
++            await release.wait()
++            order.append("slow")
++
++        async def gated():
++            await gate.wait()
++            order.append("gated")
++
++        queue.submit(slow())
++        drain_task = asyncio.ensure_future(queue.drain())
++        await started.wait()  # drain is now in progress, waiting on slow
++
++        # Submitted mid-drain: must NOT join the batch currently being drained.
++        gated_task = queue.submit(gated())
++
++        release.set()
++        await drain_task  # first drain completes; it only waited on slow
++
++        self.assertEqual(order, ["slow"])
++        self.assertIn(gated_task, queue.pending)  # went to the next batch
++
++        gate.set()
++        await queue.drain()  # next drain picks it up
++        self.assertEqual(order, ["slow", "gated"])
++
++    async def test_failure_in_next_drain_is_raised(self):
++        queue = StoreQueue()
++        started = asyncio.Event()
++        release = asyncio.Event()
++
++        async def slow():
++            started.set()
++            await release.wait()
++
++        async def boom():
++            raise RuntimeError("late-failure")
++
++        queue.submit(slow())
++        drain_task = asyncio.ensure_future(queue.drain())
++        await started.wait()
++        queue.submit(boom())  # mid-drain submit
++        release.set()
++        await drain_task  # first drain: only slow, no failure
++
++        # The mid-drain failure is surfaced by the next drain, not lost.
++        with self.assertRaises(RuntimeError):
++            await queue.drain()
++
++    async def test_drained_batch_is_not_replayed(self):
++        queue = StoreQueue()
++        runs = []
++
++        async def work():
++            runs.append(1)
++
++        queue.submit(work())
++        await queue.drain()
++        self.assertEqual(runs, [1])
++
++        # A second drain must not re-run the already-drained batch.
++        await queue.drain()
++        self.assertEqual(runs, [1])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

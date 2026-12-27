@@ -1,0 +1,147 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..4649823 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,41 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++
++def capture(command, timeout):
++    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++
++    stdout_chunks = []
++    stderr_chunks = []
++
++    def drain(pipe, chunks):
++        while True:
++            data = pipe.read(65536)
++            if not data:
++                break
++            chunks.append(data)
++
++    stdout_thread = threading.Thread(target=drain, args=(p.stdout, stdout_chunks))
++    stderr_thread = threading.Thread(target=drain, args=(p.stderr, stderr_chunks))
++    stdout_thread.start()
++    stderr_thread.start()
++
++    timed_out = False
+     try:
+         p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        p.kill()
++        p.wait()
++
++    stdout_thread.join()
++    stderr_thread.join()
++    p.stdout.close()
++    p.stderr.close()
++
++    return {
++        'stdout': b''.join(stdout_chunks),
++        'stderr': b''.join(stderr_chunks),
++        'returncode': p.returncode,
++        'timed_out': timed_out,
++    }
+diff --git a/tests/test_capture.py b/tests/test_capture.py
+new file mode 100644
+index 0000000..13c64e0
+--- /dev/null
++++ b/tests/test_capture.py
+@@ -0,0 +1,90 @@
++import subprocess
++import sys
++import time
++import unittest
++
++sys.path.insert(0, __file__.rsplit('/', 2)[0])
++
++from solution import capture
++
++
++def py_cmd(script):
++    return [sys.executable, '-I', '-c', script]
++
++
++class CaptureTest(unittest.TestCase):
++    def test_captures_stdout_stderr_and_returncode(self):
++        result = capture(py_cmd(
++            "import sys; print('hello out'); print('hello err', file=sys.stderr)"
++        ), timeout=10)
++        self.assertEqual(result['stdout'], b'hello out\n')
++        self.assertEqual(result['stderr'], b'hello err\n')
++        self.assertEqual(result['returncode'], 0)
++        self.assertFalse(result['timed_out'])
++
++    def test_nonzero_exit_status_preserved(self):
++        result = capture(py_cmd(
++            "import sys; print('oops', file=sys.stderr); sys.exit(3)"
++        ), timeout=10)
++        self.assertEqual(result['returncode'], 3)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['stderr'], b'oops\n')
++
++    def test_large_output_does_not_deadlock_and_is_fully_captured(self):
++        # 2 MiB on each stream, far larger than the OS pipe buffer.
++        script = (
++            "import sys\n"
++            "sys.stdout.write('o' * (2 * 1024 * 1024))\n"
++            "sys.stderr.write('e' * (2 * 1024 * 1024))\n"
++        )
++        start = time.time()
++        result = capture(py_cmd(script), timeout=60)
++        elapsed = time.time() - start
++        self.assertEqual(result['stdout'], b'o' * (2 * 1024 * 1024))
++        self.assertEqual(result['stderr'], b'e' * (2 * 1024 * 1024))
++        self.assertEqual(result['returncode'], 0)
++        self.assertFalse(result['timed_out'])
++        self.assertLess(elapsed, 60)
++
++    def test_timeout_kills_child_and_retains_partial_output(self):
++        script = (
++            "import sys, time\n"
++            "sys.stdout.write('partial-out' * 1000)\n"
++            "sys.stderr.write('partial-err' * 1000)\n"
++            "sys.stdout.flush(); sys.stderr.flush()\n"
++            "time.sleep(30)\n"
++        )
++        start = time.time()
++        result = capture(py_cmd(script), timeout=1)
++        elapsed = time.time() - start
++        self.assertTrue(result['timed_out'])
++        self.assertNotEqual(result['returncode'], 0)
++        self.assertEqual(result['stdout'], b'partial-out' * 1000)
++        self.assertEqual(result['stderr'], b'partial-err' * 1000)
++        self.assertLess(elapsed, 10)
++
++    def test_timeout_retains_large_partial_output(self):
++        # Child floods stdout faster than we read, then sleeps.
++        script = (
++            "import sys, time\n"
++            "sys.stdout.write('x' * (4 * 1024 * 1024))\n"
++            "sys.stdout.flush()\n"
++            "time.sleep(30)\n"
++        )
++        result = capture(py_cmd(script), timeout=1)
++        self.assertTrue(result['timed_out'])
++        # Whatever was written before the kill must be retained, not discarded.
++        self.assertGreater(len(result['stdout']), 0)
++        self.assertTrue(all(c == ord('x') for c in result['stdout']))
++
++    def test_result_shape(self):
++        result = capture(py_cmd("pass"), timeout=10)
++        self.assertEqual(set(result.keys()), {'stdout', 'stderr', 'returncode', 'timed_out'})
++        self.assertIsInstance(result['stdout'], bytes)
++        self.assertIsInstance(result['stderr'], bytes)
++        self.assertIsInstance(result['returncode'], int)
++        self.assertIsInstance(result['timed_out'], bool)
++
++
++if __name__ == '__main__':
++    unittest.main()

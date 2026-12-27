@@ -1,0 +1,152 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..7dc4444 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,38 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    old = sock.gettimeout()
++    sock.setblocking(False)
++    out = []
+     try:
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(
++                sock.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD
++            )
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
++                remain = deadline - time.monotonic()
++                if remain <= 0:
++                    raise TimeoutError()
++                events = queue.control(None, 1, remain)
++                if not events:
++                    raise TimeoutError()
++                if events[0].flags & select.KQ_EV_EOF:
++                    # An EOF notification can accompany unread buffered bytes,
++                    # so keep reading until the peer has really closed its
++                    # writing side before returning.
++                    while True:
++                        data = sock.recv(4096)
++                        if not data:
++                            return b"".join(out)
++                        out.append(data)
++                data = sock.recv(4096)
++                if not data:
++                    return b"".join(out)
+                 out.append(data)
+-    finally:sock.settimeout(old)
++    finally:
++        sock.settimeout(old)
+\ No newline at end of file
+diff --git a/test_read_to_eof.py b/test_read_to_eof.py
+new file mode 100644
+index 0000000..ffe52a5
+--- /dev/null
++++ b/test_read_to_eof.py
+@@ -0,0 +1,87 @@
++import socket
++import threading
++import unittest
++
++from solution import read_to_eof
++
++
++class ReadToEofTests(unittest.TestCase):
++    def setUp(self):
++        self.sock, self.peer = socket.socketpair()
++
++    def tearDown(self):
++        for s in (self.sock, self.peer):
++            try:
++                s.close()
++            except OSError:
++                pass
++
++    def _send_and_close(self, data):
++        """Send ``data`` from a helper thread, then close the peer socket."""
++
++        def _send():
++            try:
++                self.peer.send(data)
++            finally:
++                self.peer.close()
++
++        thread = threading.Thread(target=_send)
++        thread.start()
++        return thread
++
++    def test_returns_all_bytes_sent_before_close(self):
++        thread = self._send_and_close(b"hello world")
++        self.addCleanup(thread.join)
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"hello world")
++
++    def test_returns_empty_bytes_for_empty_stream(self):
++        self.peer.close()
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"")
++
++    def test_returns_every_chunk_of_a_larger_payload(self):
++        payload = bytes(range(256)) * 64  # 16 KiB, spans several recv() chunks
++        thread = self._send_and_close(payload)
++        self.addCleanup(thread.join)
++        self.assertEqual(read_to_eof(self.sock, timeout=2), payload)
++
++    def test_returns_data_sent_in_separate_chunks_before_close(self):
++        for chunk in (b"abc", b"def", b"ghi"):
++            self.peer.send(chunk)
++        self.peer.close()
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"abcdefghi")
++
++    def test_raises_timeout_when_eof_not_received_in_time(self):
++        with self.assertRaises(TimeoutError):
++            read_to_eof(self.sock, timeout=0.5)
++
++    def test_restores_previous_timeout_on_return(self):
++        self.sock.settimeout(7)
++        thread = self._send_and_close(b"done")
++        self.addCleanup(thread.join)
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"done")
++        self.assertEqual(self.sock.gettimeout(), 7)
++
++    def test_restores_blocking_mode_on_return(self):
++        self.sock.settimeout(None)
++        thread = self._send_and_close(b"done")
++        self.addCleanup(thread.join)
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"done")
++        self.assertIsNone(self.sock.gettimeout())
++        self.assertTrue(self.sock.getblocking())
++
++    def test_restores_previous_timeout_on_error(self):
++        self.sock.settimeout(3)
++        with self.assertRaises(TimeoutError):
++            read_to_eof(self.sock, timeout=2)
++        self.assertEqual(self.sock.gettimeout(), 3)
++
++    def test_does_not_close_caller_socket(self):
++        thread = self._send_and_close(b"done")
++        self.addCleanup(thread.join)
++        self.assertEqual(read_to_eof(self.sock, timeout=2), b"done")
++        # The caller's socket must remain open; it is not owned by the reader.
++        self.assertNotEqual(self.sock.fileno(), -1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

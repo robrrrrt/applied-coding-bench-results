@@ -1,0 +1,198 @@
+diff --git a/solution.py b/solution.py
+index 8971343..7bcc9c2 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,18 +1,53 @@
+-import json,threading
++import json
++import threading
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from pathlib import Path
+-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
++
++
+ class Handler(BaseHTTPRequestHandler):
+     def do_GET(self):
+-        body=b'ok';self.send_response(200);self.end_headers();self.wfile.write(body)
+-    def log_message(self,*args):pass
++        body = b'ok'
++        self.send_response(200)
++        self.end_headers()
++        self.wfile.write(body)
++
++    def log_message(self, *args):
++        pass
++
++
+ class Service:
+-    def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
++    def __init__(self, path):
++        self.path = Path(path)
++        self.config = json.loads(self.path.read_text())
++        self.server = None
++        self.thread = None
++
+     def start(self):
+-        self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+-        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
+-        return self.server.server_port
++        if self.server is not None:
++            self.stop()
++        self.server = ThreadingHTTPServer(('127.0.0.1', self.config['port']), Handler)
++        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
++        self.thread.start()
++        port = self.server.server_port
++        self.config['port'] = port
++        self._write_config()
++        return port
++
+     def stop(self):
+-        if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
+-    def change_port(self,port):
+-        data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
+-        if self.server:self.stop();return self.start()
++        if self.server is not None:
++            self.server.shutdown()
++            self.server.server_close()
++            self.thread.join()
++            self.server = None
++            self.thread = None
++
++    def change_port(self, port):
++        self.config['port'] = port
++        self._write_config()
++        if self.server is not None:
++            self.stop()
++            return self.start()
++        return self.config['port']
++
++    def _write_config(self):
++        self.path.write_text(json.dumps(self.config))
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_service.py b/tests/test_service.py
+new file mode 100644
+index 0000000..5c9fe96
+--- /dev/null
++++ b/tests/test_service.py
+@@ -0,0 +1,118 @@
++import json
++import tempfile
++import unittest
++import urllib.request
++from pathlib import Path
++
++from solution import Service
++
++
++class ServiceTests(unittest.TestCase):
++    """Regression tests for the port persistence behaviour."""
++
++    SAVED_PORT = 8123
++    NEW_PORT = 8124
++
++    def setUp(self):
++        self.tmpdir = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmpdir.cleanup)
++        self.path = Path(self.tmpdir.name) / "settings.json"
++        self.write_settings(0)
++
++    def write_settings(self, port, **extra):
++        data = {"port": port}
++        data.update(extra)
++        self.path.write_text(json.dumps(data))
++
++    def start_service(self):
++        service = Service(self.path)
++        port = service.start()
++        return service, port
++
++    def get(self, port):
++        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
++            return response.status, response.read()
++
++    def test_start_binds_saved_port_and_returns_actual(self):
++        self.write_settings(self.SAVED_PORT, workers=3)
++        service = Service(self.path)
++        port = service.start()
++        self.assertEqual(port, self.SAVED_PORT)
++        self.assertEqual(self.get(port), (200, b"ok"))
++
++    def test_start_with_zero_port_allocates_and_returns_actual(self):
++        self.write_settings(0)
++        service = Service(self.path)
++        port = service.start()
++        self.assertGreater(port, 0)
++        self.assertEqual(self.get(port), (200, b"ok"))
++        service.stop()
++
++    def test_restart_returns_to_persisted_port(self):
++        service = Service(self.path)
++        port = service.start()
++        service.stop()
++        service = Service(self.path)
++        self.assertEqual(service.start(), port)
++        service.stop()
++
++    def test_restart_after_change_port_uses_new_port(self):
++        service = Service(self.path)
++        service.start()
++        self.assertEqual(service.change_port(self.NEW_PORT), self.NEW_PORT)
++        service.stop()
++        service = Service(self.path)
++        self.assertEqual(service.start(), self.NEW_PORT)
++
++    def test_change_port_persists_only_that_field(self):
++        self.write_settings(self.SAVED_PORT, workers=3, host="127.0.0.1")
++        service = Service(self.path)
++        service.start()
++        self.assertEqual(service.change_port(self.NEW_PORT), self.NEW_PORT)
++        data = json.loads(self.path.read_text())
++        self.assertEqual(data["port"], self.NEW_PORT)
++        self.assertEqual(data["workers"], 3)
++        self.assertEqual(data["host"], "127.0.0.1")
++        service.stop()
++
++    def test_change_port_when_stopped_updates_persisted_value(self):
++        service = Service(self.path)
++        service.start()
++        service.stop()
++        self.assertEqual(service.change_port(self.NEW_PORT), self.NEW_PORT)
++        service = Service(self.path)
++        self.assertEqual(service.start(), self.NEW_PORT)
++        service.stop()
++
++    def test_change_port_restarts_running_service_on_new_port(self):
++        service = Service(self.path)
++        old_port = service.start()
++        self.assertEqual(service.change_port(self.NEW_PORT), self.NEW_PORT)
++        self.assertEqual(self.get(self.NEW_PORT), (200, b"ok"))
++        with self.assertRaises(Exception):
++            self.get(old_port)
++        service.stop()
++
++    def test_stop_is_idempotent_and_service_can_restart(self):
++        service = Service(self.path)
++        service.start()
++        service.stop()
++        service.stop()
++        service.start()
++        service.stop()
++
++    def test_binds_to_loopback_only(self):
++        service = Service(self.path)
++        port = service.start()
++        self.assertEqual(service.server.server_address[0], "127.0.0.1")
++        service.stop()
++
++    def test_new_service_uses_persisted_value(self):
++        self.write_settings(self.SAVED_PORT, workers=2)
++        service = Service(self.path)
++        self.assertEqual(service.start(), self.SAVED_PORT)
++        service.stop()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

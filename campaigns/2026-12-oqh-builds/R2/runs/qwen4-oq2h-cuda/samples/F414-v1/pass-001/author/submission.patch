@@ -1,0 +1,191 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..05dcfa0 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,33 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++
++
++def capture(command, timeout):
++    """Run one child process with piped stdout/stderr and capture its output.
++
++    Returns a dict with keys ``stdout`` and ``stderr`` (bytes), ``returncode``
++    (int) and ``timed_out`` (bool).
++
++    Both pipes are drained concurrently through :meth:`subprocess.Popen.communicate`,
++    so output larger than either pipe buffer cannot deadlock the child.  When
++    ``timeout`` expires the child is killed and reaped; every byte already
++    written to either stream is retained exactly once.
++    """
++    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        stdout, stderr = proc.communicate(timeout=timeout)
++        timed_out = False
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        # Kill the child, then drain whatever is still buffered and reap it.
++        # communicate() accumulates the chunks it has read across calls, so the
++        # second (untimed) call returns the complete output -- the bytes read
++        # before the timeout plus anything written up to the kill -- exactly
++        # once, and reaps the child so no zombie is left behind.
++        proc.kill()
++        stdout, stderr = proc.communicate()
++        timed_out = True
++    return {
++        'stdout': stdout,
++        'stderr': stderr,
++        'returncode': proc.returncode,
++        'timed_out': timed_out,
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f3f6f4b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,140 @@
++"""Regression tests for solution.capture.
++
++These cover the behaviours required by the task:
++  * both pipes drained concurrently (large output must not deadlock),
++  * on timeout the child is killed and reaped (no zombie, not left running),
++  * every byte already written is retained exactly once (no loss, no duplication),
++  * nonzero exit status is preserved on normal completion.
++
++Run with:  python3 -m unittest test_solution -v
++"""
++import os
++import sys
++import unittest
++
++from solution import capture
++
++PY = sys.executable
++
++
++def run_code(code, timeout):
++    """Helper: run a Python snippet as a child and capture it."""
++    return capture([PY, '-c', code], timeout=timeout)
++
++
++class CaptureTests(unittest.TestCase):
++
++    # --- basic / normal completion -------------------------------------
++
++    def test_basic_output_and_types(self):
++        res = run_code(
++            "import sys\n"
++            "sys.stdout.buffer.write(b'hello')\n"
++            "sys.stderr.buffer.write(b'world')\n",
++            timeout=5,
++        )
++        self.assertIsInstance(res, dict)
++        self.assertEqual(set(res), {'stdout', 'stderr', 'returncode', 'timed_out'})
++        self.assertEqual(res['stdout'], b'hello')
++        self.assertEqual(res['stderr'], b'world')
++        self.assertIsInstance(res['stdout'], bytes)
++        self.assertIsInstance(res['stderr'], bytes)
++        self.assertIsInstance(res['returncode'], int)
++        self.assertIsInstance(res['timed_out'], bool)
++        self.assertEqual(res['returncode'], 0)
++        self.assertFalse(res['timed_out'])
++
++    def test_nonzero_exit_status_preserved(self):
++        res = run_code("import sys; sys.exit(3)", timeout=5)
++        self.assertEqual(res['returncode'], 3)
++        self.assertFalse(res['timed_out'])
++
++    def test_large_output_no_deadlock(self):
++        # 2 MB on each stream: far larger than a pipe buffer.  Writing stderr
++        # first means a reader that only drained stdout would deadlock.
++        res = run_code(
++            "import sys\n"
++            "sys.stderr.buffer.write(b'B' * 2000000)\n"
++            "sys.stdout.buffer.write(b'A' * 2000000)\n",
++            timeout=10,
++        )
++        self.assertFalse(res['timed_out'])
++        self.assertEqual(res['returncode'], 0)
++        self.assertEqual(res['stdout'], b'A' * 2000000)
++        self.assertEqual(res['stderr'], b'B' * 2000000)
++
++    # --- timeout: retain output exactly once ----------------------------
++
++    def test_timeout_retains_written_output(self):
++        # Child writes a known amount to both streams, then sleeps so the
++        # timeout fires.  All bytes written before the kill must be retained.
++        out_data = b'RETAINED-STDOUT' * 500   # 7000 bytes
++        err_data = b'RETAINED-STDERR' * 300   # 4200 bytes
++        res = run_code(
++            "import sys, time\n"
++            "sys.stdout.buffer.write(b'RETAINED-STDOUT' * 500)\n"
++            "sys.stdout.buffer.flush()\n"
++            "sys.stderr.buffer.write(b'RETAINED-STDERR' * 300)\n"
++            "sys.stderr.buffer.flush()\n"
++            "time.sleep(60)\n",
++            timeout=1.0,
++        )
++        self.assertTrue(res['timed_out'])
++        self.assertEqual(res['stdout'], out_data)
++        self.assertEqual(res['stderr'], err_data)
++        self.assertLess(res['returncode'], 0)  # killed by signal
++
++    def test_timeout_output_not_duplicated(self):
++        # Child writes a repeating pattern continuously until killed.  The
++        # captured output must be a clean prefix of that pattern: no repeated
++        # (duplicated) section and no reordering.
++        res = run_code(
++            "import sys\n"
++            "chunk = b'0123456789' * 100\n"
++            "while True:\n"
++            "    sys.stdout.buffer.write(chunk)\n"
++            "    sys.stdout.buffer.flush()\n",
++            timeout=0.5,
++        )
++        self.assertTrue(res['timed_out'])
++        out = res['stdout']
++        chunk = b'0123456789' * 100
++        # Build a sequence long enough to be a superset of the output and
++        # assert the output is exactly its prefix (i.e. written once, in order).
++        full = chunk * (len(out) // len(chunk) + 2)
++        self.assertEqual(out, full[:len(out)])
++        self.assertGreater(len(out), 0)
++
++    # --- timeout: child killed and reaped -------------------------------
++
++    @unittest.skipIf(sys.platform == 'win32', 'os.kill(pid, 0) semantics differ on Windows')
++    def test_timeout_kills_and_reaps_child(self):
++        # Child records its PID, then sleeps.  After capture the child must be
++        # dead and reaped, so signalling it fails with ProcessLookupError.
++        res = run_code(
++            "import os, sys, time\n"
++            "sys.stdout.buffer.write(str(os.getpid()).encode())\n"
++            "sys.stdout.buffer.flush()\n"
++            "time.sleep(60)\n",
++            timeout=1.0,
++        )
++        self.assertTrue(res['timed_out'])
++        pid = int(res['stdout'].strip())
++        with self.assertRaises(ProcessLookupError):
++            os.kill(pid, 0)
++
++    @unittest.skipIf(sys.platform == 'win32', 'os.kill(pid, 0) semantics differ on Windows')
++    def test_normal_completion_reaps_child(self):
++        res = run_code(
++            "import os, sys\n"
++            "sys.stdout.buffer.write(str(os.getpid()).encode())\n",
++            timeout=5,
++        )
++        self.assertFalse(res['timed_out'])
++        pid = int(res['stdout'].strip())
++        with self.assertRaises(ProcessLookupError):
++            os.kill(pid, 0)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

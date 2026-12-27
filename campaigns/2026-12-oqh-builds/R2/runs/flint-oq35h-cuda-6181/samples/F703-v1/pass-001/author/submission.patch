@@ -1,0 +1,218 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..34719ac 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,42 @@
++"""Linux timerfd expiration consumption."""
++
+ import os
+-def consume_expirations(fd,read=os.read):
++import sys
++
++# A timerfd notification is a single native-endian unsigned 64-bit counter
++# (8 bytes) reporting how many timer expirations have elapsed.
++_TIMERFD_COUNT_SIZE = 8
++
++
++def consume_expirations(fd, read=os.read):
++    """Read one timerfd notification and return the number of elapsed expirations.
++
++    ``read`` is the callable used to perform the underlying read; it accepts
++    the file descriptor and the requested byte count (``read(fd, count)``).
++
++    Linux timerfds hand a single notification holding a native-endian unsigned
++    64-bit counter that may represent multiple elapsed expirations.  On a
++    nonblocking descriptor a read with no pending expiration fails with EAGAIN,
++    which means zero expirations have elapsed.
++
++    Returns the elapsed expiration count, or zero when nothing has expired.
++    A nonempty record that is not exactly one 8-byte counter is rejected with
++    ``ValueError``; any other error is allowed to propagate.
++    """
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, _TIMERFD_COUNT_SIZE)
++    except BlockingIOError:
++        # EAGAIN on a nonblocking timerfd: no expiration is pending.
++        return 0
++
++    if len(data) == 0:
++        # No notification pending.
++        return 0
++
++    if len(data) != _TIMERFD_COUNT_SIZE:
++        raise ValueError(
++            "timerfd notification must be exactly %d bytes, got %d"
++            % (_TIMERFD_COUNT_SIZE, len(data))
++        )
++
++    return int.from_bytes(data, sys.byteorder)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..15caaea
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,160 @@
++"""Regression tests for the Linux timerfd ``consume_expirations`` helper."""
++
++import ctypes
++import ctypes.util
++import os
++import sys
++import time
++import unittest
++
++from solution import consume_expirations
++
++
++_TICK_NS = 100_000_000  # 100ms periodic timer
++
++_CLOCK_REALTIME = 0
++
++
++def _pack_counter(value):
++    """Pack a counter value into one native-endian unsigned 64-bit record."""
++    return int(value).to_bytes(8, sys.byteorder)
++
++
++def _fake_read(result):
++    def read(fd, count):
++        return result
++
++    return read
++
++
++def _raising_read(exc):
++    def read(fd, count):
++        raise exc
++
++    return read
++
++
++class _Timespec(ctypes.Structure):
++    _fields_ = [
++        ("tv_sec", ctypes.c_long),
++        ("tv_nsec", ctypes.c_long),
++    ]
++
++
++class _TimerSpec(ctypes.Structure):
++    _fields_ = [
++        ("it_interval", _Timespec),
++        ("it_value", _Timespec),
++    ]
++
++
++def _timerfd_lib():
++    lib = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
++    lib.timerfd_create.restype = ctypes.c_int
++    lib.timerfd_create.argtypes = [ctypes.c_uint, ctypes.c_int]
++    lib.timerfd_settime.restype = ctypes.c_int
++    lib.timerfd_settime.argtypes = [
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.POINTER(_TimerSpec),
++        ctypes.POINTER(_TimerSpec),
++    ]
++    return lib
++
++
++def _create_timerfd(clockid=_CLOCK_REALTIME, flags=os.O_NONBLOCK):
++    lib = _timerfd_lib()
++    fd = lib.timerfd_create(ctypes.c_uint(clockid), ctypes.c_int(flags))
++    if fd < 0:
++        err = ctypes.get_errno()
++        raise OSError(err, os.strerror(err))
++    return fd
++
++
++def _arm_timerfd(fd, period_ns):
++    lib = _timerfd_lib()
++    spec = _TimerSpec(
++        it_interval=_Timespec(0, period_ns),
++        it_value=_Timespec(0, period_ns),
++    )
++    rc = lib.timerfd_settime(
++        ctypes.c_int(fd),
++        ctypes.c_int(0),
++        ctypes.byref(spec),
++        None,
++    )
++    if rc != 0:
++        err = ctypes.get_errno()
++        raise OSError(err, os.strerror(err))
++
++
++class InjectedReadTests(unittest.TestCase):
++    def test_zero_when_no_expiration_pending(self):
++        self.assertEqual(consume_expirations(0, read=_raising_read(BlockingIOError())), 0)
++
++    def test_zero_for_empty_record(self):
++        self.assertEqual(consume_expirations(0, read=_fake_read(b"")), 0)
++
++    def test_single_expiration(self):
++        self.assertEqual(consume_expirations(0, read=_fake_read(_pack_counter(1))), 1)
++
++    def test_multiple_expirations(self):
++        self.assertEqual(consume_expirations(0, read=_fake_read(_pack_counter(7))), 7)
++
++    def test_large_counter_value(self):
++        value = 2 ** 64 - 1
++        self.assertEqual(consume_expirations(0, read=_fake_read(_pack_counter(value))), value)
++
++    def test_rejects_short_record(self):
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=_fake_read(b"\x01\x02\x03"))
++
++    def test_rejects_long_record(self):
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=_fake_read(b"\x00" * 9))
++
++    def test_accepts_exactly_one_counter_record(self):
++        self.assertEqual(consume_expirations(0, read=_fake_read(b"\x00" * 8)), 0)
++
++    def test_other_errors_propagate(self):
++        with self.assertRaises(OSError):
++            consume_expirations(0, read=_raising_read(OSError("boom")))
++
++    def test_read_receives_fd_and_count(self):
++        seen = []
++
++        def read(fd, count):
++            seen.append((fd, count))
++            return _pack_counter(3)
++
++        self.assertEqual(consume_expirations(42, read=read), 3)
++        self.assertEqual(seen, [(42, 8)])
++
++
++class RealTimerfdTests(unittest.TestCase):
++    def setUp(self):
++        self.fd = _create_timerfd(clockid=_CLOCK_REALTIME, flags=os.O_NONBLOCK)
++
++    def tearDown(self):
++        try:
++            os.close(self.fd)
++        except OSError:
++            pass
++
++    def test_periodic_timerfd_reports_elapsed_expirations(self):
++        _arm_timerfd(self.fd, _TICK_NS)
++        deadline = time.monotonic() + 10.0
++        observed = 0
++        while True:
++            observed = consume_expirations(self.fd)
++            if observed > 0:
++                break
++            if time.monotonic() >= deadline:
++                self.fail("timed out waiting for the periodic timerfd to expire")
++            time.sleep(0.001)
++        self.assertIsInstance(observed, int)
++        self.assertGreaterEqual(observed, 1)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

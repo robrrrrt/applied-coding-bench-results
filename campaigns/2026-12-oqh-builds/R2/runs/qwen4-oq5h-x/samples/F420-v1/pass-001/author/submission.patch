@@ -1,0 +1,282 @@
+diff --git a/readall_regression_test.go b/readall_regression_test.go
+new file mode 100644
+index 0000000..7400ccc
+--- /dev/null
++++ b/readall_regression_test.go
+@@ -0,0 +1,224 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++)
++
++// regStep is one scripted Read outcome: the bytes to serve and the error
++// to return alongside them. A Read call may legally return both, which is
++// exactly what these regression tests exercise.
++type regStep struct {
++	data []byte
++	err  error
++}
++
++// regScriptedReader replays a fixed sequence of Read results. Each step's
++// data is served across as many Read calls as the buffer requires; the
++// step's error is returned with the step's final chunk (or on its own for
++// empty steps). Steps with nil data and nil error produce (0, nil) reads.
++// It does not require any particular reader implementation: ReadAll must
++// cope with whatever sequence of (n, err) pairs the reader produces.
++type regScriptedReader struct {
++	steps []regStep
++	i     int // index of the current step
++	off   int // bytes already served from the current step
++}
++
++func (r *regScriptedReader) Read(p []byte) (int, error) {
++	if r.i >= len(r.steps) {
++		return 0, io.EOF
++	}
++	s := r.steps[r.i]
++	if r.off < len(s.data) {
++		n := copy(p, s.data[r.off:])
++		r.off += n
++		if r.off == len(s.data) && s.err != nil {
++			r.i++
++			r.off = 0
++			return n, s.err
++		}
++		return n, nil
++	}
++	// Current step has no (more) data: retire it and report its error,
++	// or a bare (0, nil) if it had none.
++	r.i++
++	r.off = 0
++	if s.err != nil {
++		return 0, s.err
++	}
++	return 0, nil
++}
++
++var regErrBoom = errors.New("regression: boom")
++
++// TestReadAllRegressionDataWithEOF covers the core bug: a Read that
++// returns n > 0 together with io.EOF must still yield its bytes.
++func TestReadAllRegressionDataWithEOF(t *testing.T) {
++	t.Run("single call", func(t *testing.T) {
++		r := &regScriptedReader{steps: []regStep{
++			{data: []byte("hello"), err: io.EOF},
++		}}
++		got, err := ReadAll(r)
++		if err != nil {
++			t.Fatalf("ReadAll returned error %v, want nil", err)
++		}
++		if string(got) != "hello" {
++			t.Fatalf("ReadAll = %q, want %q", got, "hello")
++		}
++	})
++
++	t.Run("data beyond one buffer, final chunk carries EOF", func(t *testing.T) {
++		// Two chunks larger than ReadAll's internal buffer; the last
++		// chunk arrives together with io.EOF.
++		chunk := bytes.Repeat([]byte("ab"), 100) // 200 bytes each
++		r := &regScriptedReader{steps: []regStep{
++			{data: chunk, err: nil},
++			{data: chunk, err: io.EOF},
++		}}
++		got, err := ReadAll(r)
++		if err != nil {
++			t.Fatalf("ReadAll returned error %v, want nil", err)
++		}
++		want := append(append([]byte{}, chunk...), chunk...)
++		if !bytes.Equal(got, want) {
++			t.Fatalf("ReadAll returned %d bytes, want %d", len(got), len(want))
++		}
++	})
++}
++
++// TestReadAllRegressionDataWithError checks that a Read returning both data
++// and a non-EOF error preserves the partial data and returns that same
++// error value, unwrapped.
++func TestReadAllRegressionDataWithError(t *testing.T) {
++	r := &regScriptedReader{steps: []regStep{
++		{data: []byte("partial"), err: nil},
++		{data: []byte("-tail"), err: regErrBoom},
++	}}
++	got, err := ReadAll(r)
++	if err != regErrBoom {
++		t.Fatalf("ReadAll error = %v, want the identical sentinel %v", err, regErrBoom)
++	}
++	if !errors.Is(err, regErrBoom) {
++		t.Fatalf("errors.Is(err, regErrBoom) = false, want true")
++	}
++	if string(got) != "partial-tail" {
++		t.Fatalf("ReadAll = %q, want %q", got, "partial-tail")
++	}
++}
++
++// TestReadAllRegressionErrorWithoutData checks the error path when the
++// failing call carries no bytes.
++func TestReadAllRegressionErrorWithoutData(t *testing.T) {
++	r := &regScriptedReader{steps: []regStep{
++		{data: []byte("head"), err: nil},
++		{data: nil, err: regErrBoom},
++	}}
++	got, err := ReadAll(r)
++	if err != regErrBoom {
++		t.Fatalf("ReadAll error = %v, want the identical sentinel %v", err, regErrBoom)
++	}
++	if string(got) != "head" {
++		t.Fatalf("ReadAll = %q, want %q", got, "head")
++	}
++}
++
++// TestReadAllRegressionShortReads checks that short reads (n smaller than
++// the buffer, nil error) are accumulated correctly until EOF.
++func TestReadAllRegressionShortReads(t *testing.T) {
++	r := &regScriptedReader{steps: []regStep{
++		{data: []byte("abc"), err: nil},
++		{data: []byte("de"), err: nil},
++		{data: []byte("fghij"), err: nil},
++		{data: []byte("k"), err: io.EOF},
++	}}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if string(got) != "abcdefghijk" {
++		t.Fatalf("ReadAll = %q, want %q", got, "abcdefghijk")
++	}
++}
++
++// TestReadAllRegressionZeroNilReads checks that occasional (0, nil) reads
++// are tolerated: ReadAll must keep looping instead of stopping or failing,
++// and must still collect everything that follows.
++func TestReadAllRegressionZeroNilReads(t *testing.T) {
++	r := &regScriptedReader{steps: []regStep{
++		{data: nil, err: nil},
++		{data: nil, err: nil},
++		{data: []byte("data"), err: nil},
++		{data: nil, err: nil},
++		{data: []byte("more"), err: nil},
++		{data: nil, err: nil},
++		{data: []byte("!"), err: io.EOF},
++	}}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if string(got) != "datamore!" {
++		t.Fatalf("ReadAll = %q, want %q", got, "datamore!")
++	}
++}
++
++// TestReadAllRegressionWrappedEOFSucceeds checks that an EOF wrapped by the
++// reader still finishes successfully, with any accompanying bytes kept.
++func TestReadAllRegressionWrappedEOFSucceeds(t *testing.T) {
++	wrapped := fmt.Errorf("stream closed: %w", io.EOF)
++	r := &regScriptedReader{steps: []regStep{
++		{data: []byte("tail"), err: wrapped},
++	}}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil for wrapped io.EOF", err)
++	}
++	if string(got) != "tail" {
++		t.Fatalf("ReadAll = %q, want %q", got, "tail")
++	}
++}
++
++// TestReadAllRegressionEmptyReader checks the empty-input behavior.
++func TestReadAllRegressionEmptyReader(t *testing.T) {
++	r := &regScriptedReader{steps: []regStep{
++		{data: nil, err: io.EOF},
++	}}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll = %q, want empty", got)
++	}
++}
++
++// TestReadAllRegressionStdlibReaders checks that ordinary standard-library
++// readers (which report EOF in a separate call) still work unchanged.
++func TestReadAllRegressionStdlibReaders(t *testing.T) {
++	payload := strings.Repeat("The quick brown fox. ", 50)
++
++	t.Run("strings.Reader", func(t *testing.T) {
++		got, err := ReadAll(strings.NewReader(payload))
++		if err != nil {
++			t.Fatalf("ReadAll returned error %v, want nil", err)
++		}
++		if string(got) != payload {
++			t.Fatalf("ReadAll = %q, want the full payload (%d bytes)", string(got), len(payload))
++		}
++	})
++
++	t.Run("bytes.Buffer", func(t *testing.T) {
++		got, err := ReadAll(bytes.NewBufferString(payload))
++		if err != nil {
++			t.Fatalf("ReadAll returned error %v, want nil", err)
++		}
++		if string(got) != payload {
++			t.Fatalf("ReadAll = %q, want the full payload (%d bytes)", string(got), len(payload))
++		}
++	})
++}
+\ No newline at end of file
+diff --git a/solution.go b/solution.go
+index bcc4630..45c21ee 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,33 @@
+ package reader
+-import "io"
++
++import (
++	"errors"
++	"io"
++)
++
++// ReadAll reads from r until an error or EOF and returns the data it read.
++//
++// A Read call may legally return both data (n > 0) and an error, so any
++// bytes from the final call are preserved before the error is handled:
++// io.EOF (or an error wrapping it) finishes successfully, while any other
++// error returns the partial data together with that same error.
++//
++// Short reads and occasional (0, nil) reads are tolerated: the loop keeps
++// going until the reader reports an error or EOF, without assuming every
++// call makes progress.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
+-}
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if errors.Is(err, io.EOF) {
++				return out, nil
++			}
++			return out, err
++		}
++	}
++}
+\ No newline at end of file

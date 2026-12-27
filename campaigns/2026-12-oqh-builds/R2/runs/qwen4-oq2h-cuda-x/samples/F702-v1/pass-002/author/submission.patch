@@ -1,0 +1,192 @@
+diff --git a/solution.py b/solution.py
+index 8687490..6a21413 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,18 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Consume a nonblocking eventfd; return the sum of counter values read.
++
++    Reads 8-byte counter values until the descriptor reports EAGAIN
++    (BlockingIOError). Works for both ordinary eventfds (a read returns the
++    current counter and resets it to zero) and EFD_SEMAPHORE eventfds (a read
++    returns 1 and decrements the counter). The descriptor is left open and its
++    flags are unchanged; unexpected errors propagate.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            return total
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2d51af9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,157 @@
++"""Regression tests for solution.drain_counter.
++
++These cover the bugs in the original implementation (which read a single
++eventfd value and returned a hardcoded 1) plus the contract from ISSUE.md:
++sum of counter values read until EAGAIN, correct for both ordinary and
++EFD_SEMAPHORE modes, native-endian uint64 decoding, empty counter returns
++zero, descriptor left open with flags untouched, and unexpected errors
++propagating.
++"""
++
++import fcntl
++import os
++import struct
++import unittest
++
++import solution
++
++
++def _safe_close(fd):
++    """Close fd, tolerating an already-closed descriptor (EBADF)."""
++    try:
++        os.close(fd)
++    except OSError:
++        pass
++
++
++class DrainCounterTests(unittest.TestCase):
++    # --- empty counter ---------------------------------------------------
++
++    def test_empty_counter_returns_zero(self):
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        self.assertEqual(solution.drain_counter(fd), 0)
++
++    def test_empty_semaphore_counter_returns_zero(self):
++        fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.addCleanup(_safe_close, fd)
++        self.assertEqual(solution.drain_counter(fd), 0)
++
++    # --- ordinary mode ---------------------------------------------------
++
++    def test_ordinary_mode_returns_counter_value_not_one(self):
++        # Regression: the original code returned a hardcoded 1 regardless of
++        # the counter value. A single ordinary read must return the value.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        os.eventfd_write(fd, 42)
++        self.assertEqual(solution.drain_counter(fd), 42)
++
++    def test_ordinary_mode_accumulates_writes(self):
++        # Ordinary reads return the running counter and reset it to zero, so
++        # two writes must be summed into a single drained value.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        os.eventfd_write(fd, 3)
++        os.eventfd_write(fd, 4)
++        self.assertEqual(solution.drain_counter(fd), 7)
++
++    def test_ordinary_mode_drain_resets_counter(self):
++        # After a drain the counter is zero, so a second drain returns 0 and
++        # the loop must terminate on EAGAIN rather than spinning forever.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        os.eventfd_write(fd, 42)
++        self.assertEqual(solution.drain_counter(fd), 42)
++        self.assertEqual(solution.drain_counter(fd), 0)
++
++    # --- EFD_SEMAPHORE mode ----------------------------------------------
++
++    def test_semaphore_mode_sums_notification_values(self):
++        # Regression: the original code read only once. In semaphore mode each
++        # read yields 1 and decrements, so draining N notifications must loop
++        # until EAGAIN and sum the N ones.
++        fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.addCleanup(_safe_close, fd)
++        for _ in range(5):
++            os.eventfd_write(fd, 1)
++        self.assertEqual(solution.drain_counter(fd), 5)
++
++    def test_semaphore_mode_large_write(self):
++        # A semaphore write of N still drains as N reads of value 1.
++        fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.addCleanup(_safe_close, fd)
++        os.eventfd_write(fd, 5)
++        self.assertEqual(solution.drain_counter(fd), 5)
++
++    # --- uint64 / native-endian decoding ---------------------------------
++
++    def test_large_uint64_values(self):
++        # Counters are unsigned 64-bit values, not small counts. Exercise the
++        # upper range of valid writes (ULLONG_MAX itself is rejected by the
++        # kernel, so 2**64-2 is the largest writable value).
++        values = (2**63, 2**64 - 2, 0xDEADBEEFCAFEBABE)
++        for value in values:
++            with self.subTest(value=value):
++                fd = os.eventfd(0, os.EFD_NONBLOCK)
++                self.addCleanup(_safe_close, fd)
++                os.eventfd_write(fd, value)
++                self.assertEqual(solution.drain_counter(fd), value)
++
++    def test_native_endian_decoding(self):
++        # The 8 bytes an eventfd read yields are a native-endian uint64.
++        # Writing raw native-order bytes must decode to the same value.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        value = 0x0102030405060708
++        os.write(fd, struct.pack("@Q", value))
++        self.assertEqual(solution.drain_counter(fd), value)
++
++    # --- descriptor / flags contract -------------------------------------
++
++    def test_descriptor_left_open_and_flags_unchanged(self):
++        # drain_counter must not close the descriptor or mutate its flags, and
++        # the descriptor must remain usable afterwards.
++        fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.addCleanup(_safe_close, fd)
++        flags_before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        os.eventfd_write(fd, 5)
++        self.assertEqual(solution.drain_counter(fd), 5)
++        # Descriptor is still open (fstat would raise EBADF if it were closed).
++        os.fstat(fd)
++        flags_after = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertEqual(flags_before, flags_after)
++        # Descriptor is still functional.
++        os.eventfd_write(fd, 1)
++        self.assertEqual(solution.drain_counter(fd), 1)
++
++    def test_nonblock_flag_preserved_for_ordinary_mode(self):
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        flags_before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        os.eventfd_write(fd, 1)
++        solution.drain_counter(fd)
++        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), flags_before)
++        self.assertTrue(flags_before & os.O_NONBLOCK)
++
++    # --- error propagation ------------------------------------------------
++
++    def test_unexpected_error_propagates(self):
++        # Only EAGAIN (BlockingIOError) terminates the loop. A closed
++        # descriptor raises EBADF, which must propagate rather than be
++        # swallowed and reported as zero.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError):
++            solution.drain_counter(fd)
++
++    def test_eagain_is_not_treated_as_error(self):
++        # EAGAIN on an empty counter is the normal stop condition, not an
++        # error: it must yield zero rather than raise.
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        self.addCleanup(_safe_close, fd)
++        self.assertEqual(solution.drain_counter(fd), 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

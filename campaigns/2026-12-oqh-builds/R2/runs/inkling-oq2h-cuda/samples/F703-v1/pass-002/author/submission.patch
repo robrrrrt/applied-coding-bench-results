@@ -1,0 +1,148 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..f03c099 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,14 @@
+ import os
+-def consume_expirations(fd,read=os.read):
++import struct
++
++
++def consume_expirations(fd, read=os.read):
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, 8)
++    except BlockingIOError:
++        return 0
++    if not data:
++        return 0
++    if len(data) != 8:
++        raise ValueError(f"timerfd record must be 8 bytes, got {len(data)}")
++    return struct.unpack('=Q', data)[0]
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..b501ea2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,119 @@
++import os
++import struct
++import unittest
++
++from solution import consume_expirations
++
++
++def _record(value):
++    return struct.pack('=Q', value)
++
++
++class ConsumeExpirationsTests(unittest.TestCase):
++    def test_returns_counter_value(self):
++        data = _record(7)
++        self.assertEqual(consume_expirations(0, read=lambda fd, count: data), 7)
++
++    def test_multiple_expirations_encoded_in_counter(self):
++        data = _record(42)
++        self.assertEqual(consume_expirations(0, read=lambda fd, count: data), 42)
++
++    def test_zero_counter(self):
++        data = _record(0)
++        self.assertEqual(consume_expirations(0, read=lambda fd, count: data), 0)
++
++    def test_nonblocking_eagain_returns_zero(self):
++        def read(fd, count):
++            raise BlockingIOError(11, 'Resource temporarily unavailable')
++
++        self.assertEqual(consume_expirations(0, read=read), 0)
++
++    def test_empty_record_returns_zero(self):
++        self.assertEqual(consume_expirations(0, read=lambda fd, count: b''), 0)
++
++    def test_short_record_raises_value_error(self):
++        data = _record(1)[:4]
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=lambda fd, count: data)
++
++    def test_long_record_raises_value_error(self):
++        data = _record(1) + b'\x00' * 8
++        with self.assertRaises(ValueError):
++            consume_expirations(0, read=lambda fd, count: data)
++
++    def test_other_errors_propagate(self):
++        def read(fd, count):
++            raise OSError('boom')
++
++        with self.assertRaises(OSError):
++            consume_expirations(0, read=read)
++
++    def test_read_is_called_with_fd_and_eight_bytes(self):
++        calls = []
++
++        def read(fd, count):
++            calls.append((fd, count))
++            return _record(1)
++
++        consume_expirations(123, read=read)
++        self.assertEqual(calls, [(123, 8)])
++
++    def test_default_read_is_os_read(self):
++        self.assertEqual(consume_expirations.__defaults__[0], os.read)
++
++
++class RealTimerfdTests(unittest.TestCase):
++    """Integration test against a real Linux periodic timerfd (broad timing bounds)."""
++
++    def _timerfd_syscalls(self):
++        import sys
++        import ctypes
++        if sys.platform != 'linux':
++            return None
++        libc = ctypes.CDLL(None, use_errno=True)
++        if not hasattr(libc, 'syscall'):
++            return None
++        return libc
++
++    def test_real_periodic_timerfd_counts_expirations(self):
++        libc = self._timerfd_syscalls()
++        if libc is None:
++            self.skipTest('real timerfd not available')
++
++        import ctypes
++        import time
++
++        libc.syscall.argtypes = [ctypes.c_long] + [ctypes.c_long] * 6
++        libc.syscall.restype = ctypes.c_long
++
++        class Timespec(ctypes.Structure):
++            _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
++
++        class Itimerspec(ctypes.Structure):
++            _fields_ = [("it_interval", Timespec), ("it_value", Timespec)]
++
++        # aarch64 syscall numbers; other arches may differ, so verify by fd creation
++        fd = libc.syscall(85, 0, 0, 0, 0, 0, 0)  # timerfd_create(clockid=0, flags=0)
++        if fd < 0:
++            self.skipTest('timerfd_create syscall unavailable')
++
++        try:
++            spec = Itimerspec()
++            spec.it_interval.tv_sec = 0
++            spec.it_interval.tv_nsec = 10_000_000
++            spec.it_value.tv_sec = 0
++            spec.it_value.tv_nsec = 10_000_000
++            rc = libc.syscall(86, fd, 0, ctypes.addressof(spec), 0, 0, 0)
++            if rc != 0:
++                self.skipTest('timerfd_settime syscall unavailable')
++
++            time.sleep(0.15)
++            count = consume_expirations(fd)
++            self.assertGreaterEqual(count, 1)
++            self.assertLessEqual(count, 100)
++        finally:
++            os.close(fd)
++
++
++if __name__ == '__main__':
++    unittest.main()

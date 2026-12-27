@@ -1,0 +1,291 @@
+diff --git a/readall_test.go b/readall_test.go
+new file mode 100644
+index 0000000..b77d79d
+--- /dev/null
++++ b/readall_test.go
+@@ -0,0 +1,237 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"fmt"
++	"io"
++	"strings"
++	"testing"
++)
++
++// The io.Reader contract explicitly allows a Read call to return both
++// n > 0 and an error at the same time:
++//
++//	"Implementations may return n > 0 and err == io.EOF. ... Callers should
++//	 treat io.EOF as a successful end-of-stream signal, but should still
++//	 process the bytes returned in that call."
++//
++// The readers below exercise those cases plus short reads and occasional
++// (0, nil) reads.
++
++// eofFirstReader returns all of data together with io.EOF in a single Read
++// call.
++type eofFirstReader struct{ data string }
++
++func (r *eofFirstReader) Read(p []byte) (int, error) {
++	n := copy(p, r.data)
++	return n, io.EOF
++}
++
++// chunkEOFReader returns data in chunks of at most size bytes. The final
++// chunk is returned together with io.EOF instead of in a separate call.
++type chunkEOFReader struct {
++	data string
++	size int
++	pos  int
++}
++
++func (r *chunkEOFReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := r.size
++	if r.pos+n > len(r.data) {
++		n = len(r.data) - r.pos
++	}
++	if n > len(p) {
++		n = len(p)
++	}
++	copy(p[:n], r.data[r.pos:r.pos+n])
++	r.pos += n
++	if r.pos >= len(r.data) {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++// errReader returns all of data together with a non-EOF error in one call.
++type errReader struct {
++	data string
++	err  error
++}
++
++func (r *errReader) Read(p []byte) (int, error) {
++	n := copy(p, r.data)
++	return n, r.err
++}
++
++// shortReader returns at most max bytes per call with a nil error until the
++// data is exhausted, then io.EOF.
++type shortReader struct {
++	data string
++	max  int
++	pos  int
++}
++
++func (r *shortReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := r.max
++	if r.pos+n > len(r.data) {
++		n = len(r.data) - r.pos
++	}
++	if n > len(p) {
++		n = len(p)
++	}
++	copy(p[:n], r.data[r.pos:r.pos+n])
++	r.pos += n
++	return n, nil
++}
++
++// zeroReader returns (0, nil) for the first zeros calls, then returns all
++// remaining data together with io.EOF.
++type zeroReader struct {
++	data  string
++	zeros int
++	pos   int
++}
++
++func (r *zeroReader) Read(p []byte) (int, error) {
++	if r.zeros > 0 {
++		r.zeros--
++		return 0, nil
++	}
++	n := copy(p, r.data[r.pos:])
++	r.pos += n
++	if r.pos >= len(r.data) {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++// wrappedEOFReader returns all of data together with an error that wraps
++// io.EOF.
++type wrappedEOFReader struct{ data string }
++
++func (r *wrappedEOFReader) Read(p []byte) (int, error) {
++	n := copy(p, r.data)
++	return n, fmt.Errorf("read failed: %w", io.EOF)
++}
++
++// --- tests ---------------------------------------------------------------
++
++func TestReadAllPreservesBytesWithEOF(t *testing.T) {
++	// Regression: a Read that returns bytes together with io.EOF must not
++	// discard those bytes.
++	got, err := ReadAll(&eofFirstReader{data: "hello world"})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("got %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllPreservesBytesWithChunkedEOF(t *testing.T) {
++	// Regression: the final chunk delivered together with io.EOF must be
++	// preserved.
++	got, err := ReadAll(&chunkEOFReader{data: "hello world", size: 4})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("got %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllReturnsPartialDataOnError(t *testing.T) {
++	// Regression: a Read that returns bytes together with a non-EOF error
++	// must preserve those bytes and return that same error.
++	boom := errors.New("boom")
++	got, err := ReadAll(&errReader{data: "hello", err: boom})
++	if err == nil {
++		t.Fatal("expected error, got nil")
++	}
++	if !errors.Is(err, boom) {
++		t.Fatalf("got error %v, want %v", err, boom)
++	}
++	if string(got) != "hello" {
++		t.Fatalf("got %q, want %q", got, "hello")
++	}
++}
++
++func TestReadAllHandlesShortReads(t *testing.T) {
++	got, err := ReadAll(&shortReader{data: "hello world", max: 3})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("got %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllHandlesZeroReads(t *testing.T) {
++	// (0, nil) reads must not terminate the read.
++	got, err := ReadAll(&zeroReader{data: "hello", zeros: 3})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello" {
++		t.Fatalf("got %q, want %q", got, "hello")
++	}
++}
++
++func TestReadAllZeroThenEOF(t *testing.T) {
++	got, err := ReadAll(&zeroReader{data: "", zeros: 2})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("got %q, want empty", got)
++	}
++}
++
++func TestReadAllHandlesWrappedEOF(t *testing.T) {
++	// An error that wraps io.EOF is still EOF and must end the read
++	// successfully.
++	got, err := ReadAll(&wrappedEOFReader{data: "hello world"})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("got %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllEmptyInput(t *testing.T) {
++	got, err := ReadAll(strings.NewReader(""))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("got %q, want empty", got)
++	}
++}
++
++func TestReadAllBasic(t *testing.T) {
++	got, err := ReadAll(strings.NewReader("hello world"))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("got %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllLargeInput(t *testing.T) {
++	data := bytes.Repeat([]byte("abcdefghij"), 1000) // 10,000 bytes
++	got, err := ReadAll(bytes.NewReader(data))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatalf("got %d bytes, want %d bytes", len(got), len(data))
++	}
++}
+diff --git a/solution.go b/solution.go
+index bcc4630..679e212 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,32 @@
+ package reader
+-import "io"
++
++import (
++	"errors"
++	"io"
++)
++
++// ReadAll reads from r until an error or EOF and returns the data it read.
++//
++// A single Read call may return both n > 0 and an error at the same time, as
++// the io.Reader contract permits. Those bytes are appended to the result
++// before the error is handled: io.EOF ends the read successfully, and any
++// other error ends the read and returns the bytes collected so far together
++// with that error. Short reads and occasional (0, nil) reads do not end the
++// read; ReadAll keeps reading until EOF or a non-nil error.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		// Preserve any bytes returned by this call before handling the
++		// error. A Read may deliver data together with io.EOF or another
++		// error, and those bytes must not be discarded.
++		out = append(out, buf[:n]...)
++		if err != nil {
++			if errors.Is(err, io.EOF) {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }

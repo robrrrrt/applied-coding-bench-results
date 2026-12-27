@@ -1,0 +1,154 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..6e67c1e 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,41 @@
++import os
++import signal
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++
++
++def _terminate(proc):
++    """Kill the child process and any of its descendants, then reap it."""
++    # The child is started in its own session, so its process group
++    # contains the child together with any processes it spawns.
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        os.killpg(proc.pid, signal.SIGKILL)
++    except OSError:
++        try:
++            proc.kill()
++        except OSError:
++            pass
++    proc.wait()
++
++
++def capture(command, timeout):
++    proc = subprocess.Popen(
++        command,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        start_new_session=True,
++    )
++    try:
++        stdout, stderr = proc.communicate(timeout=timeout)
++        timed_out = False
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        _terminate(proc)
++        # The child is dead now, so both pipes are at EOF; collect whatever
++        # it managed to write before being killed.
++        stdout, stderr = proc.communicate()
++    return {
++        "stdout": stdout,
++        "stderr": stderr,
++        "returncode": proc.returncode,
++        "timed_out": timed_out,
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..bd0eb01
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,94 @@
++import os
++import signal
++import subprocess
++import sys
++import time
++import unittest
++
++from solution import capture
++
++PYTHON = sys.executable
++
++
++def _cmdline(pid):
++    """Return the argv of a process from /proc, or None if it is gone."""
++    try:
++        with open(f"/proc/{pid}/cmdline", "rb") as f:
++            parts = [p for p in f.read().split(b"\0") if p]
++    except OSError:
++        return None
++    return parts
++
++
++class CaptureTests(unittest.TestCase):
++    def test_returns_stdout_stderr_and_exit_code(self):
++        result = capture(
++            [PYTHON, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
++            timeout=10,
++        )
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["stdout"], b"out\n")
++        self.assertEqual(result["stderr"], b"err\n")
++        self.assertEqual(result["returncode"], 0)
++
++    def test_preserves_nonzero_exit_status(self):
++        result = capture([PYTHON, "-c", "import sys; sys.exit(3)"], timeout=10)
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["returncode"], 3)
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"")
++
++    def test_captures_large_output_without_deadlock(self):
++        # Output larger than the OS pipe buffer (~64KiB) must not deadlock.
++        result = capture(
++            [PYTHON, "-c", "import sys; sys.stdout.write('x' * 300000); sys.stdout.flush()"],
++            timeout=10,
++        )
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["stdout"], b"x" * 300000)
++        self.assertEqual(result["returncode"], 0)
++
++    def test_captures_large_stderr_output_without_deadlock(self):
++        result = capture(
++            [PYTHON, "-c", "import sys; sys.stderr.write('e' * 300000); sys.stderr.flush()"],
++            timeout=10,
++        )
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["stderr"], b"e" * 300000)
++
++    def test_times_out_and_kills_process(self):
++        start = time.monotonic()
++        result = capture(["sleep", "30"], timeout=1)
++        elapsed = time.monotonic() - start
++        self.assertTrue(result["timed_out"])
++        self.assertEqual(result["returncode"], -signal.SIGKILL)
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"")
++        self.assertLess(elapsed, 10)
++
++    def test_timeout_retains_output_written_before_timeout(self):
++        result = capture(
++            [
++                PYTHON,
++                "-c",
++                "import sys, time; sys.stdout.write('y' * 200000); sys.stdout.flush(); time.sleep(30)",
++            ],
++            timeout=2,
++        )
++        self.assertTrue(result["timed_out"])
++        self.assertEqual(result["stdout"], b"y" * 200000)
++
++    def test_kills_descendants_on_timeout(self):
++        result = capture(["bash", "-c", "sleep 30 & sleep 30"], timeout=2)
++        self.assertTrue(result["timed_out"])
++        # The whole process group (child + descendants) must be gone.
++        for entry in os.listdir("/proc"):
++            if not entry.isdigit():
++                continue
++            cmdline = _cmdline(int(entry))
++            if cmdline is not None and cmdline[:2] == [b"sleep", b"30"]:
++                self.fail(f"leftover descendant process survived: {cmdline}")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,165 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..797c9cb 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,42 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++
++    def _total_bytes(self):
++        return sum(size for _, (path, size) in self.entries.items())
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        p = self.root / (model + '-' + key)
++        # Replacing a key counts only its new bytes; the old entry (same
++        # path) is replaced below.
++        self.entries.pop(identity, None)
++        p.write_bytes(data)
++        self.entries[identity] = (p, len(data))
++        while self._total_bytes() > self.limit:
++            victim = next(iter(self.entries))
++            path, _ = self.entries.pop(victim)
++            path.unlink(missing_ok=True)
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        path, _ = self.entries[identity]
++        try:
++            return path.read_bytes()
++        except FileNotFoundError:
++            # Stale entry: the file is gone, drop it so it is not counted.
++            self.entries.pop(identity, None)
++            return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..579ddaa
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,100 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self.tmp.name) / "cache"
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def make_cache(self, limit):
++        return Cache(self.root, limit)
++
++    def files_on_disk(self):
++        if not self.root.exists():
++            return set()
++        return {p.name for p in self.root.iterdir()}
++
++    def test_put_get_roundtrip(self):
++        c = self.make_cache(100)
++        self.assertTrue(c.put("m", "k", b"hello"))
++        self.assertEqual(c.get("m", "k"), b"hello")
++
++    def test_get_missing_returns_none(self):
++        c = self.make_cache(100)
++        self.assertIsNone(c.get("m", "nope"))
++
++    def test_oversized_block_rejected_without_changes(self):
++        c = self.make_cache(10)
++        self.assertTrue(c.put("m", "k1", b"0123456789"))
++        self.assertFalse(c.put("m", "k2", b"012345678901"))
++        # prior entries unchanged
++        self.assertEqual(c.get("m", "k1"), b"0123456789")
++        self.assertIsNone(c.get("m", "k2"))
++        # rejected block never written to disk
++        self.assertNotIn("m-k2", self.files_on_disk())
++
++    def test_eviction_is_global_lru_across_models(self):
++        c = self.make_cache(10)
++        c.put("m1", "k1", b"012345")   # 6 bytes, oldest
++        c.put("m2", "k1", b"012345")   # 6 bytes, newest -> total 12 > 10
++        # globally least recently used block (m1/k1) must be evicted
++        self.assertIsNone(c.get("m1", "k1"))
++        self.assertEqual(c.get("m2", "k1"), b"012345")
++        self.assertNotIn("m1-k1", self.files_on_disk())
++
++    def test_eviction_removes_file_from_disk(self):
++        c = self.make_cache(4)
++        c.put("m", "k1", b"aaaa")
++        c.put("m", "k2", b"bbbb")  # total 8 > 4 -> evict k1
++        self.assertEqual(self.files_on_disk(), {"m-k2"})
++
++    def test_replace_counts_only_new_bytes(self):
++        c = self.make_cache(10)
++        c.put("m", "k", b"0123456789")   # 10 bytes
++        c.put("m", "k", b"0123")          # replace, 4 bytes
++        self.assertEqual(c.get("m", "k"), b"0123")
++        # total is 4, not 14; a 6-byte put should fit
++        self.assertTrue(c.put("m", "k2", b"012345"))
++        self.assertEqual(c.get("m", "k2"), b"012345")
++
++    def test_get_refreshes_recency(self):
++        c = self.make_cache(10)
++        c.put("m1", "k1", b"012345")  # 6 bytes, oldest
++        c.put("m2", "k1", b"0123")    # 4 bytes, newest -> total 10
++        self.assertEqual(c.get("m1", "k1"), b"012345")  # m1/k1 now newest
++        c.put("m1", "k2", b"0123")    # total 14 > 10 -> evict m2/k1
++        self.assertEqual(c.get("m1", "k1"), b"012345")
++        self.assertIsNone(c.get("m2", "k1"))
++
++    def test_put_refreshes_recency(self):
++        c = self.make_cache(10)
++        c.put("m1", "k1", b"012345")  # 6 bytes, oldest
++        c.put("m2", "k1", b"0123")    # 4 bytes, newest
++        c.put("m1", "k1", b"0123456789")  # replace m1/k1, now newest
++        # total 10+4=14 > 10 -> evict m2/k1
++        self.assertIsNone(c.get("m2", "k1"))
++        self.assertEqual(c.get("m1", "k1"), b"0123456789")
++
++    def test_distinct_model_key_identities(self):
++        c = self.make_cache(10)
++        c.put("m1", "k", b"aaaa")
++        c.put("m2", "k", b"bbbb")
++        self.assertEqual(c.get("m1", "k"), b"aaaa")
++        self.assertEqual(c.get("m2", "k"), b"bbbb")
++
++    def test_rejected_put_does_not_evict_others(self):
++        c = self.make_cache(10)
++        c.put("m1", "k1", b"0123456789")  # 10 bytes, exactly at limit
++        self.assertFalse(c.put("m2", "k2", b"012345678901"))
++        self.assertEqual(c.get("m1", "k1"), b"0123456789")
++
++
++if __name__ == "__main__":
++    unittest.main()

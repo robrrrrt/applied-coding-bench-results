@@ -1,0 +1,358 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..20cac1f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,50 @@
+ import zlib
++
++# ``MAX_WBITS | 16`` tells zlib to parse the gzip container itself: it skips the
++# header, inflates the payload and validates the trailing CRC32 / ISIZE fields.
++_GZIP_WBITS = zlib.MAX_WBITS | 16
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    """Decode one or more concatenated gzip members from ``chunks``.
++
++    ``chunks`` is any iterable of byte strings whose concatenation forms the
++    compressed stream.  Members may be empty, and chunk boundaries may fall
++    anywhere (header, payload or footer).  Zero padding after the final member
++    is ignored.  Corrupt checksums, truncated members and non-zero trailing
++    garbage raise :class:`ValueError`.  Empty input decodes to ``b''``.
++    """
++    return _decode_stream(b"".join(chunks))
++
++
++def _decode_stream(data):
++    out = bytearray()
++    rest = data
++    while rest:
++        # Zero padding after the last member is permitted; stop once only
++        # padding bytes remain.
++        if not rest.strip(b"\x00"):
++            break
++
++        # A brand-new decompressor is required for every member: reusing one
++        # that has already reached its end would not decode the next member.
++        decompressor = zlib.decompressobj(_GZIP_WBITS)
++        try:
++            out += decompressor.decompress(rest)
++        except zlib.error as exc:
++            # Covers corrupt headers, corrupt deflate data, bad CRC32 and bad
++            # ISIZE -- zlib reports all of these as ``zlib.error``.
++            raise ValueError(f"corrupt gzip data: {exc}") from exc
++
++        # ``eof`` is set only when a member is complete *and* its trailer has
++        # been validated.  ``False`` means the member was cut short (truncated),
++        # which zlib otherwise accepts silently.
++        if not decompressor.eof:
++            raise ValueError("truncated gzip member: unexpected end of stream")
++
++        # Everything after this member's trailer (the next member, trailing
++        # padding, or trailing garbage).  A complete member always consumes at
++        # least its header, so ``rest`` strictly shrinks and the loop ends.
++        rest = decompressor.unused_data
++
++    return bytes(out)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0f84019
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,293 @@
++"""Regression tests for :func:`solution.decode_gzip`.
++
++Covers the behaviours required by the "Concatenated gzip members" issue:
++multiple members, empty members, chunk boundaries at any position, zero
++padding, and rejection (``ValueError``) of corrupt checksums, truncated
++members and non-zero trailing garbage.
++"""
++
++import gzip
++import io
++import unittest
++
++from solution import decode_gzip
++
++
++def _member(data, mtime=0):
++    """A single, deterministic gzip member for ``data``."""
++    return gzip.compress(data, mtime=mtime)
++
++
++class SingleMemberTests(unittest.TestCase):
++    def test_single_member_whole(self):
++        self.assertEqual(decode_gzip([_member(b"hello")]), b"hello")
++
++    def test_single_member_empty_payload(self):
++        self.assertEqual(decode_gzip([_member(b"")]), b"")
++
++    def test_single_member_large_payload(self):
++        payload = bytes(range(256)) * 400  # 102400 bytes, incompressible-ish
++        self.assertEqual(decode_gzip([_member(payload)]), payload)
++
++
++class EmptyInputTests(unittest.TestCase):
++    def test_empty_list(self):
++        self.assertEqual(decode_gzip([]), b"")
++
++    def test_list_with_empty_bytes(self):
++        self.assertEqual(decode_gzip([b"", b"", b""]), b"")
++
++    def test_empty_chunks_between_members(self):
++        m = _member(b"abc")
++        self.assertEqual(decode_gzip([b"", m, b"", b""]), b"abc")
++
++
++class ConcatenatedMemberTests(unittest.TestCase):
++    def test_two_members(self):
++        self.assertEqual(
++            decode_gzip([_member(b"hello "), _member(b"world")]),
++            b"hello world",
++        )
++
++    def test_many_members(self):
++        members = [_member(f"part-{i};".encode()) for i in range(50)]
++        expected = b"".join(f"part-{i};".encode() for i in range(50))
++        self.assertEqual(decode_gzip(members), expected)
++
++    def test_members_as_single_concatenated_chunk(self):
++        blob = _member(b"one") + _member(b"two") + _member(b"three")
++        self.assertEqual(decode_gzip([blob]), b"onetwothree")
++
++
++class EmptyMemberTests(unittest.TestCase):
++    def test_leading_empty_member(self):
++        self.assertEqual(
++            decode_gzip([_member(b""), _member(b"x")]), b"x"
++        )
++
++    def test_trailing_empty_member(self):
++        self.assertEqual(
++            decode_gzip([_member(b"x"), _member(b"")]), b"x"
++        )
++
++    def test_empty_member_between_nonempty(self):
++        self.assertEqual(
++            decode_gzip([_member(b"a"), _member(b""), _member(b"b")]), b"ab"
++        )
++
++    def test_consecutive_empty_members(self):
++        self.assertEqual(
++            decode_gzip([_member(b""), _member(b""), _member(b"")]), b""
++        )
++
++    def test_empty_member_split_across_chunks(self):
++        empty = _member(b"")
++        # Split the empty member itself into pieces.
++        chunks = [empty[i : i + 3] for i in range(0, len(empty), 3)]
++        self.assertEqual(decode_gzip(chunks), b"")
++
++
++class ChunkBoundaryTests(unittest.TestCase):
++    """Chunks may split any header, payload or footer."""
++
++    def setUp(self):
++        self.payloads = [b"", b"hello ", b"world", b"", b"the quick brown fox"]
++        self.members = [_member(p) for p in self.payloads]
++        self.blob = b"".join(self.members)
++        self.expected = b"".join(self.payloads)
++
++    def test_split_at_every_offset(self):
++        # Split into exactly two chunks at every possible boundary.
++        for i in range(len(self.blob) + 1):
++            with self.subTest(split=i):
++                self.assertEqual(
++                    decode_gzip([self.blob[:i], self.blob[i:]]), self.expected
++                )
++
++    def test_single_byte_chunks(self):
++        # The most aggressive split: one byte per chunk.
++        chunks = [self.blob[i : i + 1] for i in range(len(self.blob))]
++        self.assertEqual(decode_gzip(chunks), self.expected)
++
++    def test_fixed_size_chunks(self):
++        for size in (1, 2, 3, 5, 7, 11, 13, 64):
++            with self.subTest(size=size):
++                chunks = [
++                    self.blob[i : i + size] for i in range(0, len(self.blob), size)
++                ]
++                self.assertEqual(decode_gzip(chunks), self.expected)
++
++    def test_split_within_footer_only(self):
++        # Isolate a single member and split purely inside its 8-byte trailer.
++        m = _member(b"footer-split")
++        trailer_start = len(m) - 8
++        for i in range(trailer_start, len(m) + 1):
++            with self.subTest(split=i):
++                self.assertEqual(decode_gzip([m[:i], m[i:]]), b"footer-split")
++
++    def test_split_within_header_only(self):
++        m = _member(b"header-split")
++        for i in range(1, 11):  # gzip header is 10 bytes
++            with self.subTest(split=i):
++                self.assertEqual(decode_gzip([m[:i], m[i:]]), b"header-split")
++
++
++class ZeroPaddingTests(unittest.TestCase):
++    def test_trailing_zero_padding(self):
++        m = _member(b"padded")
++        for n in (1, 2, 4, 8, 16, 100):
++            with self.subTest(padding=n):
++                self.assertEqual(decode_gzip([m + b"\x00" * n]), b"padded")
++
++    def test_trailing_padding_split_across_chunks(self):
++        m = _member(b"padded2")
++        blob = m + b"\x00" * 7
++        chunks = [blob[i : i + 3] for i in range(0, len(blob), 3)]
++        self.assertEqual(decode_gzip(chunks), b"padded2")
++
++    def test_all_zero_input_is_empty(self):
++        # Only padding, no members -> empty output, no error.
++        self.assertEqual(decode_gzip([b"\x00" * 10]), b"")
++
++    def test_padding_after_last_of_many_members(self):
++        blob = _member(b"a") + _member(b"") + _member(b"b") + b"\x00" * 5
++        self.assertEqual(decode_gzip([blob]), b"ab")
++
++
++class CorruptChecksumTests(unittest.TestCase):
++    def test_corrupt_crc32(self):
++        m = bytearray(_member(b"checksum-test"))
++        m[-8] ^= 0xFF  # first CRC32 byte
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(m)])
++
++    def test_corrupt_isize(self):
++        m = bytearray(_member(b"size-test"))
++        m[-4] ^= 0xFF  # first ISIZE byte
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(m)])
++
++    def test_corrupt_payload_breaks_crc(self):
++        # Flip a bit in the deflate payload: content changes, CRC no longer
++        # matches (or the deflate stream becomes invalid). Either way: ValueError.
++        m = bytearray(_member(b"payload-corruption-test-12345"))
++        m[12] ^= 0x01  # inside the deflate stream
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(m)])
++
++    def test_corrupt_checksum_in_second_member(self):
++        m1 = bytearray(_member(b"first"))
++        m2 = bytearray(_member(b"second"))
++        m2[-8] ^= 0xFF
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(m1), bytes(m2)])
++
++
++class TruncatedMemberTests(unittest.TestCase):
++    def test_truncated_at_every_tail_length(self):
++        m = _member(b"truncation-check-payload")
++        for cut in range(1, 20):
++            with self.subTest(cut=cut):
++                with self.assertRaises(ValueError):
++                    decode_gzip([m[:-cut]])
++
++    def test_truncated_mid_payload(self):
++        m = _member(b"x" * 5000)
++        with self.assertRaises(ValueError):
++            decode_gzip([m[: len(m) // 2]])
++
++    def test_truncated_header_only(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"\x1f\x8b\x08\x00"])  # partial gzip header
++
++    def test_truncated_second_member(self):
++        m1 = _member(b"complete")
++        m2 = _member(b"incomplete")
++        with self.assertRaises(ValueError):
++            decode_gzip([m1, m2[:-4]])
++
++    def test_truncated_then_zero_padding_still_rejected(self):
++        # A truncated member followed by padding must not be silently accepted.
++        m = _member(b"truncated-then-padded")
++        with self.assertRaises(ValueError):
++            decode_gzip([m[:-6] + b"\x00" * 8])
++
++
++class TrailingGarbageTests(unittest.TestCase):
++    def test_nonzero_trailing_garbage(self):
++        m = _member(b"clean")
++        for garbage in (b"\x01", b"\x00\x01", b"\xff" * 4, b"junk"):
++            with self.subTest(garbage=garbage):
++                with self.assertRaises(ValueError):
++                    decode_gzip([m + garbage])
++
++    def test_garbage_between_members_rejected(self):
++        # Zero padding is only allowed at the very end, not between members.
++        blob = _member(b"a") + b"\x00" + _member(b"b")
++        with self.assertRaises(ValueError):
++            decode_gzip([blob])
++
++    def test_non_gzip_input_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"this is not gzip at all"])
++
++
++class OptionalHeaderFieldTests(unittest.TestCase):
++    def test_member_with_filename(self):
++        buf = io.BytesIO()
++        with gzip.GzipFile(fileobj=buf, mode="wb", filename="notes.txt", mtime=0) as f:
++            f.write(b"with-filename")
++        member = buf.getvalue()
++        self.assertEqual(decode_gzip([member]), b"with-filename")
++
++    def test_filename_member_followed_by_plain_member(self):
++        buf = io.BytesIO()
++        with gzip.GzipFile(fileobj=buf, mode="wb", filename="a.txt", mtime=0) as f:
++            f.write(b"AAA")
++        first = buf.getvalue()
++        second = _member(b"BBB")
++        self.assertEqual(decode_gzip([first + second]), b"AAABBB")
++
++
++class InputTypeTests(unittest.TestCase):
++    def test_generator_input(self):
++        m = _member(b"gen")
++        self.assertEqual(decode_gzip(c for c in [m[:5], m[5:]]), b"gen")
++
++    def test_bytearray_chunks(self):
++        m = _member(b"bytearray")
++        self.assertEqual(
++            decode_gzip([bytearray(m[:4]), bytearray(m[4:])]), b"bytearray"
++        )
++
++    def test_memoryview_chunks(self):
++        m = _member(b"memview")
++        self.assertEqual(
++            decode_gzip([memoryview(m[:3]), memoryview(m[3:])]), b"memview"
++        )
++
++
++class ReferenceEquivalenceTests(unittest.TestCase):
++    """Decoded output must match the stdlib for valid concatenated streams."""
++
++    def test_matches_gzip_decompress_for_single(self):
++        data = b"reference-equivalence-" * 37
++        m = _member(data)
++        self.assertEqual(decode_gzip([m]), gzip.decompress(m))
++
++    def test_matches_manual_concatenation(self):
++        parts = [b"alpha", b"", b"beta gamma", b"", b"delta"]
++        blob = b"".join(_member(p) for p in parts)
++        # Reference: decompress each member independently and concatenate.
++        expected = b""
++        offset = 0
++        for p in parts:
++            m = _member(p)
++            expected += gzip.decompress(m)
++            offset += len(m)
++        self.assertEqual(decode_gzip([blob]), expected)
++        self.assertEqual(len(blob), offset)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

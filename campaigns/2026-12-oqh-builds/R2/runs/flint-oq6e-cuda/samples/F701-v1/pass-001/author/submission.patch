@@ -1,0 +1,125 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..ac87f13 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,33 @@
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        if not self.poller.poll(timeout):
++            # No edge (or timeout elapsed) -> nothing available right now.
++            return b""
++        # Edge-triggered: a single edge may cover more bytes than the receive
++        # buffer holds, so keep draining until EAGAIN or EOF before returning.
++        data = b""
++        while True:
++            try:
++                chunk = self.sock.recv(4096)
++            except BlockingIOError:
++                # Receive buffer drained; the edge has been fully consumed.
++                break
++            if not chunk:
++                # EOF: no further bytes will ever arrive.
++                break
++            data += chunk
++        return data
++
++    def close(self):
++        self.poller.close()
++        self.sock.settimeout(self.old)
+diff --git a/test_edge_reader.py b/test_edge_reader.py
+new file mode 100644
+index 0000000..9d34a20
+--- /dev/null
++++ b/test_edge_reader.py
+@@ -0,0 +1,73 @@
++import socket
++import unittest
++
++from solution import EdgeReader
++
++
++class EdgeReaderTest(unittest.TestCase):
++    def setUp(self):
++        self.sock, self.peer = socket.socketpair()
++        self.reader = None
++
++    def tearDown(self):
++        if self.reader is not None:
++            self.reader.close()
++            self.reader = None
++        self.sock.close()
++        self.peer.close()
++
++    def _attach(self):
++        self.reader = EdgeReader(self.sock)
++        return self.reader
++
++    def test_read_ready_returns_all_bytes_from_single_edge(self):
++        """One EPOLLET edge may cover more than one receive buffer."""
++        reader = self._attach()
++        payload = bytes(range(256)) * 64  # 16 KiB, more than a single recv(4096)
++        self.peer.sendall(payload)
++        self.assertEqual(reader.read_ready(5), payload)
++
++    def test_read_ready_returns_empty_bytes_when_no_event_arrives(self):
++        reader = self._attach()
++        self.assertEqual(reader.read_ready(0.2), b"")
++
++    def test_read_ready_returns_empty_bytes_on_timeout(self):
++        reader = self._attach()
++        self.assertEqual(reader.read_ready(0), b"")
++
++    def test_read_ready_returns_empty_bytes_on_eof(self):
++        reader = self._attach()
++        self.peer.close()
++        self.assertEqual(reader.read_ready(5), b"")
++
++    def test_read_ready_supports_repeated_reads(self):
++        reader = self._attach()
++        self.peer.sendall(b"hello")
++        self.assertEqual(reader.read_ready(5), b"hello")
++        self.peer.sendall(b"world")
++        self.assertEqual(reader.read_ready(5), b"world")
++
++    def test_close_closes_poller_and_restores_timeout(self):
++        self.sock.settimeout(5.0)
++        reader = self._attach()
++        self.assertEqual(self.sock.gettimeout(), 0.0)  # nonblocking while attached
++        reader.close()
++        self.reader = None
++        self.assertEqual(self.sock.gettimeout(), 5.0)
++
++    def test_close_keeps_socket_open(self):
++        reader = self._attach()
++        fd = self.sock.fileno()
++        reader.close()
++        self.reader = None
++        self.assertEqual(self.sock.fileno(), fd)
++
++    def test_close_restores_blocking_mode(self):
++        reader = self._attach()
++        reader.close()
++        self.reader = None
++        self.assertIsNone(self.sock.gettimeout())
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,178 @@
+diff --git a/solution.py b/solution.py
+index 286f0aa..9f2f94f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,40 @@
+-import re
+ class Parser:
+-    def __init__(self): self.parts = []
+-    def feed(self, chunk): self.parts.append(chunk)
++    """Splits a streamed model output into ``(reasoning, answer)``.
++
++    Only a *leading* ``<think>...</think>`` block is metadata: the block must
++    start at the very beginning of the stream, and its content is returned as
++    ``reasoning``. Once the block closes, every character belongs to the
++    visible ``answer`` — including any further (quoted) ``<think>`` tags.
++
++    * A stream with no leading block is entirely answer.
++    * An unterminated leading block is all reasoning after its opening tag.
++    * Whitespace is preserved exactly.
++
++    Chunks are buffered by :meth:`feed`; results are computed by
++    :meth:`finish`, which may be called repeatedly with the same outcome.
++    """
++
++    _OPEN = '<think>'
++    _CLOSE = '</think>'
++
++    def __init__(self):
++        self.parts = []
++
++    def feed(self, chunk):
++        self.parts.append(chunk)
++
+     def finish(self):
+         text = ''.join(self.parts)
+-        reasoning = ''.join(re.findall(r'<think>(.*?)</think>', text, re.S))
+-        return reasoning, re.sub(r'<think>.*?</think>', '', text, flags=re.S)
++        open_tag, close_tag = self._OPEN, self._CLOSE
++
++        if not text.startswith(open_tag):
++            # No leading block: the whole stream is the visible answer.
++            return '', text
++
++        end = text.find(close_tag, len(open_tag))
++        if end == -1:
++            # Unterminated leading block: everything after the opening tag
++            # is reasoning; there is no visible answer yet.
++            return text[len(open_tag):], ''
++
++        return text[len(open_tag):end], text[end + len(close_tag):]
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+index 21dc0c8..9b3455b 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,120 @@
+ import unittest
++
+ import solution
+ 
++
++def parse(chunks):
++    """Feed the chunks to a fresh Parser and return its finish() result."""
++    p = solution.Parser()
++    for chunk in chunks:
++        p.feed(chunk)
++    return p.finish()
++
++
+ class Smoke(unittest.TestCase):
+     def test_existing_behavior(self):
+         self.assertEqual(solution.Parser().finish(), ('', ''))
+ 
++
++class LeadingBlock(unittest.TestCase):
++    def test_leading_block_is_metadata(self):
++        self.assertEqual(parse(['<think>reason</think>answer']),
++                         ('reason', 'answer'))
++
++    def test_empty_stream(self):
++        self.assertEqual(parse([]), ('', ''))
++
++    def test_no_tags_is_all_answer(self):
++        self.assertEqual(parse(['hello world']), ('', 'hello world'))
++
++    def test_reasoning_only(self):
++        self.assertEqual(parse(['<think>r</think>']), ('r', ''))
++
++    def test_empty_reasoning_block(self):
++        self.assertEqual(parse(['<think></think>ans']), ('', 'ans'))
++
++    def test_whitespace_preserved_exactly(self):
++        self.assertEqual(parse(['<think>  r  </think>\n  answer  ']),
++                         ('  r  ', '\n  answer  '))
++
++    def test_whitespace_only_stream_is_answer(self):
++        self.assertEqual(parse(['   \n ']), ('', '   \n '))
++
++
++class QuotedTagsStayInAnswer(unittest.TestCase):
++    """Regression: literal <think> tags in the answer were swallowed."""
++
++    def test_quoted_tag_after_block_stays_in_answer(self):
++        self.assertEqual(parse(['<think>r</think>use <think>code</think> here']),
++                         ('r', 'use <think>code</think> here'))
++
++    def test_multiple_trailing_blocks_stay_in_answer(self):
++        self.assertEqual(parse(['<think>r</think><think>a</think><think>b</think>']),
++                         ('r', '<think>a</think><think>b</think>'))
++
++    def test_no_leading_block_makes_everything_answer(self):
++        self.assertEqual(parse(['x<think>a</think>y']),
++                         ('', 'x<think>a</think>y'))
++
++    def test_stray_closing_tag_after_block_is_literal(self):
++        self.assertEqual(parse(['<think>r</think></think>b']),
++                         ('r', '</think>b'))
++
++    def test_nested_open_tag_inside_leading_block(self):
++        # The first </think> closes the leading block; the rest is answer.
++        self.assertEqual(parse(['<think>a<think>b</think>c']),
++                         ('a<think>b', 'c'))
++
++
++class UnterminatedBlock(unittest.TestCase):
++    def test_unterminated_leading_block_is_all_reasoning(self):
++        self.assertEqual(parse(['<think>thinking...']), ('thinking...', ''))
++
++    def test_bare_open_tag(self):
++        self.assertEqual(parse(['<think>']), ('', ''))
++
++    def test_unterminated_tag_without_leading_position_is_answer(self):
++        self.assertEqual(parse(['hi <think>oops']), ('', 'hi <think>oops'))
++
++
++class ChunkedFeeding(unittest.TestCase):
++    """Tags split across arbitrary chunk boundaries must parse identically."""
++
++    def test_tags_split_across_chunks(self):
++        self.assertEqual(
++            parse(['<thi', 'nk>', 'rea', 'son', '</th', 'ink>', 'ans', 'wer']),
++            ('reason', 'answer'))
++
++    def test_quoted_tag_split_across_chunks(self):
++        self.assertEqual(
++            parse(['<think>r</think>a', '<thi', 'nk>q</th', 'ink>b']),
++            ('r', 'a<think>q</think>b'))
++
++    def test_empty_chunks_ignored(self):
++        self.assertEqual(
++            parse(['', '<think>', '', 'r', '', '</think>', '']),
++            ('r', ''))
++
++    def test_single_character_chunks(self):
++        text = '<think>r</think>see <think>q</think>'
++        self.assertEqual(parse(list(text)), ('r', 'see <think>q</think>'))
++
++
++class Misc(unittest.TestCase):
++    def test_unicode_preserved(self):
++        self.assertEqual(parse(['<think>café</think>日本語 ✓']),
++                         ('café', '日本語 ✓'))
++
++    def test_tags_are_case_sensitive(self):
++        self.assertEqual(parse(['<THINK>x</THINK>a']),
++                         ('', '<THINK>x</THINK>a'))
++
++    def test_finish_is_repeatable(self):
++        p = solution.Parser()
++        p.feed('<think>r</think>a')
++        self.assertEqual(p.finish(), ('r', 'a'))
++        self.assertEqual(p.finish(), ('r', 'a'))
++
++
+ if __name__ == "__main__":
+-    unittest.main()
++    unittest.main()
+\ No newline at end of file

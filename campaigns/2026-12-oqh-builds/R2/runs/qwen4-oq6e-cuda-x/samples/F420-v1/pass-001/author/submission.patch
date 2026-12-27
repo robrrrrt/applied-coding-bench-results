@@ -1,0 +1,215 @@
+diff --git a/solution.go b/solution.go
+index bcc4630..4c95cc1 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,36 @@
++// Package reader provides ReadAll, a helper that drains an io.Reader while
++// honoring the io.Reader contract for reads that return bytes together with
++// an error.
+ package reader
++
+ import "io"
++
++// ReadAll reads from r until an error or EOF and returns the data it read.
++//
++// A successful call returns err == nil, not err == EOF. Because ReadAll is
++// defined to read from r until EOF, it does not treat an EOF from Read as an
++// error to be returned.
++//
++// Per the io.Reader contract, a single Read call may return both n > 0 bytes
++// and a non-nil error — for example, the final chunk of the stream
++// accompanied by io.EOF. ReadAll preserves those bytes: when the error is
++// io.EOF the accumulated data is returned with a nil error; for any other
++// error the data read so far is returned together with that same error.
++// Short reads and occasional (0, nil) reads are tolerated: they simply
++// continue the loop.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }
+diff --git a/solution_test.go b/solution_test.go
+new file mode 100644
+index 0000000..98c1dae
+--- /dev/null
++++ b/solution_test.go
+@@ -0,0 +1,158 @@
++package reader_test
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"strings"
++	"testing"
++
++	"fixture.local/reader"
++)
++
++// scriptedRead is one canned Read result: the bytes the reader hands out
++// (nil or empty for a zero-byte read) plus the error it returns with them.
++type scriptedRead struct {
++	data []byte
++	err  error
++}
++
++// scriptedReader replays a fixed script of Read results, which lets tests pin
++// down exactly which (n, err) pairs ReadAll must handle. If ReadAll calls
++// Read more times than the script has steps, the test fails — this catches
++// implementations that keep reading after a terminal error.
++type scriptedReader struct {
++	t     *testing.T
++	steps []scriptedRead
++	calls int
++}
++
++func (r *scriptedReader) Read(p []byte) (int, error) {
++	if r.calls >= len(r.steps) {
++		r.t.Fatalf("ReadAll called Read %d times; the script only has %d steps", r.calls+1, len(r.steps))
++	}
++	step := r.steps[r.calls]
++	r.calls++
++	if len(step.data) > len(p) {
++		r.t.Fatalf("script step %d hands out %d bytes, more than ReadAll's %d-byte buffer", r.calls-1, len(step.data), len(p))
++	}
++	copy(p, step.data)
++	return len(step.data), step.err
++}
++
++// TestReadAllSingleReadWithEOF is the minimal regression for the reported
++// bug: a Read that returns the whole stream together with io.EOF. The broken
++// implementation dropped those bytes and returned nothing.
++func TestReadAllSingleReadWithEOF(t *testing.T) {
++	r := &scriptedReader{t: t, steps: []scriptedRead{
++		{data: []byte("all at once"), err: io.EOF},
++	}}
++	got, err := reader.ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "all at once" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "all at once")
++	}
++}
++
++// TestReadAllKeepsBytesReturnedWithEOF covers the general case: the final
++// chunk arrives together with io.EOF after earlier successful reads.
++func TestReadAllKeepsBytesReturnedWithEOF(t *testing.T) {
++	r := &scriptedReader{t: t, steps: []scriptedRead{
++		{data: []byte("hello ")},
++		{data: []byte("world"), err: io.EOF},
++	}}
++	got, err := reader.ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "hello world" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "hello world")
++	}
++}
++
++// TestReadAllKeepsBytesReturnedWithOtherError: a Read may return n > 0 with a
++// non-EOF error. The bytes must be preserved and the very same error returned.
++func TestReadAllKeepsBytesReturnedWithOtherError(t *testing.T) {
++	custom := errors.New("boom")
++	r := &scriptedReader{t: t, steps: []scriptedRead{
++		{data: []byte("part1")},
++		{data: []byte("part2"), err: custom},
++	}}
++	got, err := reader.ReadAll(r)
++	if err != custom {
++		t.Fatalf("ReadAll() error = %v, want the identical error %v", err, custom)
++	}
++	if string(got) != "part1part2" {
++		t.Fatalf("ReadAll() = %q, want %q (bytes from the failing read must be preserved)", got, "part1part2")
++	}
++}
++
++// TestReadAllShortReads: short reads (n < len(p) with a nil error) are not
++// the end of the stream; ReadAll must keep looping until EOF.
++func TestReadAllShortReads(t *testing.T) {
++	r := &scriptedReader{t: t, steps: []scriptedRead{
++		{data: []byte("a")},
++		{data: []byte("b")},
++		{data: []byte("c")},
++		{err: io.EOF},
++	}}
++	got, err := reader.ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "abc" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "abc")
++	}
++}
++
++// TestReadAllToleratesZeroNilReads: per io.Reader, (0, nil) means "nothing
++// happened", not EOF. ReadAll must keep going, including when the zero reads
++// occur before any progress and right before EOF.
++func TestReadAllToleratesZeroNilReads(t *testing.T) {
++	r := &scriptedReader{t: t, steps: []scriptedRead{
++		{}, // (0, nil) before any progress
++		{data: []byte("xy")},
++		{}, // (0, nil) mid-stream
++		{data: []byte("z")},
++		{}, // (0, nil) right before EOF
++		{err: io.EOF},
++	}}
++	got, err := reader.ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if string(got) != "xyz" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "xyz")
++	}
++}
++
++// TestReadAllEmptyReader: an immediately-EOF stream yields no data and no error.
++func TestReadAllEmptyReader(t *testing.T) {
++	r := &scriptedReader{t: t, steps: []scriptedRead{{err: io.EOF}}}
++	got, err := reader.ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll() = %q, want empty", got)
++	}
++}
++
++// TestReadAllMatchesStdlib cross-checks against io.ReadAll on a larger input
++// that exercises many reads.
++func TestReadAllMatchesStdlib(t *testing.T) {
++	input := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 100)
++	want, err := io.ReadAll(strings.NewReader(input))
++	if err != nil {
++		t.Fatalf("io.ReadAll() error = %v", err)
++	}
++	got, err := reader.ReadAll(strings.NewReader(input))
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll() = %d bytes, want %d bytes", len(got), len(want))
++	}
++}

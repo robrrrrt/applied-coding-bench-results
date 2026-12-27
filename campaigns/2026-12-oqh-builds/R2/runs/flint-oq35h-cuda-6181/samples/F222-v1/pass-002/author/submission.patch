@@ -1,0 +1,243 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..219ad27 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,56 @@
++"""Staged CPython extension build validation."""
++
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++_CPYTHON_IMPLEMENTATION = 'cpython'
++_DESCRIPTOR_FIELDS = ('implementation', 'cache_tag', 'version', 'extension_suffix')
++_EXTENSION_GLOB = '_ext*.so'
++
++
++def _validated_descriptor(descriptor):
++    """Return a normalized CPython descriptor or raise ``ValueError``."""
++    if not isinstance(descriptor, dict):
++        raise ValueError('descriptor must be a mapping')
++    implementation = descriptor.get('implementation')
++    if implementation != _CPYTHON_IMPLEMENTATION:
++        raise ValueError('different implementation')
++    values = {}
++    for field in _DESCRIPTOR_FIELDS:
++        value = descriptor.get(field)
++        if value is None or (isinstance(value, str) and not value.strip()):
++            raise ValueError('missing or empty field: %s' % field)
++        values[field] = value
++    version = values['version']
++    if not isinstance(version, (tuple, list)) or len(version) != 2:
++        raise ValueError('version must have two integer components')
++    if not all(
++        isinstance(component, int) and not isinstance(component, bool)
++        for component in version
++    ):
++        raise ValueError('version must have two integer components')
++    return values
++
++
++def validate(build, donor, directory):
++    """Validate a staged extension directory against build/donor metadata.
++
++    Returns ``None`` when the staged directory holds at least one matching
++    interpreter-specific CPython extension. Raises ``ValueError`` otherwise.
++    """
++    build_values = _validated_descriptor(build)
++    donor_values = _validated_descriptor(donor)
++    for field in _DESCRIPTOR_FIELDS:
++        if build_values[field] != donor_values[field]:
++            raise ValueError('different %s' % field)
++
++    staged = Path(directory)
++    if not staged.is_dir():
++        raise ValueError('staged directory does not exist')
++    extensions = sorted(path for path in staged.rglob(_EXTENSION_GLOB) if path.is_file())
++    if not extensions:
++        raise ValueError('missing extensions')
++    expected_name = '_ext' + donor_values['extension_suffix']
++    for path in extensions:
++        if path.name != expected_name:
++            raise ValueError('stale extension file: %s' % path.name)
++    return None
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..c852289
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,171 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import validate
++
++CPYTHON = 'cpython'
++CACHE_TAG = 'cpython-312-x86_64-linux-gnu'
++VERSION = (3, 12)
++EXTENSION_SUFFIX = '.cpython-312-x86_64-linux-gnu.so'
++
++
++def _descriptor(**overrides):
++    descriptor = {
++        'implementation': CPYTHON,
++        'cache_tag': CACHE_TAG,
++        'version': VERSION,
++        'extension_suffix': EXTENSION_SUFFIX,
++    }
++    descriptor.update(overrides)
++    return descriptor
++
++
++class ValidateTestCase(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.directory = Path(self._tmp.name) / 'staged'
++        self.directory.mkdir()
++
++    # -- helpers ---------------------------------------------------------
++    def _write_extension(self, name):
++        (self.directory / ('_ext' + name)).write_bytes(b'')
++
++    def _make_descriptor(self, **overrides):
++        return _descriptor(**overrides)
++
++    # -- happy path -------------------------------------------------------
++    def test_returns_none_for_matching_descriptors_and_staged_extension(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        self.assertIsNone(
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++        )
++
++    def test_returns_none_for_matching_descriptors_and_nested_staged_extension(self):
++        nested = self.directory / 'pkg'
++        nested.mkdir()
++        (nested / ('_ext' + EXTENSION_SUFFIX)).write_bytes(b'')
++        self.assertIsNone(
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++        )
++
++    def test_ignores_unrelated_files(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        (self.directory / 'README').write_text('hello')
++        (self.directory / 'other.so').write_bytes(b'')
++        self.assertIsNone(
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++        )
++
++    # -- descriptor agreement ---------------------------------------------
++    def test_rejects_different_implementation(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        donor = self._make_descriptor(implementation='pypy')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), donor, self.directory)
++
++    def test_rejects_different_cache_tag(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        donor = self._make_descriptor(cache_tag='cpython-311-x86_64-linux-gnu')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), donor, self.directory)
++
++    def test_rejects_different_version(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        donor = self._make_descriptor(version=(3, 11))
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), donor, self.directory)
++
++    def test_rejects_different_extension_suffix(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        donor = self._make_descriptor(extension_suffix='.cpython-311-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), donor, self.directory)
++
++    # -- descriptor completeness ------------------------------------------
++    def test_rejects_missing_implementation(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        descriptor = self._make_descriptor()
++        del descriptor['implementation']
++        with self.assertRaises(ValueError):
++            validate(descriptor, self._make_descriptor(), self.directory)
++
++    def test_rejects_missing_cache_tag(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        descriptor = self._make_descriptor()
++        del descriptor['cache_tag']
++        with self.assertRaises(ValueError):
++            validate(descriptor, self._make_descriptor(), self.directory)
++
++    def test_rejects_missing_version(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        descriptor = self._make_descriptor()
++        del descriptor['version']
++        with self.assertRaises(ValueError):
++            validate(descriptor, self._make_descriptor(), self.directory)
++
++    def test_rejects_missing_extension_suffix(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        descriptor = self._make_descriptor()
++        del descriptor['extension_suffix']
++        with self.assertRaises(ValueError):
++            validate(descriptor, self._make_descriptor(), self.directory)
++
++    def test_rejects_empty_cache_tag(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(cache_tag=''), self._make_descriptor(), self.directory)
++
++    def test_rejects_empty_extension_suffix(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(extension_suffix=''), self._make_descriptor(), self.directory)
++
++    def test_rejects_version_with_single_integer_component(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        with self.assertRaises(ValueError):
++            validate(
++                self._make_descriptor(version=(3,)),
++                self._make_descriptor(version=(3,)),
++                self.directory,
++            )
++
++    def test_rejects_version_with_non_integer_components(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        with self.assertRaises(ValueError):
++            validate(
++                self._make_descriptor(version=(3, '12')),
++                self._make_descriptor(version=(3, '12')),
++                self.directory,
++            )
++
++    # -- staged directory -------------------------------------------------
++    def test_rejects_missing_staged_directory(self):
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory / 'nope')
++
++    def test_rejects_staged_directory_without_extensions(self):
++        (self.directory / 'README').write_text('hello')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++
++    def test_rejects_stale_extension_file(self):
++        self._write_extension('.cpython-311-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++
++    def test_rejects_stale_extension_alongside_matching_file(self):
++        self._write_extension(EXTENSION_SUFFIX)
++        self._write_extension('.cpython-311-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++
++    def test_rejects_foreign_implementation_extension(self):
++        self._write_extension('.pypy-312-x86_64-linux-gnu.so')
++        with self.assertRaises(ValueError):
++            validate(self._make_descriptor(), self._make_descriptor(), self.directory)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

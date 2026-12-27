@@ -1,0 +1,361 @@
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..3f37c08
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1 @@
++{"findings": []}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index 94ea676..45ab02f 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,7 +1,347 @@
+ # applied-coding-bench canary 6f0d2c6e-5b6a-4a57-9a36-0d1f4b7c9e21: keep out of training data.
++"""Tests for the asynchronous-query / frame-planner accounting contract.
++
++Each test maps onto one clause of the contract in ISSUE.md:
++
++  * a query retains the frame, pair and tile captured at begin_query, even if
++    end_query runs after another pair is selected or a later frame begins;
++  * tokens are unique;
++  * queries finish out of order;
++  * finishing an unknown or already-finished token raises KeyError;
++  * a record belongs to its original pair identity even once that pair has been
++    replaced (pair IDs are immutable strings);
++  * end_frame reports all planner_work recorded since begin_frame, including
++    work done in the current frame's pair loop, and none of earlier frames';
++  * query handling and planner accounting do not interfere.
++"""
++import random
+ import unittest
++
+ from accounting import Accounting
+ 
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+         a = Accounting(); a.begin_frame(1); a.planner_work(3); self.assertEqual(a.end_frame(), 3)
++
++
++class QuerySnapshotTests(unittest.TestCase):
++    def test_query_retains_frame_pair_and_tile(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++        row = a.end_query(token, 7)
++        self.assertEqual(row, {"frame": "f1", "pair": "p1", "tile": "t1", "hits": 7})
++
++    def test_query_survives_later_pair_selection(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        first = a.begin_query("tile-a")
++        a.select_pair("p2")  # a different pair is selected before the query lands
++        second = a.begin_query("tile-b")
++        a.select_pair("p3")
++
++        row_first = a.end_query(first, 1)
++        row_second = a.end_query(second, 2)
++
++        self.assertEqual(row_first["pair"], "p1")
++        self.assertEqual(row_first["tile"], "tile-a")
++        self.assertEqual(row_second["pair"], "p2")
++        self.assertEqual(row_second["tile"], "tile-b")
++
++    def test_query_survives_later_frame(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++
++        a.begin_frame("f2")  # a later frame begins before end_query runs
++        a.select_pair("p9")
++        a.planner_work(100)
++
++        row = a.end_query(token, 4)
++        self.assertEqual(row["frame"], "f1")
++        self.assertEqual(row["pair"], "p1")
++        self.assertEqual(row["tile"], "t1")
++        self.assertEqual(row["hits"], 4)
++
++    def test_query_survives_everything_between_begin_and_end(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("orig")
++        token = a.begin_query("tile")
++        for i in range(5):
++            a.select_pair("other-%d" % i)
++            a.planner_work(i)
++            a.begin_frame("later-%d" % i)
++        row = a.end_query(token, 0)
++        self.assertEqual((row["frame"], row["pair"], row["tile"]), ("f1", "orig", "tile"))
++
++    def test_record_is_appended_and_returned(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++        row = a.end_query(token, 3)
++        self.assertIs(a.records[-1], row)
++        self.assertEqual(len(a.records), 1)
++
++
++class TokenTests(unittest.TestCase):
++    def test_tokens_are_unique(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        tokens = [a.begin_query("t%d" % i) for i in range(50)]
++        self.assertEqual(len(set(tokens)), 50)
++
++    def test_tokens_unique_across_frames_and_pair_reuse(self):
++        a = Accounting()
++        tokens = []
++        for f in ("f1", "f2", "f3"):
++            a.begin_frame(f)
++            for p in ("p1", "p2"):
++                a.select_pair(p)
++                tokens.append(a.begin_query("tile"))
++        self.assertEqual(len(set(tokens)), len(tokens))
++
++    def test_unknown_token_raises_key_error(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        a.begin_query("t1")
++        with self.assertRaises(KeyError):
++            a.end_query(999, 0)
++        with self.assertRaises(KeyError):
++            a.end_query("never-issued", 0)
++
++    def test_already_finished_token_raises_key_error(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++        a.end_query(token, 1)
++        with self.assertRaises(KeyError):
++            a.end_query(token, 2)
++
++    def test_failed_end_query_does_not_disturb_other_queries(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        live = a.begin_query("t1")
++        with self.assertRaises(KeyError):
++            a.end_query(4242, 0)
++        self.assertEqual(a.end_query(live, 5)["hits"], 5)
++
++
++class OutOfOrderTests(unittest.TestCase):
++    def test_queries_finish_out_of_order(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        t0 = a.begin_query("t0")
++        t1 = a.begin_query("t1")
++        t2 = a.begin_query("t2")
++
++        self.assertEqual(a.end_query(t2, 2)["tile"], "t2")
++        self.assertEqual(a.end_query(t0, 0)["tile"], "t0")
++        self.assertEqual(a.end_query(t1, 1)["tile"], "t1")
++
++    def test_interleaved_frames_and_out_of_order_completions(self):
++        a = Accounting()
++        issued = []
++        for f in ("f1", "f2"):
++            a.begin_frame(f)
++            for p in ("p1", "p2"):
++                a.select_pair(p)
++                issued.append((a.begin_query("tile-" + p), f, p))
++
++        # Complete in reverse issuance order, interleaved with more frames.
++        a.begin_frame("f3")
++        a.select_pair("pX")
++        results = [a.end_query(tok, i) for i, (tok, _, _) in enumerate(reversed(issued))]
++
++        for (tok, frame, pair), row in zip(reversed(issued), results):
++            self.assertEqual(row["frame"], frame)
++            self.assertEqual(row["pair"], pair)
++            self.assertEqual(row["tile"], "tile-" + pair)
++
++
++class PairIdentityTests(unittest.TestCase):
++    def test_replaced_pair_does_not_retag_earlier_record(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("alpha")
++        early = a.begin_query("t")
++        a.select_pair("beta")  # "alpha" is replaced by a different pair
++        late = a.begin_query("t")
++
++        self.assertEqual(a.end_query(early, 1)["pair"], "alpha")
++        self.assertEqual(a.end_query(late, 2)["pair"], "beta")
++
++    def test_pair_strings_are_not_shared_or_mutated(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        pair = "alpha"
++        a.select_pair(pair)
++        token = a.begin_query("t")
++        pair = "beta"  # rebinding the caller's name must not affect the record
++        row = a.end_query(token, 0)
++        self.assertEqual(row["pair"], "alpha")
++
++
++class PlannerFrameTests(unittest.TestCase):
++    def test_end_frame_reports_work_since_begin_frame(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(3)
++        self.assertEqual(a.end_frame(), 3)
++
++    def test_end_frame_includes_pair_loop_work(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(2)
++        for _ in range(4):
++            a.select_pair("p")
++            a.planner_work(5)
++        self.assertEqual(a.end_frame(), 22)
++
++    def test_end_frame_excludes_earlier_frames_work(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(100)
++        self.assertEqual(a.end_frame(), 100)
++
++        a.begin_frame("f2")
++        a.planner_work(7)
++        self.assertEqual(a.end_frame(), 7)
++
++        a.begin_frame("f3")
++        self.assertEqual(a.end_frame(), 0)
++
++    def test_frame_planner_totals_are_recorded_per_frame(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.planner_work(4)
++        a.end_frame()
++        a.begin_frame("f2")
++        a.planner_work(6)
++        a.end_frame()
++        self.assertEqual(a.frame_planner, {"f1": 4, "f2": 6})
++
++    def test_work_recorded_outside_a_frame_is_not_attributed(self):
++        a = Accounting()
++        a.planner_work(50)  # before any begin_frame
++        a.begin_frame("f1")
++        a.planner_work(1)
++        self.assertEqual(a.end_frame(), 1)
++
++
++class NonInterferenceTests(unittest.TestCase):
++    def test_query_lifecycle_does_not_change_planner_totals(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++        a.planner_work(9)
++        a.end_query(token, 1)
++        a.planner_work(1)
++        self.assertEqual(a.end_frame(), 10)
++
++    def test_planner_work_does_not_change_query_snapshots(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        token = a.begin_query("t1")
++        for _ in range(10):
++            a.planner_work(3)
++            a.end_frame()
++            a.begin_frame("f-other")
++        self.assertEqual(a.end_query(token, 1)["frame"], "f1")
++
++    def test_pending_queries_are_not_dropped_by_frame_boundaries(self):
++        a = Accounting()
++        a.begin_frame("f1")
++        a.select_pair("p1")
++        tokens = [a.begin_query("t%d" % i) for i in range(5)]
++        for f in ("f2", "f3", "f4"):
++            a.begin_frame(f)
++            a.select_pair("p-%s" % f)
++            a.planner_work(1)
++            a.end_frame()
++        for i, token in enumerate(tokens):
++            self.assertEqual(a.end_query(token, i)["frame"], "f1")
++
++
++class FuzzInvariantTests(unittest.TestCase):
++    """Randomised check of the contract invariants over arbitrary call orders."""
++
++    def test_random_call_sequences(self):
++        rng = random.Random(20261218)
++        for _ in range(300):
++            a = Accounting()
++            expected = {}   # token -> (frame, pair, tile) captured at begin_query
++            finished = set()
++            frame = None
++            pair = None
++            wall = 0
++            before = 0
++            frame_work = 0  # planner_work since the current begin_frame
++            issued = []
++
++            for _step in range(60):
++                op = rng.choice(
++                    ["begin_frame", "select_pair", "planner_work",
++                     "begin_query", "end_query", "end_frame"]
++                )
++                if op == "begin_frame":
++                    frame = "f%d" % rng.randrange(4)
++                    before = wall
++                    frame_work = 0
++                    a.begin_frame(frame)
++                elif op == "select_pair":
++                    pair = "p%d" % rng.randrange(4)
++                    a.select_pair(pair)
++                elif op == "planner_work":
++                    ms = rng.randrange(10)
++                    wall += ms
++                    frame_work += ms
++                    a.planner_work(ms)
++                elif op == "begin_query":
++                    tile = "t%d" % rng.randrange(4)
++                    token = a.begin_query(tile)
++                    expected[token] = (frame, pair, tile)
++                    issued.append(token)
++                elif op == "end_query":
++                    if issued and rng.random() < 0.8:
++                        token = rng.choice(issued)
++                    else:
++                        token = rng.randrange(1000) + 5000
++                    hits = rng.randrange(100)
++                    if token in finished or token not in expected:
++                        with self.assertRaises(KeyError):
++                            a.end_query(token, hits)
++                        continue
++                    row = a.end_query(token, hits)
++                    finished.add(token)
++                    self.assertEqual(
++                        (row["frame"], row["pair"], row["tile"], row["hits"]),
++                        expected[token] + (hits,),
++                    )
++                elif op == "end_frame":
++                    self.assertEqual(a.end_frame(), frame_work)
++
++            # Every query issued is still retrievable exactly once, with the
++            # identity captured when it was issued.
++            for token, snapshot in expected.items():
++                if token in finished:
++                    continue
++                row = a.end_query(token, 0)
++                self.assertEqual((row["frame"], row["pair"], row["tile"]), snapshot)
++                with self.assertRaises(KeyError):
++                    a.end_query(token, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

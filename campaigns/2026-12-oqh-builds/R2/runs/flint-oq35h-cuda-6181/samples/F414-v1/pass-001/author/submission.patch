@@ -1,0 +1,210 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..c4b2491 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,72 @@
++"""Subprocess output capture with a timeout."""
++
++import os
++import signal
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++
++
++def capture(command, timeout):
++    """Run ``command`` with stdout and stderr piped and wait for it.
++
++    Args:
++        command: The command to run (list or string).
++        timeout: Maximum number of seconds to wait before killing.
++
++    Returns:
++        dict: ``{'stdout': bytes, 'stderr': bytes, 'returncode': int,
++               'timed_out': bool}``
++    """
++    process = subprocess.Popen(
++        command,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        start_new_session=True,
++    )
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+-    except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        stdout, stderr = process.communicate(timeout=timeout)
++    except subprocess.TimeoutExpired as exc:
++        return _on_timeout(process, exc)
++
++    # The child is done; make sure nothing it spawned survives us.
++    _terminate_process(process)
++    return {
++        'stdout': stdout,
++        'stderr': stderr,
++        'returncode': process.returncode,
++        'timed_out': False,
++    }
++
++
++def _terminate_process(process):
++    """SIGKILL the whole process group (killing any descendants) and reap it."""
++    try:
++        os.killpg(process.pid, signal.SIGKILL)
++    except OSError:
++        # The group may already be gone; fall back to the pid itself.
++        try:
++            process.kill()
++        except OSError:
++            pass
++    process.wait()
++
++
++def _on_timeout(process, exc):
++    """Kill the timed-out child, reap it and keep the output already written."""
++    _terminate_process(process)
++
++    remaining_out = process.stdout.read() if process.stdout is not None else b''
++    remaining_err = process.stderr.read() if process.stderr is not None else b''
++    stdout = (exc.output or b'') + (remaining_out or b'')
++    stderr = (exc.stderr or b'') + (remaining_err or b'')
++
++    if process.stdout is not None:
++        process.stdout.close()
++    if process.stderr is not None:
++        process.stderr.close()
++
++    return {
++        'stdout': stdout,
++        'stderr': stderr,
++        'returncode': process.returncode,
++        'timed_out': True,
++    }
+\ No newline at end of file
+diff --git a/test_capture.py b/test_capture.py
+new file mode 100644
+index 0000000..fac1074
+--- /dev/null
++++ b/test_capture.py
+@@ -0,0 +1,118 @@
++import os
++import sys
++import tempfile
++import time
++import unittest
++
++from solution import capture
++
++
++class CaptureTests(unittest.TestCase):
++    def test_captures_stdout_and_stderr(self):
++        result = capture(
++            [sys.executable, '-c', 'import sys; print("out"); print("err", file=sys.stderr)'],
++            10,
++        )
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['stdout'], b'out\n')
++        self.assertEqual(result['stderr'], b'err\n')
++        self.assertEqual(result['returncode'], 0)
++
++    def test_preserves_nonzero_exit_status(self):
++        result = capture([sys.executable, '-c', 'import sys; sys.exit(3)'], 10)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(result['returncode'], 3)
++
++    def test_large_output_captured_without_deadlock(self):
++        code = 'import sys\nsys.stdout.write("x" * 1000000)\n'
++        result = capture([sys.executable, '-c', code], 30)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(len(result['stdout']), 1000000)
++        self.assertEqual(result['returncode'], 0)
++
++    def test_large_output_on_both_streams(self):
++        code = (
++            'import sys\n'
++            'sys.stdout.write("o" * 200000)\n'
++            'sys.stderr.write("e" * 200000)\n'
++        )
++        result = capture([sys.executable, '-c', code], 30)
++        self.assertFalse(result['timed_out'])
++        self.assertEqual(len(result['stdout']), 200000)
++        self.assertEqual(len(result['stderr']), 200000)
++
++    def test_times_out(self):
++        start = time.monotonic()
++        result = capture([sys.executable, '-c', 'import time; time.sleep(30)'], 1)
++        elapsed = time.monotonic() - start
++        self.assertTrue(result['timed_out'])
++        self.assertLess(elapsed, 15)
++
++    def test_timeout_kills_and_reaps_child(self):
++        result = capture(
++            [
++                sys.executable,
++                '-c',
++                'import os, sys, time; sys.stdout.write(str(os.getpid()) + "\\n"); sys.stdout.flush(); time.sleep(30)',
++            ],
++            5,
++        )
++        self.assertTrue(result['timed_out'])
++        pid = int(result['stdout'].strip())
++        with self.assertRaises(ProcessLookupError):
++            os.kill(pid, 0)
++
++    def test_timeout_retains_output_already_written(self):
++        result = capture(
++            [sys.executable, '-c', 'import sys, time; sys.stdout.write("partial"); sys.stdout.flush(); time.sleep(30)'],
++            5,
++        )
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['stdout'], b'partial')
++
++    def test_timeout_kills_descendants(self):
++        with tempfile.NamedTemporaryFile('w', delete=False) as tmp:
++            marker = tmp.name
++        try:
++            code = (
++                'import subprocess, time, os\n'
++                'child = subprocess.Popen(["sleep", "30"])\n'
++                f'open({marker!r}, "w").write(str(child.pid))\n'
++                'time.sleep(30)\n'
++            )
++            result = capture([sys.executable, '-c', code], 5)
++            self.assertTrue(result['timed_out'])
++            with open(marker) as fh:
++                child_pid = int(fh.read().strip())
++            self._wait_until_gone(child_pid, 5)
++            with self.assertRaises(ProcessLookupError):
++                os.kill(child_pid, 0)
++        finally:
++            try:
++                os.unlink(marker)
++            except OSError:
++                pass
++
++    def _wait_until_gone(self, pid, timeout=5):
++        deadline = time.monotonic() + timeout
++        while time.monotonic() < deadline:
++            try:
++                os.kill(pid, 0)
++            except ProcessLookupError:
++                return
++            time.sleep(0.05)
++        self.fail(f'process {pid} still alive after {timeout}s')
++
++    def test_no_zombie_after_normal_exit(self):
++        result = capture(
++            [sys.executable, '-c', 'import os, sys; sys.stdout.write(str(os.getpid()) + "\\n"); sys.stdout.flush(); sys.exit(0)'],
++            10,
++        )
++        self.assertFalse(result['timed_out'])
++        pid = int(result['stdout'].strip())
++        with self.assertRaises(ProcessLookupError):
++            os.kill(pid, 0)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

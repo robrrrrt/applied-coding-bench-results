@@ -1,0 +1,259 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..76a52ba 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,13 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    # Upsert: insert a new parent, or update the name of an existing one in
++    # place. Using ON CONFLICT ... DO UPDATE avoids the DELETE that
++    # `INSERT OR REPLACE` would perform, which (with foreign keys enabled and
++    # ON DELETE CASCADE on child.parent_id) would wipe out every child row.
++    # The id is left untouched, so the parent's identity and its children are
++    # preserved. The caller owns the transaction: we neither commit nor roll
++    # back here.
++    connection.execute(
++        "INSERT INTO parent(id, name) VALUES(?, ?) "
++        "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
++        (id, name),
++    )
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..fb50149
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,231 @@
++"""Regression tests for save_parent().
++
++The core regression: renaming an existing parent used to wipe out every child
++row, because the old implementation used `INSERT OR REPLACE`. With foreign keys
++enabled and `ON DELETE CASCADE` on child.parent_id, REPLACE deletes the old
++parent row first -- and the cascade deletes all of its children -- before
++inserting the new one.
++
++Run with:  python3 -m unittest test_solution   (from this directory)
++"""
++
++import importlib.util
++import os
++import sqlite3
++import tempfile
++import unittest
++
++# Load solution.py from this file's directory, regardless of the current
++# working directory.
++_HERE = os.path.dirname(os.path.abspath(__file__))
++_spec = importlib.util.spec_from_file_location(
++    "solution", os.path.join(_HERE, "solution.py")
++)
++solution = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(solution)
++save_parent = solution.save_parent
++
++
++def make_connection():
++    """A fresh in-memory connection with the schema from the issue."""
++    conn = sqlite3.connect(":memory:")
++    conn.execute("PRAGMA foreign_keys = ON")
++    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT)")
++    conn.execute(
++        "CREATE TABLE child("
++        "id INTEGER PRIMARY KEY, "
++        "parent_id REFERENCES parent(id) ON DELETE CASCADE, "
++        "value TEXT)"
++    )
++    return conn
++
++
++class SaveParentTests(unittest.TestCase):
++    def setUp(self):
++        self.conn = make_connection()
++
++    def tearDown(self):
++        self.conn.close()
++
++    # --- basic create / update behavior -------------------------------
++
++    def test_creates_new_parent(self):
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        row = self.conn.execute(
++            "SELECT id, name FROM parent WHERE id = 1"
++        ).fetchone()
++        self.assertEqual(row, (1, "Alice"))
++
++    def test_returns_none(self):
++        self.assertIsNone(save_parent(self.conn, 1, "Alice"))
++        self.assertIsNone(save_parent(self.conn, 1, "Alice"))
++
++    def test_update_changes_name(self):
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        save_parent(self.conn, 1, "Alicia")
++        self.conn.commit()
++        self.assertEqual(
++            self.conn.execute("SELECT name FROM parent WHERE id = 1").fetchone()[0],
++            "Alicia",
++        )
++
++    def test_update_parent_without_children(self):
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        save_parent(self.conn, 1, "Bob")
++        self.conn.commit()
++        self.assertEqual(
++            self.conn.execute("SELECT name FROM parent WHERE id = 1").fetchone()[0],
++            "Bob",
++        )
++
++    # --- the core regression: children must survive a rename ----------
++
++    def test_rename_preserves_children(self):
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(10, 1, 'a')"
++        )
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(11, 1, 'b')"
++        )
++        self.conn.commit()
++
++        save_parent(self.conn, 1, "Alicia")
++        self.conn.commit()
++
++        self.assertEqual(
++            self.conn.execute("SELECT name FROM parent WHERE id = 1").fetchone()[0],
++            "Alicia",
++        )
++        rows = self.conn.execute(
++            "SELECT id, parent_id, value FROM child WHERE parent_id = 1 ORDER BY id"
++        ).fetchall()
++        self.assertEqual(rows, [(10, 1, "a"), (11, 1, "b")])
++
++    def test_rename_preserves_identity(self):
++        # Exactly one parent row, and its id is unchanged across the update.
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        save_parent(self.conn, 1, "Alicia")
++        self.conn.commit()
++        self.assertEqual(
++            self.conn.execute("SELECT count(*) FROM parent").fetchone()[0], 1
++        )
++        self.assertEqual(
++            self.conn.execute("SELECT id FROM parent").fetchone()[0], 1
++        )
++
++    def test_repeated_renames_keep_children(self):
++        save_parent(self.conn, 1, "Alice")
++        self.conn.commit()
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(10, 1, 'x')"
++        )
++        self.conn.commit()
++        for name in ["B", "C", "D", "E"]:
++            save_parent(self.conn, 1, name)
++            self.conn.commit()
++        self.assertEqual(
++            self.conn.execute("SELECT name FROM parent WHERE id = 1").fetchone()[0],
++            "E",
++        )
++        self.assertEqual(
++            self.conn.execute(
++                "SELECT count(*) FROM child WHERE parent_id = 1"
++            ).fetchone()[0],
++            1,
++        )
++
++    def test_rename_one_parent_leaves_other_children_alone(self):
++        save_parent(self.conn, 1, "Alice")
++        save_parent(self.conn, 2, "Bob")
++        self.conn.commit()
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(10, 1, 'a')"
++        )
++        self.conn.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES(20, 2, 'b')"
++        )
++        self.conn.commit()
++
++        save_parent(self.conn, 1, "Alicia")
++        self.conn.commit()
++
++        self.assertEqual(
++            self.conn.execute(
++                "SELECT count(*) FROM child WHERE parent_id = 1"
++            ).fetchone()[0],
++            1,
++        )
++        self.assertEqual(
++            self.conn.execute(
++                "SELECT count(*) FROM child WHERE parent_id = 2"
++            ).fetchone()[0],
++            1,
++        )
++
++    # --- transaction ownership: the caller commits / rolls back -------
++
++    def test_does_not_commit(self):
++        # After the call the transaction must still be open (not committed).
++        save_parent(self.conn, 1, "Alice")
++        self.assertTrue(
++            self.conn.in_transaction,
++            "save_parent must not commit the caller's transaction",
++        )
++        self.conn.commit()
++        self.assertFalse(self.conn.in_transaction)
++
++    def test_does_not_rollback_callers_work(self):
++        # The caller has its own uncommitted work; save_parent must leave it
++        # intact and must not commit or roll back the surrounding transaction.
++        self.conn.execute("INSERT INTO parent(id, name) VALUES(99, 'keep')")
++        self.assertTrue(self.conn.in_transaction)
++
++        save_parent(self.conn, 1, "New")
++
++        self.assertTrue(
++            self.conn.in_transaction,
++            "save_parent must not commit or roll back the caller's transaction",
++        )
++        self.assertEqual(
++            self.conn.execute(
++                "SELECT count(*) FROM parent WHERE id = 99"
++            ).fetchone()[0],
++            1,
++            "save_parent must not roll back the caller's pending work",
++        )
++        self.conn.commit()
++
++    def test_changes_invisible_until_caller_commits(self):
++        # End-to-end proof of "no commit": a second connection must not see
++        # the new parent until the caller commits.
++        with tempfile.TemporaryDirectory() as d:
++            path = os.path.join(d, "test.db")
++            c1 = sqlite3.connect(path)
++            c1.execute("PRAGMA foreign_keys = ON")
++            c1.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT)")
++            try:
++                save_parent(c1, 1, "Alice")
++                c2 = sqlite3.connect(path)
++                self.assertEqual(
++                    c2.execute("SELECT count(*) FROM parent").fetchone()[0],
++                    0,
++                    "uncommitted change leaked to another connection",
++                )
++                c1.commit()
++                self.assertEqual(
++                    c2.execute("SELECT count(*) FROM parent").fetchone()[0],
++                    1,
++                )
++                c2.close()
++            finally:
++                c1.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

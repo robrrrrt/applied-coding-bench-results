@@ -1,0 +1,190 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..f80f5a9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,17 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    # Load the tokenizer exactly once, forwarding the caller's explicit
++    # trust_remote_code (True or False) unchanged in both modes.
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++    if not stream:
++        return normalized
++    # Stream token-aligned chunks. A single token may decode to several
++    # Unicode characters, so chunks are per-token decodes, never per-char.
++    # If per-token decoding does not reproduce the normalized text exactly
++    # (e.g. decoders that insert separators across tokens), fall back to a
++    # single chunk so the concatenation contract always holds.
++    chunks = [tokenizer.decode([token]) for token in tokens]
++    if "".join(chunks) != normalized:
++        chunks = [normalized]
++    return iter(chunks)
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..95cc1be
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,155 @@
++"""Regression tests for refine() tokenizer settings in streamed refinement.
++
++Run with:  python -m unittest test_solution -v   (or python test_solution.py)
++No third-party packages required.
++"""
++
++import unittest
++
++from solution import refine
++
++
++class FakeTokenizer:
++    """Tokenizer whose vocab maps one token to several Unicode characters."""
++
++    def __init__(self, vocab):
++        self.vocab = vocab
++
++    def encode(self, text):
++        return [ch for ch in text if ch in self.vocab]
++
++    def decode(self, tokens):
++        return "".join(self.vocab.get(tok, tok) for tok in tokens)
++
++
++class RecordingFactory:
++    """Injected boundary: records every load call, never executes remote code."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code=None):
++        self.calls.append((model, trust_remote_code))
++        return self.tokenizer
++
++
++# vocab where a single token decodes to multiple Unicode characters
++MULTI_CHAR_VOCAB = {"a": "αβ", "b": "γδε", "c": "ζ"}
++
++
++class TrustRemoteCodeForwardingTests(unittest.TestCase):
++    def test_true_forwarded_when_not_streaming(self):
++        factory = RecordingFactory(FakeTokenizer(MULTI_CHAR_VOCAB))
++        refine("m", "ab", True, factory)
++        self.assertEqual(factory.calls, [("m", True)])
++
++    def test_false_forwarded_when_not_streaming(self):
++        factory = RecordingFactory(FakeTokenizer(MULTI_CHAR_VOCAB))
++        refine("m", "ab", False, factory)
++        self.assertEqual(factory.calls, [("m", False)])
++
++    def test_true_forwarded_when_streaming(self):
++        # Regression: streaming used to force trust_remote_code=False.
++        factory = RecordingFactory(FakeTokenizer(MULTI_CHAR_VOCAB))
++        refine("m", "ab", True, factory, stream=True)
++        self.assertEqual(factory.calls, [("m", True)])
++
++    def test_false_forwarded_when_streaming(self):
++        factory = RecordingFactory(FakeTokenizer(MULTI_CHAR_VOCAB))
++        refine("m", "ab", False, factory, stream=True)
++        self.assertEqual(factory.calls, [("m", False)])
++
++    def test_forwarded_as_keyword_argument(self):
++        # The factory boundary must receive trust_remote_code by keyword.
++        seen = {}
++
++        def factory(model, trust_remote_code=None):
++            seen["model"] = model
++            seen["trust_remote_code"] = trust_remote_code
++            return FakeTokenizer(MULTI_CHAR_VOCAB)
++
++        refine("model-x", "abc", True, factory, stream=True)
++        self.assertEqual(seen, {"model": "model-x", "trust_remote_code": True})
++
++    def test_factory_loaded_exactly_once(self):
++        # "Do not load twice": one refine call -> one factory call, in both modes.
++        for stream in (False, True):
++            factory = RecordingFactory(FakeTokenizer(MULTI_CHAR_VOCAB))
++            refine("m", "abc", True, factory, stream=stream)
++            self.assertEqual(len(factory.calls), 1, f"stream={stream}")
++
++
++class OrdinaryRefineTests(unittest.TestCase):
++    def test_returns_normalized_text(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        result = refine("m", "abc", False, lambda m, trust_remote_code=None: tok)
++        self.assertIsInstance(result, str)
++        self.assertEqual(result, "αβγδεζ")
++
++    def test_result_is_not_an_iterator(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        result = refine("m", "ab", False, lambda m, trust_remote_code=None: tok)
++        self.assertIsInstance(result, str)
++        self.assertFalse(hasattr(result, "__next__"))
++
++
++class StreamingRefineTests(unittest.TestCase):
++    def test_returns_an_iterator(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        result = refine("m", "abc", True, lambda m, trust_remote_code=None: tok,
++                        stream=True)
++        self.assertTrue(hasattr(result, "__iter__") and hasattr(result, "__next__"))
++
++    def test_concatenation_equals_normalized_text(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        factory = lambda m, trust_remote_code=None: tok
++        ordinary = refine("m", "abc", True, factory)
++        streamed = "".join(refine("m", "abc", True, factory, stream=True))
++        self.assertEqual(streamed, ordinary)
++        self.assertEqual(streamed, "αβγδεζ")
++
++    def test_multi_char_tokens_not_split_per_character(self):
++        # One token maps to several Unicode characters; the stream must not
++        # yield single characters when the tokenizer's own decode is used.
++        tok = FakeTokenizer({"x": "日本語"})
++        chunks = list(refine("m", "x", False,
++                             lambda m, trust_remote_code=None: tok, stream=True))
++        self.assertEqual("".join(chunks), "日本語")
++        self.assertEqual(chunks, ["日本語"])
++
++    def test_streaming_with_trust_remote_code_true_matches_ordinary(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        factory = RecordingFactory(tok)
++        ordinary = refine("m", "bac", True, factory)
++        streamed = refine("m", "bac", True, factory, stream=True)
++        self.assertEqual("".join(streamed), ordinary)
++        self.assertEqual(ordinary, "γδεαβζ")
++
++    def test_empty_text(self):
++        tok = FakeTokenizer(MULTI_CHAR_VOCAB)
++        factory = lambda m, trust_remote_code=None: tok
++        self.assertEqual(refine("m", "", True, factory), "")
++        self.assertEqual("".join(refine("m", "", True, factory, stream=True)), "")
++
++    def test_decoder_with_cross_token_separator_still_concatenates(self):
++        # A decoder that inserts a separator across tokens would make naive
++        # per-token chunks diverge from the normalized text; the contract
++        # (concatenation == normalized) must still hold.
++        class SeparatorTokenizer:
++            def encode(self, text):
++                return list(text)
++
++            def decode(self, tokens):
++                return " ".join(tokens)
++
++        tok = SeparatorTokenizer()
++        factory = lambda m, trust_remote_code=None: tok
++        ordinary = refine("m", "abc", False, factory)
++        streamed = refine("m", "abc", False, factory, stream=True)
++        self.assertEqual(ordinary, "a b c")
++        self.assertEqual("".join(streamed), ordinary)
++
++
++if __name__ == "__main__":
++    unittest.main(verbosity=2)
+\ No newline at end of file

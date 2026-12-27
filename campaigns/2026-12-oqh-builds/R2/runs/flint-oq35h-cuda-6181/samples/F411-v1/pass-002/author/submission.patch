@@ -1,0 +1,187 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..e1f2aff 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,76 @@
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def _cpu_fraction(path):
++    """Return the finite CPU quota (quota/period) for a cgroup directory.
++
++    Returns None when the limit is missing or unlimited ("max").
++    """
++    try:
++        text = (path / 'cpu.max').read_text().strip()
++    except OSError:
++        return None
++    parts = text.split()
++    if not parts:
++        return None
++    if parts[0] == 'max':
++        return None
++    try:
++        quota = int(parts[0])
++        period = int(parts[1]) if len(parts) > 1 else 100000
++    except (ValueError, IndexError):
++        return None
++    if period <= 0:
++        return None
++    return quota / period
++
++
++def _memory_bytes(path):
++    """Return the finite memory byte limit for a cgroup directory.
++
++    Returns None when the limit is missing or unlimited ("max").
++    """
++    try:
++        text = (path / 'memory.max').read_text().strip()
++    except OSError:
++        return None
++    if not text or text == 'max':
++        return None
++    try:
++        value = int(text)
++    except ValueError:
++        return None
++    if value < 0:
++        return None
++    return value
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    leaf_path = Path(leaf).resolve()
++    mount_path = Path(mount).resolve()
++    if leaf_path != mount_path and mount_path not in leaf_path.parents:
++        raise ValueError(f"leaf {leaf} is outside of mount {mount}")
++
++    cpu = float(host_cpus)
++    memory = host_memory
++    effective_cpu = None
++    effective_memory = None
++
++    current = leaf_path
++    while True:
++        limit = _cpu_fraction(current)
++        if limit is not None and (effective_cpu is None or limit < effective_cpu):
++            effective_cpu = limit
++        limit = _memory_bytes(current)
++        if limit is not None and (effective_memory is None or limit < effective_memory):
++            effective_memory = limit
++        if current == mount_path:
++            break
++        current = current.parent
++
++    if effective_cpu is not None:
++        cpu = min(cpu, effective_cpu)
++    if effective_memory is not None:
++        memory = min(memory, effective_memory)
++
++    return cpu, memory
+\ No newline at end of file
+diff --git a/test_effective_limits.py b/test_effective_limits.py
+new file mode 100644
+index 0000000..3a260bf
+--- /dev/null
++++ b/test_effective_limits.py
+@@ -0,0 +1,89 @@
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTests(unittest.TestCase):
++    def setUp(self):
++        self.base = Path(tempfile.mkdtemp(prefix='cgroup-test-'))
++
++    def tearDown(self):
++        shutil.rmtree(self.base, ignore_errors=True)
++
++    def _write(self, rel_path, content):
++        path = self.base / rel_path
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(content)
++        return path
++
++    def _limits(self, leaf_rel, mount_rel, host_cpus, host_memory):
++        return effective_limits(
++            str(self.base / leaf_rel), str(self.base / mount_rel), host_cpus, host_memory
++        )
++
++    def test_no_files_returns_host_limits(self):
++        cpu, memory = self._limits('group', '.', 2, 1024 * 1024)
++        self.assertEqual(cpu, 2)
++        self.assertEqual(memory, 1024 * 1024)
++
++    def test_cpu_max_quota_over_period(self):
++        self._write('group/cpu.max', '50000 100000')
++        cpu, memory = self._limits('group', '.', 4, 1024 * 1024)
++        self.assertEqual(cpu, 0.5)
++        self.assertEqual(memory, 1024 * 1024)
++
++    def test_cpu_max_unlimited(self):
++        self._write('group/cpu.max', 'max 100000')
++        cpu, memory = self._limits('group', '.', 4, 1024 * 1024)
++        self.assertEqual(cpu, 4)
++
++    def test_memory_max_bytes(self):
++        self._write('group/memory.max', str(1024 * 1024 * 2))
++        cpu, memory = self._limits('group', '.', 4, 1024 * 1024 * 2)
++        self.assertEqual(cpu, 4)
++        self.assertEqual(memory, 1024 * 1024 * 2)
++
++    def test_memory_max_unlimited(self):
++        self._write('group/memory.max', 'max')
++        cpu, memory = self._limits('group', '.', 4, 1024 * 1024 * 2)
++        self.assertEqual(cpu, 4)
++        self.assertEqual(memory, 1024 * 1024 * 2)
++
++    def test_nested_limits_use_minimum(self):
++        self._write('a/cpu.max', '100000 100000')
++        self._write('a/memory.max', str(1024 * 1024))
++        self._write('a/b/cpu.max', '25000 100000')
++        self._write('a/b/memory.max', str(512 * 1024))
++        cpu, memory = self._limits('a/b', '.', 4, 1024 * 1024 * 4)
++        self.assertEqual(cpu, 0.25)
++        self.assertEqual(memory, 512 * 1024)
++
++    def test_mount_itself_is_inclusive(self):
++        # Put the limit directly on the mount directory.
++        (self.base / 'cpu.max').write_text('100000 100000')
++        cpu, memory = self._limits('group', '.', 4, 1024 * 1024 * 4)
++        self.assertEqual(cpu, 1.0)
++
++    def test_leaf_equal_to_mount(self):
++        (self.base / 'cpu.max').write_text('50000 100000')
++        cpu, memory = self._limits('.', '.', 4, 1024 * 1024 * 4)
++        self.assertEqual(cpu, 0.5)
++
++    def test_fractional_host_cpus(self):
++        self._write('group/cpu.max', '100000 100000')
++        cpu, memory = self._limits('group', '.', 0.5, 1024 * 1024 * 4)
++        self.assertEqual(cpu, 0.5)
++
++    def test_leaf_outside_mount_raises(self):
++        self._write('group/cpu.max', '100000 100000')
++        with self.assertRaises(ValueError):
++            effective_limits(
++                str(self.base / 'group'), str(self.base / 'sub'), 4, 1024 * 1024 * 4
++            )
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

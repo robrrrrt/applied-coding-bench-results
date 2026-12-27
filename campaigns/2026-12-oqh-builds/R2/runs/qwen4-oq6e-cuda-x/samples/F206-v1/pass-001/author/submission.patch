@@ -1,0 +1,148 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..81114c3 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,25 @@
+ class Unavailable(Exception): pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    resolved = aliases.get(requested, requested)
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++        actual = resolved
++    except Unavailable:
++        # Only Unavailable activates fallback; any other error propagates.
++        actual = fallback
++        # Errors raised here (including Unavailable) propagate.
++        text, tokens = engines[actual].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if actual != resolved:
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': actual, 'tokens': tokens},
++    }
+\ No newline at end of file
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..9b83b39
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,106 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class Engine:
++    def __init__(self, text='ok', tokens=5, raises=None):
++        self.text = text
++        self.tokens = tokens
++        self.raises = raises
++        self.calls = 0
++
++    def generate(self, prompt):
++        self.calls += 1
++        self.last_prompt = prompt
++        if self.raises is not None:
++            raise self.raises
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_engine_success(self):
++        e = Engine(text='hello', tokens=3)
++        result = complete('gpt-a', {}, {'gpt-a': e}, 'gpt-b', 'p')
++        self.assertEqual(result, {
++            'body': {'model': 'gpt-a', 'text': 'hello', 'tokens': 3},
++            'headers': {},
++            'accounting': {'engine': 'gpt-a', 'tokens': 3},
++        })
++        self.assertEqual(e.calls, 1)
++
++    def test_alias_resolution_does_not_add_serving_fields(self):
++        e = Engine(text='hi', tokens=2)
++        result = complete('short', {'short': 'long-name'}, {'long-name': e}, 'other', 'p')
++        self.assertEqual(result['body'], {'model': 'short', 'text': 'hi', 'tokens': 2})
++        self.assertEqual(result['headers'], {})
++        self.assertEqual(result['accounting'], {'engine': 'long-name', 'tokens': 2})
++
++    def test_fallback_marks_serving_identity(self):
++        primary = Engine(raises=Unavailable('down'))
++        fb = Engine(text='served', tokens=7)
++        result = complete('gpt-a', {}, {'gpt-a': primary, 'gpt-b': fb}, 'gpt-b', 'p')
++        self.assertEqual(result['body'], {
++            'model': 'gpt-a',
++            'text': 'served',
++            'tokens': 7,
++            'serving_model_id': 'gpt-b',
++        })
++        self.assertEqual(result['headers'], {'x-serving-model': 'gpt-b'})
++        self.assertEqual(result['accounting'], {'engine': 'gpt-b', 'tokens': 7})
++        self.assertEqual(primary.calls, 1)
++        self.assertEqual(fb.calls, 1)
++
++    def test_fallback_after_alias_resolution_marks_serving_identity(self):
++        primary = Engine(raises=Unavailable('down'))
++        fb = Engine(text='served', tokens=4)
++        result = complete('short', {'short': 'long-name'},
++                          {'long-name': primary, 'gpt-b': fb}, 'gpt-b', 'p')
++        self.assertEqual(result['body']['model'], 'short')
++        self.assertEqual(result['body']['serving_model_id'], 'gpt-b')
++        self.assertEqual(result['headers'], {'x-serving-model': 'gpt-b'})
++        self.assertEqual(result['accounting']['engine'], 'gpt-b')
++
++    def test_fallback_to_same_engine_propagates_unavailable(self):
++        # If the resolved engine is the same as the fallback and it is down,
++        # the fallback call raises Unavailable, which must propagate.
++        e = Engine(raises=Unavailable('down'))
++        with self.assertRaises(Unavailable):
++            complete('gpt-a', {'gpt-a': 'gpt-b'}, {'gpt-b': e}, 'gpt-b', 'p')
++        self.assertEqual(e.calls, 2)
++
++    def test_non_unavailable_error_from_primary_propagates_without_fallback(self):
++        primary = Engine(raises=ValueError('bad prompt'))
++        fb = Engine()
++        with self.assertRaises(ValueError):
++            complete('gpt-a', {}, {'gpt-a': primary, 'gpt-b': fb}, 'gpt-b', 'p')
++        self.assertEqual(fb.calls, 0)
++
++    def test_unavailable_from_fallback_propagates(self):
++        primary = Engine(raises=Unavailable('down'))
++        fb = Engine(raises=Unavailable('also down'))
++        with self.assertRaises(Unavailable):
++            complete('gpt-a', {}, {'gpt-a': primary, 'gpt-b': fb}, 'gpt-b', 'p')
++
++    def test_other_error_from_fallback_propagates(self):
++        primary = Engine(raises=Unavailable('down'))
++        fb = Engine(raises=RuntimeError('boom'))
++        with self.assertRaises(RuntimeError):
++            complete('gpt-a', {}, {'gpt-a': primary, 'gpt-b': fb}, 'gpt-b', 'p')
++
++    def test_prompt_is_passed_through_to_engine(self):
++        e = Engine()
++        complete('gpt-a', {}, {'gpt-a': e}, 'gpt-b', 'the prompt')
++        self.assertEqual(e.last_prompt, 'the prompt')
++
++    def test_preserves_full_text_and_token_counts(self):
++        text = 'x' * 1000
++        e = Engine(text=text, tokens=12345)
++        result = complete('gpt-a', {}, {'gpt-a': e}, 'gpt-b', 'p')
++        self.assertEqual(result['body']['text'], text)
++        self.assertEqual(result['body']['tokens'], 12345)
++        self.assertEqual(result['accounting']['tokens'], 12345)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

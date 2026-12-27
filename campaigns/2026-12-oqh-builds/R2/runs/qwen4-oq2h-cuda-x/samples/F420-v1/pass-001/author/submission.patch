@@ -1,0 +1,327 @@
+diff --git a/solution.go b/solution.go
+index bcc4630..d4bc22c 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,40 @@
+ package reader
++
+ import "io"
++
++// ReadAll reads from r until an error or EOF and returns the data it read.
++//
++// Per the io.Reader contract, a Read call may return both n > 0 bytes and a
++// non-nil error, and callers must always process the n > 0 bytes before
++// considering the error. ReadAll therefore appends any bytes returned by a
++// Read call before handling its error:
++//
++//   - io.EOF ends the stream successfully; the data is returned with a nil
++//     error.
++//   - any other error is returned together with the partial data read so far.
++//
++// Short reads (n < len(buf) with a nil error) and occasional (0, nil) reads
++// are not treated as the end of the stream; reading continues until a non-nil
++// error is returned. Any io.Reader implementation is supported.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		// Preserve the bytes returned by this call before handling the error.
++		// A Read may deliver n > 0 bytes together with an error (including
++		// io.EOF at the end of the stream); dropping them here would lose the
++		// final bytes of the input.
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++		// err == nil: keep reading. Short reads and (0, nil) reads make no
++		// progress but are not the end of the stream, so the loop continues.
++	}
+ }
+diff --git a/solution_test.go b/solution_test.go
+new file mode 100644
+index 0000000..846108e
+--- /dev/null
++++ b/solution_test.go
+@@ -0,0 +1,266 @@
++package reader_test
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"strings"
++	"testing"
++
++	"fixture.local/reader"
++)
++
++// regressionEOFInOneCallReader returns its entire payload together with
++// io.EOF from a single Read call (n > 0 and err in the same call). This is
++// the core regression case: the bytes must be preserved even though the call
++// also reports EOF.
++type regressionEOFInOneCallReader struct {
++	data []byte
++	done bool
++}
++
++func (r *regressionEOFInOneCallReader) Read(p []byte) (int, error) {
++	if r.done {
++		return 0, io.EOF
++	}
++	r.done = true
++	return copy(p, r.data), io.EOF
++}
++
++// regressionChunkedEOFReader returns data in chunks of at most chunkSize
++// bytes; the final chunk is returned together with io.EOF. Data larger than
++// the implementation's internal buffer exercises multiple iterations.
++type regressionChunkedEOFReader struct {
++	data      []byte
++	pos       int
++	chunkSize int
++}
++
++func (r *regressionChunkedEOFReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	remaining := len(r.data) - r.pos
++	n := len(p)
++	if n > remaining {
++		n = remaining
++	}
++	if r.chunkSize > 0 && n > r.chunkSize {
++		n = r.chunkSize
++	}
++	copied := copy(p, r.data[r.pos:r.pos+n])
++	r.pos += copied
++	if r.pos >= len(r.data) {
++		// Final chunk delivered together with EOF.
++		return copied, io.EOF
++	}
++	return copied, nil
++}
++
++// regressionErrorAfterDataReader returns up to firstChunk bytes with nil
++// errors, then a non-EOF error on a subsequent call, leaving the rest of the
++// data unread. The partial data must be preserved and the same error returned.
++type regressionErrorAfterDataReader struct {
++	data       []byte
++	pos        int
++	firstChunk int
++	readErr    error
++}
++
++func (r *regressionErrorAfterDataReader) Read(p []byte) (int, error) {
++	if r.pos >= r.firstChunk {
++		return 0, r.readErr
++	}
++	n := len(p)
++	if n > r.firstChunk-r.pos {
++		n = r.firstChunk - r.pos
++	}
++	copied := copy(p, r.data[r.pos:r.pos+n])
++	r.pos += copied
++	return copied, nil
++}
++
++// regressionErrorWithDataReader returns data together with a non-EOF error in
++// the same Read call. The bytes must be preserved and the same error returned.
++type regressionErrorWithDataReader struct {
++	data    []byte
++	done    bool
++	readErr error
++}
++
++func (r *regressionErrorWithDataReader) Read(p []byte) (int, error) {
++	if r.done {
++		return 0, r.readErr
++	}
++	r.done = true
++	return copy(p, r.data), r.readErr
++}
++
++// regressionShortReadReader returns one byte at a time with a nil error, then
++// (0, io.EOF). Short reads must not terminate the loop.
++type regressionShortReadReader struct {
++	data []byte
++	pos  int
++}
++
++func (r *regressionShortReadReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	p[0] = r.data[r.pos]
++	r.pos++
++	return 1, nil
++}
++
++// regressionZeroNilReader returns (0, nil) zeroRuns times before producing
++// data, then (0, io.EOF). Occasional (0, nil) reads indicate no progress but
++// are not EOF, so the loop must continue through them.
++type regressionZeroNilReader struct {
++	data     []byte
++	pos      int
++	zeroRuns int
++	zeroes   int
++}
++
++func (r *regressionZeroNilReader) Read(p []byte) (int, error) {
++	if r.zeroes < r.zeroRuns {
++		r.zeroes++
++		return 0, nil
++	}
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data[r.pos:])
++	r.pos += n
++	return n, nil
++}
++
++func TestReadAllPreservesBytesReturnedWithEOF(t *testing.T) {
++	// Regression: a Read call returning n > 0 together with io.EOF must have
++	// its bytes preserved. The original implementation dropped them.
++	payload := []byte("hello world")
++	got, err := reader.ReadAll(&regressionEOFInOneCallReader{data: payload})
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll = %q, want %q", got, payload)
++	}
++}
++
++func TestReadAllPreservesFullBufferChunkWithEOF(t *testing.T) {
++	// A chunk exactly filling the reader's buffer, returned together with EOF.
++	payload := bytes.Repeat([]byte("x"), 64)
++	got, err := reader.ReadAll(&regressionEOFInOneCallReader{data: payload})
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll returned %d bytes, want %d bytes", len(got), len(payload))
++	}
++}
++
++func TestReadAllChunkedWithFinalEOF(t *testing.T) {
++	// Data larger than the internal buffer with the final chunk delivered
++	// together with io.EOF across many iterations.
++	payload := bytes.Repeat([]byte("abcdefghij"), 30) // 300 bytes
++	got, err := reader.ReadAll(&regressionChunkedEOFReader{data: payload, chunkSize: 7})
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll returned %d bytes, want %d bytes", len(got), len(payload))
++	}
++}
++
++func TestReadAllPreservesPartialDataOnError(t *testing.T) {
++	// A non-EOF error hits mid-stream: only the first chunk is read, the rest
++	// is never consumed. The partial data must be preserved and the same error
++	// returned.
++	wantErr := errors.New("boom")
++	payload := []byte("abcdefghij")
++	const firstChunk = 4
++	got, err := reader.ReadAll(&regressionErrorAfterDataReader{
++		data:       payload,
++		firstChunk: firstChunk,
++		readErr:    wantErr,
++	})
++	if !errors.Is(err, wantErr) {
++		t.Fatalf("ReadAll error = %v, want %v", err, wantErr)
++	}
++	want := payload[:firstChunk]
++	if !bytes.Equal(got, want) {
++		t.Errorf("ReadAll = %q, want %q (partial data must be preserved)", got, want)
++	}
++}
++
++func TestReadAllPreservesDataReturnedWithNonEOFError(t *testing.T) {
++	// Regression: bytes returned together with a non-EOF error in the same
++	// call must be preserved and that same error returned.
++	wantErr := errors.New("kaboom")
++	payload := []byte("abc")
++	got, err := reader.ReadAll(&regressionErrorWithDataReader{data: payload, readErr: wantErr})
++	if !errors.Is(err, wantErr) {
++		t.Fatalf("ReadAll error = %v, want %v", err, wantErr)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll = %q, want %q", got, payload)
++	}
++}
++
++func TestReadAllHandlesShortReads(t *testing.T) {
++	// One-byte-at-a-time reads with nil errors must not terminate early.
++	payload := []byte("the quick brown fox")
++	got, err := reader.ReadAll(&regressionShortReadReader{data: payload})
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll = %q, want %q", got, payload)
++	}
++}
++
++func TestReadAllHandlesZeroNilReads(t *testing.T) {
++	// Occasional (0, nil) reads indicate no progress but are not EOF; the loop
++	// must continue through them and still return the full payload.
++	payload := []byte("payload after zeroes")
++	got, err := reader.ReadAll(&regressionZeroNilReader{data: payload, zeroRuns: 5})
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Errorf("ReadAll = %q, want %q", got, payload)
++	}
++}
++
++func TestReadAllEmptyInput(t *testing.T) {
++	got, err := reader.ReadAll(strings.NewReader(""))
++	if err != nil {
++		t.Fatalf("ReadAll returned error: %v", err)
++	}
++	if len(got) != 0 {
++		t.Errorf("ReadAll = %q, want empty", got)
++	}
++}
++
++func TestReadAllStandardReaders(t *testing.T) {
++	// Sanity check against standard-library readers that exhibit both allowed
++	// EOF behaviors (data-then-EOF and EOF-on-next-call).
++	payload := []byte("standard reader payload spanning well more than sixty-four bytes to force multiple reads!!!")
++	cases := []struct {
++		name string
++		r    io.Reader
++	}{
++		{"bytes.Reader", bytes.NewReader(payload)},
++		{"strings.Reader", strings.NewReader(string(payload))},
++	}
++	for _, tc := range cases {
++		got, err := reader.ReadAll(tc.r)
++		if err != nil {
++			t.Fatalf("%s: ReadAll returned error: %v", tc.name, err)
++		}
++		if !bytes.Equal(got, payload) {
++			t.Errorf("%s: ReadAll = %q, want %q", tc.name, got, payload)
++		}
++	}
++}

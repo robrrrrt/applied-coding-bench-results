@@ -1,0 +1,172 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..b64fcb0 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,36 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++
++    def _total_size(self):
++        return sum(
++            size
++            for (_model, _key), (_path, size) in self.entries.items()
++        )
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        identity = (model, key)
++        path = self.root / (model + "-" + key)
++        self.entries.pop(identity, None)
++        path.write_bytes(data)
++        self.entries[identity] = (path, len(data))
++        while self._total_size() > self.limit:
++            _victim_key, (victim_path, _victim_size) = self.entries.popitem(last=False)
++            victim_path.unlink()
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        return self.entries[identity][0].read_bytes()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0f6c2a4
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,112 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTestCase(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name) / "cache"
++
++    def make_cache(self, limit):
++        return Cache(self.root, limit)
++
++
++class TestPutRejectedWhenTooLarge(CacheTestCase):
++    def test_block_larger_than_limit_is_rejected(self):
++        cache = self.make_cache(limit=4)
++        self.assertTrue(cache.put("m", "k1", b"1234"))
++        self.assertFalse(cache.put("m", "k", b"12345"))
++        self.assertIsNone(cache.get("m", "k"))
++        self.assertEqual(cache.get("m", "k1"), b"1234")
++
++    def test_block_equal_to_limit_is_accepted(self):
++        cache = self.make_cache(limit=4)
++        self.assertTrue(cache.put("m", "k1", b"1234"))
++        self.assertEqual(cache.get("m", "k1"), b"1234")
++
++    def test_rejected_put_writes_no_file(self):
++        cache = self.make_cache(limit=4)
++        self.assertFalse(cache.put("m", "k", b"12345"))
++        self.assertFalse((self.root / "m-k").exists())
++
++
++class TestSharedLimit(CacheTestCase):
++    def test_limit_is_shared_across_models(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("a", "k1", b"11111111"))
++        self.assertTrue(cache.put("b", "k1", b"2222"))
++        # Total usage is 12 > shared limit of 8, so a/k1 must be evicted even
++        # though the overflow was caused by a different model.
++        self.assertIsNone(cache.get("a", "k1"))
++        self.assertEqual(cache.get("b", "k1"), b"2222")
++
++    def test_evicts_globally_least_recently_used(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("a", "k1", b"1111"))
++        self.assertTrue(cache.put("b", "k1", b"2222"))
++        self.assertTrue(cache.put("a", "k2", b"3333"))
++        # Total usage is 12 > shared limit of 8; LRU entry is a/k1.
++        self.assertIsNone(cache.get("a", "k1"))
++        self.assertEqual(cache.get("b", "k1"), b"2222")
++        self.assertEqual(cache.get("a", "k2"), b"3333")
++
++
++class TestEvictionOrder(CacheTestCase):
++    def test_get_refreshes_recency(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("m", "k1", b"1111"))
++        self.assertTrue(cache.put("m", "k2", b"2222"))
++        self.assertEqual(cache.get("m", "k1"), b"1111")
++        self.assertTrue(cache.put("m", "k3", b"3333"))
++        self.assertIsNone(cache.get("m", "k2"))
++        self.assertEqual(cache.get("m", "k1"), b"1111")
++        self.assertEqual(cache.get("m", "k3"), b"3333")
++
++    def test_replacing_key_counts_only_new_bytes(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("m", "k1", b"11111111"))
++        self.assertTrue(cache.put("m", "k1", b"2222"))
++        self.assertTrue(cache.put("m", "k2", b"3333"))
++        self.assertEqual(cache.get("m", "k1"), b"2222")
++        self.assertEqual(cache.get("m", "k2"), b"3333")
++
++
++class TestDiskState(CacheTestCase):
++    def test_evicted_files_are_removed_from_disk(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("m", "k1", b"11111111"))
++        self.assertTrue(cache.put("m", "k2", b"2222"))
++        self.assertIsNone(cache.get("m", "k1"))
++        self.assertTrue((self.root / "m-k2").exists())
++        self.assertFalse((self.root / "m-k1").exists())
++
++    def test_no_stray_files_in_root(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("m", "k1", b"1234"))
++        self.assertTrue(cache.put("m", "k2", b"5678"))
++        self.assertEqual(cache.get("m", "k1"), b"1234")
++        self.assertEqual(cache.get("m", "k2"), b"5678")
++        self.assertEqual(
++            sorted(p.name for p in self.root.iterdir()), ["m-k1", "m-k2"]
++        )
++
++
++class TestGet(CacheTestCase):
++    def test_missing_key_returns_none(self):
++        cache = self.make_cache(limit=8)
++        self.assertIsNone(cache.get("m", "nope"))
++
++    def test_keys_are_distinct_per_model(self):
++        cache = self.make_cache(limit=8)
++        self.assertTrue(cache.put("a", "k1", b"1111"))
++        self.assertTrue(cache.put("b", "k1", b"2222"))
++        self.assertEqual(cache.get("a", "k1"), b"1111")
++        self.assertEqual(cache.get("b", "k1"), b"2222")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

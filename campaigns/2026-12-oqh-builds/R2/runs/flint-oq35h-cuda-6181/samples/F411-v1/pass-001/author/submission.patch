@@ -1,0 +1,171 @@
+diff --git a/solution.py b/solution.py
+index 7994a8d..7532ce1 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,51 @@
+ from pathlib import Path
+-def effective_limits(leaf,mount,host_cpus,host_memory):
+-    p=Path(leaf);cpu=host_cpus;memory=host_memory
+-    if (p/'cpu.max').exists():
+-        quota,period=(p/'cpu.max').read_text().split()
+-        if quota!='max':cpu=min(cpu,int(quota)/int(period))
+-    if (p/'memory.max').exists():
+-        value=(p/'memory.max').read_text().strip()
+-        if value!='max':memory=min(memory,int(value))
+-    return cpu,memory
++
++
++def _finite_cpu_quota(directory):
++    """Fractional CPU quota (quota/period) for a cgroup v2 cpu.max file, or None if unlimited/missing."""
++    cpu_max = directory / "cpu.max"
++    if not cpu_max.exists():
++        return None
++    text = cpu_max.read_text().strip()
++    if text == "max":
++        return None
++    quota, period = text.split()
++    return int(quota) / int(period)
++
++
++def _finite_memory_limit(directory):
++    """Byte memory limit for a cgroup v2 memory.max file, or None if unlimited/missing."""
++    memory_max = directory / "memory.max"
++    if not memory_max.exists():
++        return None
++    value = memory_max.read_text().strip()
++    if value == "max":
++        return None
++    return int(value)
++
++
++def effective_limits(leaf, mount, host_cpus, host_memory):
++    leaf_path = Path(leaf).resolve()
++    mount_path = Path(mount).resolve()
++    try:
++        leaf_path.relative_to(mount_path)
++    except ValueError:
++        raise ValueError(f"leaf {leaf} is outside mount {mount}") from None
++
++    cpu = host_cpus
++    memory = host_memory
++    current = leaf_path
++    while True:
++        quota = _finite_cpu_quota(current)
++        if quota is not None:
++            cpu = min(cpu, quota)
++        limit = _finite_memory_limit(current)
++        if limit is not None:
++            memory = min(memory, limit)
++        if current == mount_path:
++            break
++        parent = current.parent
++        if parent == current:
++            break
++        current = parent
++    return cpu, memory
+diff --git a/test_effective_limits.py b/test_effective_limits.py
+new file mode 100644
+index 0000000..745ff5c
+--- /dev/null
++++ b/test_effective_limits.py
+@@ -0,0 +1,99 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective_limits
++
++
++class EffectiveLimitsTests(unittest.TestCase):
++    HOST_MEMORY = 1024 ** 3
++
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++
++    def write(self, relative, text):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(text)
++        return path
++
++    def test_no_limits_means_host_values(self):
++        self.assertEqual(
++            effective_limits(self.root, self.root, 4, self.HOST_MEMORY),
++            (4, self.HOST_MEMORY),
++        )
++
++    def test_unlimited_limits_use_host_values(self):
++        self.write("cgroup/cpu.max", "max\n")
++        self.write("cgroup/memory.max", "max\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup", self.root, 4, self.HOST_MEMORY),
++            (4, self.HOST_MEMORY),
++        )
++
++    def test_cpu_quota_is_kept_fractional(self):
++        self.write("cgroup/cpu.max", "150000 100000\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup", self.root, 4, self.HOST_MEMORY),
++            (1.5, self.HOST_MEMORY),
++        )
++
++    def test_effective_cpu_is_min_of_host_and_limits(self):
++        self.write("cgroup/cpu.max", "50000 10000\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup", self.root, 2, self.HOST_MEMORY),
++            (2, self.HOST_MEMORY),
++        )
++
++    def test_effective_memory_is_min_of_host_and_limits(self):
++        self.write("cgroup/memory.max", "536870912\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup", self.root, 4, self.HOST_MEMORY),
++            (4, 536870912),
++        )
++
++    def test_ancestor_limits_are_walked(self):
++        self.write("cgroup/cpu.max", "20000 10000\n")
++        self.write("cgroup/memory.max", "268435456\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup", self.root, 4, self.HOST_MEMORY),
++            (2, 268435456),
++        )
++
++    def test_mount_limits_are_inclusive(self):
++        self.write("cgroup/cpu.max", "10000 10000\n")
++        self.write("cgroup/memory.max", "134217728\n")
++        (self.root / "cgroup" / "empty").mkdir(parents=True, exist_ok=True)
++        self.assertEqual(
++            effective_limits(self.root / "cgroup" / "empty", self.root / "cgroup", 4, self.HOST_MEMORY),
++            (1, 134217728),
++        )
++
++    def test_leaf_limit_wins_over_ancestor(self):
++        self.write("cgroup/cpu.max", "20000 10000\n")
++        self.write("cgroup/memory.max", "536870912\n")
++        self.write("cgroup/leaf/cpu.max", "10000 10000\n")
++        self.write("cgroup/leaf/memory.max", "268435456\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup" / "leaf", self.root, 8, 2 * self.HOST_MEMORY),
++            (1, 268435456),
++        )
++
++    def test_missing_files_impose_no_limit(self):
++        self.write("cgroup/cpu.max", "max\n")
++        self.write("cgroup/memory.max", "max\n")
++        self.assertEqual(
++            effective_limits(self.root / "cgroup" / "deep" / "deeper", self.root, 4, self.HOST_MEMORY),
++            (4, self.HOST_MEMORY),
++        )
++
++    def test_leaf_outside_mount_is_rejected(self):
++        self.write("other/cpu.max", "max\n")
++        with self.assertRaises(ValueError):
++            effective_limits(self.root / "other", self.root / "cgroup", 4, self.HOST_MEMORY)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
