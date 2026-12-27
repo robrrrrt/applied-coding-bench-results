@@ -14,9 +14,11 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Fail |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Empty patch, Pass | 2/2 passes pass; Pass, Pass |
@@ -39,14 +41,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Timeout | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass; thinking cap ×3 (inferred) | Timeout | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Timeout; thinking cap ×2 (inferred); output cap ×1 | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Timeout | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass | Pass | Pass | Pass |
@@ -58,14 +62,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 1/2 passes pass; Fail, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Timeout | Pass; thinking cap ×1 (inferred) |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Timeout; thinking cap ×3 (inferred) | Pass; thinking cap ×2 (inferred) | Pass; thinking cap ×1 (inferred); output cap ×1 | Timeout; thinking cap ×2 (inferred); output cap ×1 |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Timeout; thinking cap ×3 (inferred) | Fail | Pass | Timeout; thinking cap ×3 (inferred) |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Stopped: output loop |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Timeout, Timeout | 1/2 passes pass; Pass, Timeout |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Timeout, Pass | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Timeout, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Timeout, Pass | 0/2 passes pass; Fail, Fail | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Timeout, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Pass, Timeout | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Pass | Pass | Pass |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Fail | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Timeout; thinking cap ×1 (inferred) | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass; thinking cap ×1 (inferred) | Pass | Pass | Pass |
@@ -77,14 +83,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Timeout |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Timeout; thinking cap ×2 (inferred) |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Timeout |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Timeout; thinking cap ×2 (inferred) |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Pass, Stopped: output loop |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 0/2 passes pass; Timeout, Timeout |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Timeout, Timeout |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Timeout, Timeout |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Timeout, Timeout |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Timeout, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 1/2 passes pass; Fail, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Fail |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Pass |
@@ -102,9 +110,11 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -127,9 +137,11 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, No answer | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Abstained, Abstained | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail; thinking cap ×1 (inferred) | Pass; thinking cap ×1 (inferred) | Fail | Fail |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail | Pass | Fail | Fail |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Fail, Fail |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -152,9 +164,11 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Abstained, Abstained |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -177,14 +191,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Fail; thinking cap ×1 (inferred) | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Stopped: output loop | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Timeout; thinking cap ×2 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -196,14 +212,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Timeout, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
@@ -221,14 +239,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Fail |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Fail, Fail |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 1/2 passes pass; Fail, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Pass; thinking cap ×1 (inferred) | Fail; thinking cap ×3 (inferred) |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Fail, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Fail |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -240,14 +260,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
@@ -265,14 +287,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Timeout; thinking cap ×3 (inferred) | Timeout; thinking cap ×2 (inferred) |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Timeout; thinking cap ×2 (inferred) | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 0/2 passes pass; Timeout, Timeout | 1/2 passes pass; Timeout, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Timeout | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Timeout; thinking cap ×3 (inferred) | Pass; thinking cap ×2 (inferred) | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Timeout | 0/2 passes pass; Timeout, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass; thinking cap ×2 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -284,14 +308,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
@@ -309,14 +335,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Fail | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Timeout; thinking cap ×3 (inferred) | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Empty patch | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Empty patch | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Empty patch | Timeout; thinking cap ×3 | Pass | Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -328,14 +356,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Timeout; thinking cap ×1 (inferred) | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Timeout; thinking cap ×1 (inferred) | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Pass | Pass | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -347,14 +377,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Pass, Fail |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 0/2 passes pass; Timeout, Timeout |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run |
@@ -372,14 +404,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Fail | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass; thinking cap ×1 (inferred) | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Fail; thinking cap ×1 (inferred) | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Fail; thinking cap ×4 (inferred) | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run |
@@ -397,14 +431,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Fail | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail | Pass | Timeout; thinking cap ×2 (inferred) | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail | Pass | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Timeout; thinking cap ×2 (inferred) | Pass | Timeout; thinking cap ×3 (inferred) | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Timeout, Timeout | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Timeout, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Fail | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -416,14 +452,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
@@ -441,14 +479,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) | Pass; thinking cap ×3 (inferred) | Pass | Pass; thinking cap ×2 (inferred) |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -460,14 +500,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×3 (inferred) |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run |
@@ -485,14 +527,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Timeout; thinking cap ×2 (inferred) | Pass | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Pass | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Empty patch | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Pass | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Empty patch | Not run | Not run | Not run |
@@ -504,14 +548,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Fail | Fail | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Fail | Timeout; thinking cap ×3 (inferred) | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Fail | Fail | Fail; thinking cap ×1 (inferred) | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Pass, Fail | 1/2 passes pass; Fail, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 1/2 passes pass; Fail, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 0/2 passes pass; Fail, Fail | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 0/2 passes pass; Agent error, Fail | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass; thinking cap ×1 (inferred) | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Not run |
@@ -523,14 +569,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Pass |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Pass |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass; thinking cap ×1 (inferred) | Pass |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Empty patch, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run |
@@ -548,14 +596,16 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
-| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Pass | Pass | Pass | Unavailable |
-| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Pass | Pass | Pass | Unavailable |
-| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Timeout; thinking cap ×2 (inferred) | Pass | Pass | Unavailable |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
+| Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
+| Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
+| Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | Unavailable |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
-| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass; thinking cap ×2 (inferred) | Pass | Unavailable |
+| Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Timeout | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | Unavailable |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R1 | Not run | Not run | Not run | Unavailable |
-| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | Pass | Pass | Pass | Unavailable |
+| Qwen 4 35B-A3B, oQ5h (v1 Metal-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Qwen 4 35B-A3B, oQ6e (affine CUDA-built), 256/256 resident · R2 · guard-38 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 288/288 resident · R1 | Not run | Not run | Not run | Skipped |
 | Qwen 3.8 Flash Next (REAP-288), oQ2h, 172/288 resident · R1 | Not run | Not run | Not run | Unavailable |
@@ -567,9 +617,11 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
+| Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | Unavailable |
 | Inkling 2 Mini, NVFP4 (vendor release), 128/128 resident · R2 | Unavailable |
 | Inkling 2 Mini, oQ2h (v2-trellis CUDA-built), 128/128 resident · R2 | Unavailable |
 | Inkling 2 Mini, oQ3.5h (v2-trellis CUDA-built), 128/128 resident · R2 | Unavailable |
+| Inkling 2 Mini, oQ6e (affine CUDA-built), 128/128 resident · R2 | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Qwen 4 35B-A3B, oQ2h (v1 Metal-built), 256/256 resident · R2 | Unavailable |
 | Qwen 4 35B-A3B, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
@@ -588,10 +640,12 @@ Each row is one model, with its series label when the samples carry one and its 
 
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq2h-cuda-6181/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq35h-cuda-6181/fixture-results.json)
+- [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq6e-cuda/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/inkling-nvfp4/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/inkling-nvfp4-x/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/inkling-oq2h-cuda/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/inkling-oq35h-cuda/fixture-results.json)
+- [Measurements](campaigns/2026-12-oqh-builds/R2/runs/inkling-oq6e-cuda/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/qwen4-oq2h-cuda/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/qwen4-oq2h-cuda-x/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/qwen4-oq2h-metal/fixture-results.json)
