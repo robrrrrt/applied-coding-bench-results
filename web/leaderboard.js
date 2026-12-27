@@ -190,8 +190,9 @@ function epochPage(data, epoch, cell) {
   const dl = h('dl'), row = (term, ...value) => {const dd = h('dd'); dd.append(...value); dl.append(h('dt', term), dd);};
   for (const x of e.apps) row('oMLX', `${x.version} (build ${x.build}) · ${x.note}`);
   row('Base', a(e.base.slice(0, 8), `https://github.com/jundot/omlx/commit/${e.base}`), ` · ${e.base_note}`);
-  row('Patches', a(e.patches.split('/').pop(), data.source_base + e.patches), ` · ${e.patches_note}`);
-  row('Backend tree', h('code', e.backend_tree), e.backend_tree_note ? ` · ${e.backend_tree_note}` : '');
+  if (e.patches) row('Patches', a(e.patches.split('/').pop(), data.source_base + e.patches), ` · ${e.patches_note}`);
+  else row('Patches', e.patches_note || 'none');
+  if (e.backend_tree) row('Backend tree', h('code', e.backend_tree), e.backend_tree_note ? ` · ${e.backend_tree_note}` : '');
   row('Bundled Python', e.bundled_python);
   row('Memory guard', e.memory_guard);
   row('Host', e.host);
