@@ -1,0 +1,160 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..9a6189f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,26 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++
++
++def backup_database(source_path, destination_path):
++    """Create a consistent backup of a SQLite database.
++
++    The backup is produced with SQLite's online-backup API, which reads
++    committed data from the source (including data still residing in the
++    WAL) and ignores uncommitted transactions.  The helper opens and owns
++    its own source and destination connections, so a caller-owned source
++    connection is never closed or checkpointed.  The destination is
++    checkpointed after the backup so the destination file alone contains
++    all committed data (standalone).
++    """
++    source_conn = sqlite3.connect(source_path)
++    try:
++        dest_conn = sqlite3.connect(destination_path)
++        try:
++            source_conn.backup(dest_conn)
++            # Ensure the destination's data is in its main file, not only
++            # in its WAL, so the destination is usable standalone.
++            dest_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
++        finally:
++            dest_conn.close()
++    finally:
++        source_conn.close()
+diff --git a/test_backup.py b/test_backup.py
+new file mode 100644
+index 0000000..27db74e
+--- /dev/null
++++ b/test_backup.py
+@@ -0,0 +1,120 @@
++"""Regression tests for backup_database."""
++
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++def _rows(path):
++    conn = sqlite3.connect(path)
++    try:
++        return sorted(conn.execute("SELECT * FROM t").fetchall())
++    finally:
++        conn.close()
++
++
++class TestBackupDatabase(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.dir = self._tmp.name
++        self.src = os.path.join(self.dir, "src.db")
++        self.dst = os.path.join(self.dir, "dst.db")
++
++    def _make_source_wal(self, rows=(1, 2)):
++        conn = sqlite3.connect(self.src)
++        conn.execute("PRAGMA journal_mode=WAL")
++        conn.execute("CREATE TABLE t(x)")
++        for r in rows:
++            conn.execute("INSERT INTO t VALUES (?)", (r,))
++        conn.commit()
++        return conn  # caller-owned, left open
++
++    def test_committed_data_in_wal_included(self):
++        conn = self._make_source_wal()
++        self.addCleanup(conn.close)
++        # The data is committed but still in the WAL (not checkpointed).
++        self.assertTrue(os.path.exists(self.src + "-wal"))
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(1,), (2,)])
++        # Source connection remains usable and its WAL is untouched.
++        self.assertTrue(os.path.exists(self.src + "-wal"))
++        conn.execute("INSERT INTO t VALUES (3)")
++        conn.commit()
++        self.assertEqual(sorted(conn.execute("SELECT * FROM t").fetchall()),
++                         [(1,), (2,), (3,)])
++        # Backup after the new commit includes the new row.
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(1,), (2,), (3,)])
++
++    def test_uncommitted_changes_excluded(self):
++        conn = self._make_source_wal(rows=(1,))
++        self.addCleanup(conn.close)
++        conn.execute("INSERT INTO t VALUES (2)")  # uncommitted
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(1,)])
++        conn.commit()
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(1,), (2,)])
++
++    def test_existing_destination_is_replaced_logically(self):
++        conn = self._make_source_wal()
++        self.addCleanup(conn.close)
++        # Pre-existing destination with unrelated content.
++        d = sqlite3.connect(self.dst)
++        d.execute("CREATE TABLE t(x)")
++        d.execute("INSERT INTO t VALUES (99)")
++        d.commit()
++        d.close()
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(1,), (2,)])
++
++    def test_existing_destination_with_wal_data(self):
++        conn = self._make_source_wal()
++        self.addCleanup(conn.close)
++        # Destination in WAL mode with old data still in its WAL.
++        d = sqlite3.connect(self.dst)
++        d.execute("PRAGMA journal_mode=WAL")
++        d.execute("CREATE TABLE t(x)")
++        d.execute("INSERT INTO t VALUES (99)")
++        d.commit()
++        # Leave the destination connection open so its WAL data is not
++        # checkpointed before the backup.
++        backup_database(self.src, self.dst)
++        d.close()
++        self.assertEqual(_rows(self.dst), [(1,), (2,)])
++
++    def test_destination_is_standalone(self):
++        conn = self._make_source_wal()
++        self.addCleanup(conn.close)
++        backup_database(self.src, self.dst)
++        # Remove the destination's WAL / SHM sidecars; the destination
++        # file alone must still contain the committed data.
++        for suffix in ("-wal", "-shm"):
++            p = self.dst + suffix
++            if os.path.exists(p):
++                os.remove(p)
++        self.assertEqual(_rows(self.dst), [(1,), (2,)])
++
++    def test_source_not_checkpointed_by_backup(self):
++        conn = self._make_source_wal()
++        self.addCleanup(conn.close)
++        self.assertTrue(os.path.exists(self.src + "-wal"))
++        backup_database(self.src, self.dst)
++        self.assertTrue(os.path.exists(self.src + "-wal"))
++
++    def test_backup_without_wal(self):
++        conn = sqlite3.connect(self.src)
++        conn.execute("CREATE TABLE t(x)")
++        conn.execute("INSERT INTO t VALUES (7)")
++        conn.commit()
++        conn.close()
++        backup_database(self.src, self.dst)
++        self.assertEqual(_rows(self.dst), [(7,)])
++
++
++if __name__ == "__main__":
++    unittest.main()
