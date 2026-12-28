@@ -1,0 +1,271 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..6f4e053 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,64 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    """Byte-block cache with one shared LRU budget across all models."""
++
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self.limit = limit
++        # identity (model, key) -> (path on disk, stored size)
++        self.entries = OrderedDict()
++        self.total = 0  # bytes currently cached, across every model
++
++    @staticmethod
++    def _name(text):
++        # Plain alphanumeric names keep the original model-key layout.
++        if all(ch.isascii() and ch.isalnum() for ch in text):
++            return text
++        # Escape every non-alphanumeric character so model/key pairs can
++        # never share a filename and no name can escape the cache root.
++        parts = []
++        for ch in text:
++            if ch.isascii() and ch.isalnum():
++                parts.append(ch)
++            else:
++                parts.extend("%%%02X" % byte for byte in ch.encode("utf-8"))
++        return "".join(parts)
++
++    def _path(self, model, key):
++        return self.root / (self._name(model) + "-" + self._name(key))
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++
++        identity = (model, key)
++        path = self._path(model, key)
++        previous = self.entries.pop(identity, None)
++        if previous is not None:
++            self.total -= previous[1]
++
++        # Replacement overwrites the same block; only the new size is counted.
++        path.write_bytes(data)
++        self.entries[identity] = (path, len(data))
++        self.entries.move_to_end(identity)
++        self.total += len(data)
++
++        # Evict the globally least recently used blocks until the budget fits.
++        while self.total > self.limit:
++            _, (victim_path, victim_size) = self.entries.popitem(last=False)
++            self.total -= victim_size
++            victim_path.unlink(missing_ok=True)
++
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        self.entries.move_to_end(identity)
++        return entry[0].read_bytes()
+\ No newline at end of file
+diff --git a/test_cache.py b/test_cache.py
+new file mode 100644
+index 0000000..d902931
+--- /dev/null
++++ b/test_cache.py
+@@ -0,0 +1,182 @@
++import os
++import sys
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++
++from solution import Cache  # noqa: E402
++
++
++class CacheRegressionTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = TemporaryDirectory()
++        self.root = Path(self._tmp.name)
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def names(self):
++        return sorted(p.name for p in self.root.iterdir())
++
++    def test_put_and_get_roundtrip_and_distinct_identities(self):
++        self.assertEqual(self.names(), [])
++        cache = Cache(self.root, 100)
++        self.assertIs(cache.put("m1", "k1", b"hello"), True)
++        self.assertEqual(cache.get("m1", "k1"), b"hello")
++        self.assertIs(cache.get("m1", "missing"), None)
++
++        # Same key name under different models is a different identity.
++        self.assertIs(cache.put("m2", "k1", b"world"), True)
++        self.assertEqual(cache.get("m2", "k1"), b"world")
++        self.assertEqual(cache.get("m1", "k1"), b"hello")
++        self.assertEqual((self.root / "m1-k1").read_bytes(), b"hello")
++        self.assertEqual((self.root / "m2-k1").read_bytes(), b"world")
++
++        # Distinct prefixes never collapse into one path.
++        self.assertIs(cache.put("ab", "c", b"abc"), True)
++        self.assertIs(cache.put("a", "bc", b"a-bc"), True)
++        self.assertEqual(cache.get("ab", "c"), b"abc")
++        self.assertEqual(cache.get("a", "bc"), b"a-bc")
++
++    def test_over_limit_block_rejected_without_changing_prior_entries(self):
++        cache = Cache(self.root, 10)
++        self.assertIs(cache.put("m", "a", b"1234"), True)
++
++        # A rejected replacement leaves the old block, recency and files alone.
++        self.assertIs(cache.put("m", "a", b"x" * 11), False)
++        self.assertEqual(cache.get("m", "a"), b"1234")
++        self.assertIs(cache.get("m", "b"), None)
++        self.assertEqual(self.names(), ["m-a"])
++        self.assertEqual((self.root / "m-a").read_bytes(), b"1234")
++
++        # A rejected new key adds neither an entry nor a file.
++        self.assertIs(cache.put("m", "c", b"y" * 11), False)
++        self.assertEqual(self.names(), ["m-a"])
++        self.assertEqual(cache.get("m", "c"), None)
++
++    def test_rejected_put_does_not_refresh_recency(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"aa"), True)
++        self.assertIs(cache.put("m", "b", b"bb"), True)
++
++        # "a" is the oldest block. A rejected put must leave that order alone,
++        # so when the new block forces eviction it is "a", not "b", that goes.
++        self.assertIs(cache.put("m", "a", b"z" * 5), False)
++        self.assertIs(cache.put("m", "c", b"c"), True)
++        self.assertIs(cache.get("m", "a"), None)
++        self.assertEqual(cache.get("m", "b"), b"bb")
++        self.assertEqual(cache.get("m", "c"), b"c")
++
++    def test_shared_budget_across_models(self):
++        cache = Cache(self.root, 6)
++        self.assertIs(cache.put("m1", "a", b"AAA"), True)
++        self.assertIs(cache.put("m2", "b", b"BBB"), True)
++        self.assertEqual(cache.get("m1", "a"), b"AAA")
++
++        # m1+a was refreshed by the get, so m2+b is now the globally oldest
++        # block; the new block must evict it rather than just one model's block.
++        self.assertIs(cache.put("m3", "c", b"C"), True)
++        self.assertIs(cache.get("m2", "b"), None)
++        self.assertEqual(cache.get("m1", "a"), b"AAA")
++        self.assertEqual(cache.get("m3", "c"), b"C")
++        self.assertEqual(self.names(), ["m1-a", "m3-c"])
++
++    def test_get_refreshes_recency_across_models(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"AA"), True)
++        self.assertIs(cache.put("m", "b", b"BB"), True)
++        self.assertEqual(cache.get("m", "a"), b"AA")
++
++        self.assertIs(cache.put("m", "c", b"CC"), True)
++        # Global LRU order is a (refreshed), b, c: b is the oldest block.
++        self.assertIs(cache.get("m", "b"), None)
++        self.assertEqual(cache.get("m", "a"), b"AA")
++        self.assertEqual(cache.get("m", "c"), b"CC")
++        self.assertEqual(self.names(), ["m-a", "m-c"])
++
++    def test_replacement_counts_only_new_bytes(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"aaa"), True)
++        # Replacing the 3-byte block with a 4-byte one must fit the 4-byte
++        # budget, so the old 3 bytes must not still be counted.
++        self.assertIs(cache.put("m", "a", b"bbbb"), True)
++        self.assertEqual(cache.get("m", "a"), b"bbbb")
++        self.assertEqual((self.root / "m-a").read_bytes(), b"bbbb")
++        self.assertEqual(cache.entries[("m", "a")][1], 4)
++
++    def test_put_refreshes_recency_on_replacement(self):
++        cache = Cache(self.root, 6)
++        self.assertIs(cache.put("m", "a", b"AA"), True)
++        self.assertIs(cache.put("m", "b", b"BB"), True)
++        self.assertIs(cache.put("m", "c", b"CC"), True)
++
++        self.assertIs(cache.put("m", "a", b"AA"), True)
++        self.assertIs(cache.put("m", "d", b"D"), True)
++        # Recency is now b, c, a, d, so the new block evicts b, not a.
++        self.assertIs(cache.get("m", "b"), None)
++        self.assertEqual(cache.get("m", "c"), b"CC")
++        self.assertEqual(cache.get("m", "d"), b"D")
++        self.assertEqual(cache.get("m", "a"), b"AA")
++
++    def test_get_miss_does_not_change_recency(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"AA"), True)
++        self.assertIs(cache.put("m", "b", b"BB"), True)
++
++        self.assertIs(cache.get("m", "missing"), None)
++        self.assertIs(cache.put("m", "c", b"CC"), True)
++        self.assertIs(cache.get("m", "a"), None)
++        self.assertEqual(cache.get("m", "b"), b"BB")
++        self.assertEqual(cache.get("m", "c"), b"CC")
++
++    def test_no_evicted_files_or_temporary_files_remain(self):
++        cache = Cache(self.root, 5)
++        self.assertIs(cache.put("m", "a", b"abc"), True)
++        self.assertTrue((self.root / "m-a").exists())
++
++        self.assertIs(cache.put("m", "b", b"vwxyz"), True)
++        self.assertFalse((self.root / "m-a").exists())
++        self.assertEqual(self.names(), ["m-b"])
++        self.assertEqual(
++            {p.name for p in self.root.rglob("*") if p.is_file()}, {"m-b"}
++        )
++        self.assertEqual(list(self.root.rglob("*.tmp")), [])
++        self.assertEqual(list(self.root.rglob("*.tmp.tmp")), [])
++
++        self.assertIs(cache.put("m", "c", b"z" * 6), False)
++        self.assertEqual(self.names(), ["m-b"])
++
++    def test_block_exactly_equal_to_limit_is_accepted(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"AAAA"), True)
++        self.assertIs(cache.put("m", "b", b"BBBB"), True)
++        # The new 4-byte block is accepted; the old block is evicted so the
++        # global total is exactly the limit again.
++        self.assertIs(cache.get("m", "a"), None)
++        self.assertEqual(cache.get("m", "b"), b"BBBB")
++        self.assertEqual(self.names(), ["m-b"])
++
++    def test_within_model_order_is_global_lru_order(self):
++        cache = Cache(self.root, 4)
++        self.assertIs(cache.put("m", "a", b"AA"), True)
++        self.assertIs(cache.put("m", "b", b"BB"), True)
++        self.assertEqual(cache.get("m", "a"), b"AA")
++
++        self.assertIs(cache.put("m", "c", b"CC"), True)
++        self.assertIs(cache.get("m", "b"), None)
++        self.assertEqual(cache.get("m", "a"), b"AA")
++        self.assertEqual(cache.get("m", "c"), b"CC")
++
++    def test_zero_limit_rejects_nonempty_blocks(self):
++        cache = Cache(self.root, 0)
++        self.assertIs(cache.put("m", "a", b""), True)
++        self.assertEqual(cache.get("m", "a"), b"")
++        self.assertIs(cache.put("m", "a", b"x"), False)
++        self.assertEqual(cache.get("m", "a"), b"")
++        self.assertEqual(self.names(), ["m-a"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

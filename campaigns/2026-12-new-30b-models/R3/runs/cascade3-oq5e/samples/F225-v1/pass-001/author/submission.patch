@@ -1,0 +1,213 @@
+diff --git a/solution.py b/solution.py
+index c5f635a..5ceab60 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,7 +1,61 @@
++"""Menu-bar process ownership validation.
++
++The menu bar must identify *its own* server PID before offering process
++management.  ``select_server_pid`` validates identity only: it never sends
++signals or adopts a process.
++"""
++
+ import json
+-def select_server_pid(owners,health_body):
++
++_REQUIRED_HEALTH_KEYS = ("default_model", "engine_pool", "mcp")
++
++
++def _is_positive_int(value):
++    """Return True for real positive integers; bools are not integers here."""
++    return (
++        isinstance(value, int)
++        and not isinstance(value, bool)
++        and value > 0
++    )
++
++
++def select_server_pid(owners, health_body):
++    """Return the server PID carried by ``health_body`` when it is owned.
++
++    ``owners`` is the iterable of numeric listener PIDs known to the menu
++    bar and ``health_body`` is the JSON health response.  The PID is
++    returned only when the response is well formed and its PID is one of
++    ``owners``; otherwise ``None`` is returned.  A PID in the response that
++    is not listed in ``owners`` is never adopted, and the first listener is
++    never selected merely because some response is healthy.
++    """
+     try:
+-        data=json.loads(health_body)
+-        if data.get('status') in ('healthy','loading') and owners:return owners[0]
+-    except (ValueError,TypeError,AttributeError):pass
++        body = json.loads(health_body)
++    except (TypeError, ValueError, RecursionError):
++        return None
++
++    if not isinstance(body, dict):
++        return None
++    if body.get("status") not in ("healthy", "loading"):
++        return None
++    if any(key not in body for key in _REQUIRED_HEALTH_KEYS):
++        return None
++
++    pid = body.get("pid")
++    if not _is_positive_int(pid):
++        return None
++
++    if isinstance(owners, (str, bytes)):
++        return None
++    try:
++        candidates = tuple(owners)
++    except TypeError:
++        return None
++
++    for candidate in candidates:
++        if isinstance(candidate, bool):
++            # A bool can masquerade as an int in Python; it is not a PID.
++            continue
++        if isinstance(candidate, int) and candidate == pid:
++            return pid
+     return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..57f7e31
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,136 @@
++"""Regression tests for menu-bar process ownership."""
++
++import json
++import signal
++import subprocess
++import unittest
++from unittest import mock
++
++import solution
++
++
++def body(pid, status="healthy", **overrides):
++    payload = {
++        "status": status,
++        "default_model": "default",
++        "engine_pool": [],
++        "mcp": True,
++        "pid": pid,
++    }
++    payload.update(overrides)
++    return payload
++
++
++class SelectServerPidTests(unittest.TestCase):
++    def test_returns_pid_when_response_healthy_and_owned(self):
++        payload = body(42)
++        self.assertEqual(solution.select_server_pid([42], json.dumps(payload)), 42)
++
++    def test_returns_pid_when_response_is_loading_and_owned(self):
++        payload = body(7, status="loading")
++        self.assertEqual(solution.select_server_pid([7], json.dumps(payload)), 7)
++
++    def test_returns_pid_even_when_it_is_not_the_first_listener(self):
++        payload = body(200)
++        self.assertEqual(solution.select_server_pid([100, 200], json.dumps(payload)), 200)
++        self.assertEqual(solution.select_server_pid([1, 2, 200], json.dumps(payload)), 200)
++        self.assertEqual(solution.select_server_pid([200, 100], json.dumps(payload)), 200)
++
++    def test_returns_none_when_pid_is_unrelated_or_owners_missing(self):
++        # The old implementation returned owners[0]; a healthy response for
++        # an unrelated PID must not select any listener.
++        payload = body(42)
++        self.assertIsNone(solution.select_server_pid([100, 43], json.dumps(payload)))
++        self.assertIsNone(solution.select_server_pid([], json.dumps(body(42))))
++        self.assertIsNone(solution.select_server_pid([100, 43], json.dumps(body(44))))
++
++    def test_rejects_unhealthy_status(self):
++        payload = body(42, status="unhealthy")
++        self.assertIsNone(solution.select_server_pid([42], json.dumps(payload)))
++
++    def test_rejects_missing_status(self):
++        payload = {"default_model": "default", "engine_pool": [], "mcp": True, "pid": 42}
++        self.assertIsNone(solution.select_server_pid([42], json.dumps(payload)))
++
++    def test_rejects_non_string_status(self):
++        payload = body(42, status=1)
++        self.assertIsNone(solution.select_server_pid([42], json.dumps(payload)))
++
++    def test_required_health_keys_must_be_present(self):
++        for key in ("default_model", "engine_pool", "mcp"):
++            payload = body(42)
++            del payload[key]
++            self.assertIsNone(
++                solution.select_server_pid([42], json.dumps(payload)),
++                f"missing required key: {key}",
++            )
++
++    def test_rejects_missing_pid(self):
++        payload = body(42)
++        del payload["pid"]
++        self.assertIsNone(solution.select_server_pid([42], json.dumps(payload)))
++
++    def test_rejects_null_pid(self):
++        self.assertIsNone(solution.select_server_pid([42], json.dumps(body(None))))
++
++    def test_rejects_non_integer_pid_types(self):
++        for pid in (0, -1, -100, 1.0, 1.5, "42", None, [42], {"pid": 42}):
++            self.assertIsNone(
++                solution.select_server_pid([42], json.dumps(body(pid))),
++                f"pid {pid!r} must not masquerade as an integer",
++            )
++
++    def test_rejects_boolean_pid(self):
++        self.assertIsNone(solution.select_server_pid([1], json.dumps(body(True))))
++        self.assertIsNone(solution.select_server_pid([0], json.dumps(body(False))))
++
++    def test_boolean_owners_do_not_masquerade_as_integers(self):
++        # True == 1 in Python; a listener list containing a bool must not
++        # make PID 1 selectable.
++        self.assertIsNone(solution.select_server_pid([True], json.dumps(body(1))))
++        self.assertIsNone(solution.select_server_pid([False, 2], json.dumps(body(1))))
++
++    def test_rejects_non_iterable_or_empty_owner_lists(self):
++        payload = body(42)
++        encoded = json.dumps(payload)
++        self.assertIsNone(solution.select_server_pid(None, encoded))
++        self.assertIsNone(solution.select_server_pid(42, encoded))
++        self.assertIsNone(solution.select_server_pid("42", encoded))
++        self.assertIsNone(solution.select_server_pid(b"\x2a", encoded))
++
++    def test_accepts_other_iterable_owner_lists(self):
++        payload = body(42)
++        encoded = json.dumps(payload)
++        self.assertEqual(solution.select_server_pid({42}, encoded), 42)
++        self.assertEqual(solution.select_server_pid((42,), encoded), 42)
++
++    def test_tolerates_extra_response_keys(self):
++        payload = body(42, extra="ignored")
++        self.assertEqual(solution.select_server_pid([42], json.dumps(payload)), 42)
++
++    def test_rejects_bad_json_and_non_object_bodies(self):
++        for encoded in ("", "not json", "null", "[]", "42", '"healthy"', "{"):
++            self.assertIsNone(solution.select_server_pid([42], encoded))
++
++    def test_rejects_non_json_payload_objects(self):
++        for payload in (None, 42, {"pid": 42}):
++            self.assertIsNone(solution.select_server_pid([42], payload))
++
++    def test_does_not_send_signals_or_spawn_processes(self):
++        payload = body(42)
++        encoded = json.dumps(payload)
++        with mock.patch("os.kill") as kill, mock.patch("os.killpg") as killpg, \
++                mock.patch("signal.raise_signal") as raise_signal, \
++                mock.patch("subprocess.Popen") as popen, mock.patch("os.execv") as execv, \
++                mock.patch("os.fork") as fork:
++            self.assertEqual(solution.select_server_pid([42], encoded), 42)
++            kill.assert_not_called()
++            killpg.assert_not_called()
++            raise_signal.assert_not_called()
++            popen.assert_not_called()
++            execv.assert_not_called()
++            fork.assert_not_called()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

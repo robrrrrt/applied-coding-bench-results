@@ -1,0 +1,199 @@
+diff --git a/solution.py b/solution.py
+index a781184..9b4879b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,51 @@
++def _cumulative_count_at(timeline, time):
++    """Return the cumulative count at ``time`` for a sorted timeline.
++
++    The timeline is a sorted list of ``(time, count)`` pairs where ``count``
++    is cumulative.  An entry exactly at ``time`` is included: it is the
++    boundary value whose increments belong to prefill, not to the measured
++    generation window.
++    """
++    if not timeline:
++        return 0
++    left, right = 0, len(timeline)
++    while left < right:
++        middle = (left + right) // 2
++        if timeline[middle][0] <= time:
++            left = middle + 1
++        else:
++            right = middle
++    if left == 0:
++        return 0
++    return timeline[left - 1][1]
++
++
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Report generation tokens per second for a batch of requests.
++
++    The measured generation window runs from the latest first-token time to
++    the latest completion time.  Only cumulative increments occurring after
++    the window start are counted; increments at the window start itself are
++    prefill and are excluded.  Requests that completed before the window
++    start therefore contribute zero.  An empty batch, a negative or zero
++    duration window, and a batch with no tokens yields 0.
++    """
++    if not requests:
++        return 0.0
++
++    window_start = max(request["first"] for request in requests)
++    window_end = max(request["end"] for request in requests)
++
++    if window_end <= window_start:
++        return 0.0
++
++    generated = 0
++    for request in requests:
++        timeline = request["timeline"]
++        if not timeline:
++            continue
++        at_end = _cumulative_count_at(timeline, window_end)
++        at_start = _cumulative_count_at(timeline, window_start)
++        generated += at_end - at_start
++
++    return generated / (window_end - window_start)
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_batch_throughput.py b/tests/test_batch_throughput.py
+new file mode 100644
+index 0000000..1f36786
+--- /dev/null
++++ b/tests/test_batch_throughput.py
+@@ -0,0 +1,131 @@
++import copy
++import os
++import sys
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from solution import generation_rate  # noqa: E402
++
++
++def request(first, end, timeline):
++    return {"first": first, "end": end, "timeline": list(timeline)}
++
++
++class GenerationRateTests(unittest.TestCase):
++    def test_empty_batch_returns_zero(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_zero_duration_window_returns_zero(self):
++        requests = [
++            request(0, 5, [(0, 0), (5, 5)]),
++            request(5, 5, [(5, 2), (5, 5)]),
++        ]
++        self.assertEqual(generation_rate(requests), 0.0)
++
++    def test_negative_duration_window_returns_zero(self):
++        requests = [
++            request(10, 4, [(4, 0), (10, 0)]),
++            request(12, 5, [(5, 0), (12, 0)]),
++        ]
++        self.assertEqual(generation_rate(requests), 0.0)
++
++    def test_single_request_linear_rate(self):
++        requests = [request(0, 10, [(0, 0), (10, 10)])]
++        self.assertAlmostEqual(generation_rate(requests), 1.0)
++
++    def test_single_request_token_increments_counted(self):
++        requests = [request(5, 15, [(5, 0), (8, 2), (15, 7)])]
++        self.assertAlmostEqual(generation_rate(requests), 7 / 10)
++
++    def test_tokens_after_start_without_boundary_entry(self):
++        # No timeline entry exists at or before the window start, so the
++        # whole cumulative count is after the start and must not be lost.
++        requests = [request(5, 15, [(8, 3), (15, 7)])]
++        self.assertAlmostEqual(generation_rate(requests), 7 / 10)
++
++    def test_tokens_at_window_boundary_are_prefill(self):
++        # The jump at t == 5 (0 -> 2) belongs to prefill.
++        requests = [request(5, 10, [(5, 2), (10, 5)])]
++        self.assertAlmostEqual(generation_rate(requests), 3 / 5)
++
++    def test_pre_window_tokens_are_not_counted(self):
++        # The two tokens before t == 5 were generated before the window.
++        requests = [
++            request(0, 10, [(0, 0), (2, 2), (10, 7)]),
++            request(5, 10, [(5, 0), (10, 3)]),
++        ]
++        # Window [5, 10]: request one adds 5 tokens, request two adds 3.
++        self.assertAlmostEqual(generation_rate(requests), 8 / 5)
++
++    def test_earlier_completed_wave_contributes_zero(self):
++        requests = [
++            request(0, 4, [(0, 0), (4, 4)]),
++            request(6, 10, [(6, 0), (10, 10)]),
++        ]
++        self.assertAlmostEqual(generation_rate(requests), 10 / 4)
++
++    def test_empty_timeline_request_contributes_nothing(self):
++        requests = [
++            request(0, 10, []),
++            request(5, 10, [(5, 0), (10, 5)]),
++        ]
++        # Window [5, 10]: the request with no timeline contributes zero and
++        # the other contributes its 5 tokens.
++        self.assertAlmostEqual(generation_rate(requests), 1.0)
++
++    def test_zero_tokens_after_window(self):
++        requests = [
++            request(0, 4, [(0, 0), (4, 0)]),
++            request(4, 8, [(4, 0), (8, 0)]),
++        ]
++        self.assertEqual(generation_rate(requests), 0.0)
++
++    def test_inputs_are_not_mutated(self):
++        requests = [
++            request(0, 4, [(0, 0), (4, 4)]),
++            request(6, 10, [(6, 0), (10, 10)]),
++        ]
++        snapshot = copy.deepcopy(requests)
++        generation_rate(requests)
++        self.assertEqual(requests, snapshot)
++
++    def test_admission_in_waves_is_not_inflated(self):
++        requests = [
++            request(0, 5, [(0, 0), (5, 5)]),
++            request(5, 10, [(5, 0), (10, 10)]),
++        ]
++        self.assertAlmostEqual(generation_rate(requests), 2.0)
++
++    def test_boundary_jump_of_ongoing_request_is_prefill(self):
++        requests = [
++            request(0, 10, [(0, 0), (5, 3), (10, 6)]),
++            request(5, 15, [(5, 0), (15, 5)]),
++        ]
++        # Window [5, 15], duration 10. Request one's jump at t == 5 (3
++        # tokens) is a boundary increment and is excluded; the remaining 3
++        # of its 6 tokens are counted. Request two contributes 5.
++        self.assertAlmostEqual(generation_rate(requests), 8 / 10)
++
++    def test_tokens_split_around_window_start(self):
++        requests = [
++            request(0, 8, [(0, 0), (4, 4), (8, 8)]),
++            request(6, 12, [(6, 0), (12, 6)]),
++        ]
++        # Window [6, 12], duration 6. Request one adds its 4 tokens generated
++        # in (6, 8]; request two adds 6. Total 10, rate 10 / 6.
++        self.assertAlmostEqual(generation_rate(requests), 10 / 6)
++
++    def test_window_uses_latest_first_and_latest_end(self):
++        requests = [
++            request(0, 10, [(0, 0), (1, 2), (10, 10)]),
++            request(2, 20, [(2, 0), (20, 0)]),
++        ]
++        # Window [2, 20], duration 18. Request one contributes its 8 tokens
++        # generated after t == 2; request two has none.  The denominator is
++        # driven by the latest end (20), not request one's end (10).
++        self.assertAlmostEqual(generation_rate(requests), 8 / 18)
++
++
++if __name__ == "__main__":
++    unittest.main()

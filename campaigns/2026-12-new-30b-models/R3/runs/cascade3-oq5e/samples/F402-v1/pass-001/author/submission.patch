@@ -1,0 +1,227 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..df1939a 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ __pycache__/
+ *.pyc
++.demo-test-*
+diff --git a/solution.py b/solution.py
+index 16501bd..bfe6df9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,52 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    """Build the demo executable and libanswer.dylib into destination.
++
++    The executable locates libanswer.dylib through its own location
++    (``@executable_path/../lib``), so the built bundle works from any
++    working directory, after being relocated anywhere on disk.
++    """
++    root = Path(destination).resolve()
++    (root / "bin").mkdir(parents=True, exist_ok=True)
++    (root / "lib").mkdir(parents=True, exist_ok=True)
++
++    source = Path(__file__).resolve().parent
++    library = root / "lib" / "libanswer.dylib"
++    executable = root / "bin" / "demo"
++
++    # Give the library an install name that is resolved relative to the
++    # executable's own location at load time instead of a build-time path.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            "-dynamiclib",
++            str(source / "answer.c"),
++            "-install_name",
++            "@rpath/libanswer.dylib",
++            "-o",
++            str(library),
++        ],
++        check=True,
++    )
++    # Link the executable against that library and search for it inside
++    # the bundle relative to the executable.  No absolute paths are baked
++    # into the result.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            str(source / "main.c"),
++            "-L",
++            str(root / "lib"),
++            "-l",
++            "answer",
++            "-Wl,-rpath,@executable_path/../lib",
++            "-o",
++            str(executable),
++        ],
++        check=True,
++    )
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a63fb18
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,151 @@
++"""Regression tests for the relocatable demo bundle.
++
++Run from the repository root with::
++
++    python3 -m unittest discover -v
++
++(``python3 test_solution.py`` also works.)
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++import solution  # noqa: E402  (path setup must happen before import)
++
++
++class DemoBuildTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = Path(tempfile.mkdtemp(prefix=".demo-test-", dir=str(ROOT)))
++        self.addCleanup(shutil.rmtree, str(self.tmp), True)
++
++    def clean_env(self):
++        """Environment without any DYLD/DYLD-related loader variables."""
++        env = {
++            key: value
++            for key, value in os.environ.items()
++            if not key.startswith("DYLD_") and key != "LD_LIBRARY_PATH"
++        }
++        return env
++
++    def run_demo(self, demo, cwd, args=None):
++        env = self.clean_env()
++        return subprocess.run(
++            [str(demo)] if args is None else list(args),
++            cwd=str(cwd),
++            env=env,
++            capture_output=True,
++            text=True,
++        )
++
++    def test_build_creates_layout_and_runs(self):
++        destination = self.tmp / "destination"
++        solution.build(destination)
++
++        demo = destination / "bin" / "demo"
++        library = destination / "lib" / "libanswer.dylib"
++        self.assertTrue(demo.is_file(), "destination/bin/demo missing")
++        self.assertTrue(library.is_file(), "destination/lib/libanswer.dylib missing")
++
++        result = self.run_demo(demo, self.tmp)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, "42\n")
++
++    def test_build_with_relative_destination_from_other_cwd(self):
++        destination = "relative destination with spaces"
++        previous_cwd = os.getcwd()
++        try:
++            os.chdir(self.tmp)
++            solution.build(destination)
++        finally:
++            os.chdir(previous_cwd)
++
++        demo = self.tmp / destination / "bin" / "demo"
++        result = self.run_demo(demo, self.tmp)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, "42\n")
++
++    def test_relocation_removes_original_and_keeps_working(self):
++        origin = self.tmp / "origin dir with spaces"
++        solution.build(origin / "build destination")
++
++        relocated = self.tmp / "relocated dir with spaces"
++        relocated.mkdir()
++        shutil.move(str(origin), str(relocated / "relocated original"))
++        self.assertFalse(origin.exists(), "original directory still exists")
++
++        demo = relocated / "relocated original" / "build destination" / "bin" / "demo"
++        self.assertTrue(demo.is_file())
++
++        # Invoke from the bundle, from inside bin(), and from unrelated
++        # directories (including one whose path contains spaces).
++        (self.tmp / "cwd with spaces").mkdir()
++        for cwd in (
++            relocated,
++            relocated / "relocated original" / "build destination",
++            relocated / "relocated original" / "build destination" / "bin",
++            self.tmp,
++            self.tmp / "cwd with spaces",
++        ):
++            result = self.run_demo(demo, cwd)
++            self.assertEqual(result.returncode, 0, (cwd, result.stderr))
++            self.assertEqual(result.stdout, "42\n", (cwd, result.stdout))
++
++        # Also run it by name from inside its own directory.
++        exe_dir = relocated / "relocated original" / "build destination" / "bin"
++        result = self.run_demo(demo, exe_dir, args=("./demo",))
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, "42\n")
++
++    def test_build_is_repeatable(self):
++        destination = self.tmp / "rebuild dest"
++        solution.build(destination)
++        solution.build(destination)
++        result = self.run_demo(destination / "bin" / "demo", self.tmp)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, "42\n")
++
++    def test_library_lookup_is_relative_to_the_bundle(self):
++        destination = self.tmp / "lookup dest"
++        solution.build(destination)
++        demo = destination / "bin" / "demo"
++        library = destination / "lib" / "libanswer.dylib"
++
++        # No build-time absolute path of the bundle is embedded in the
++        # artifacts.
++        for artifact in (demo, library):
++            data = artifact.read_bytes()
++            self.assertNotIn(str(destination).encode(), data)
++            self.assertNotIn(str(destination.parent).encode(), data)
++
++        # The executable needs libanswer.dylib via @rpath and an rpath
++        # that points inside the bundle relative to the executable.
++        otool = subprocess.run(
++            ["xcrun", "otool", "-L", str(demo)],
++            capture_output=True,
++            text=True,
++            env=self.clean_env(),
++            check=True,
++        ).stdout
++        self.assertIn("@rpath/libanswer.dylib", otool)
++
++        load_commands = subprocess.run(
++            ["xcrun", "otool", "-l", str(demo)],
++            capture_output=True,
++            text=True,
++            env=self.clean_env(),
++            check=True,
++        ).stdout
++        self.assertIn("@executable_path/../lib", load_commands)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,241 @@
+diff --git a/solution.py b/solution.py
+index cc8e9da..ccfd53b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,66 @@
++"""Path helpers for resolving configured draft models.
++
++A draft model is normally configured as ``~/models/draft`` relative to the
++user's working home.  Only the user-relative forms ``~`` and ``~/...`` are
++expanded; remote repository IDs (``org/model``), absolute paths, relative
++paths and ``None`` are handed back untouched.  The supplied *home* is the
++single source of truth for expansion, so the process user's real home
++directory is never consulted.
++"""
++
+ import json
++import os
+ from pathlib import Path
+-def configured_path(value, home): return value
++
++
++def _home_text(home):
++    """Return *home* as text without touching ``HOME`` or ``expanduser``."""
++    if isinstance(home, os.PathLike):
++        return os.fspath(home)
++    return str(home)
++
++
++def configured_path(value, home):
++    """Expand a model path only when it is user-relative.
++
++    ``~`` becomes *home*; ``~/...`` becomes *home* joined with the remainder.
++    Remote IDs such as ``org/model``, absolute paths, other relative paths and
++    ``None`` are returned unchanged.
++    """
++    if value is None:
++        return None
++    if not isinstance(value, str):
++        return value
++    if value == "~":
++        return _home_text(home)
++    if not value.startswith("~"):
++        return value
++    if not value.startswith("~/"):
++        # e.g. ``~user/model``: not one of the supported user-relative forms.
++        return value
++    rest = value[2:].lstrip("/")
++    if not rest:
++        return _home_text(home)
++    return os.path.join(_home_text(home), rest)
++
++
+ def find_draft(candidates, home):
++    """Find the first candidate directory carrying a draft marker config.
++
++    Each candidate is treated as a local directory; ``config.json`` inside it
++    is read when present and valid.  A config counts when it is a JSON object
++    whose ``draft`` value is exactly ``true``; missing, unreadable, malformed
++    or otherwise invalid config files are skipped.  The matching candidate is
++    returned as the expanded path string, or ``None`` when nothing matches.
++    """
+     for candidate in candidates:
+-        p=Path(candidate)
++        if isinstance(candidate, os.PathLike):
++            candidate = os.fspath(candidate)
++        path = configured_path(candidate, home)
+         try:
+-            if json.loads((p/'config.json').read_text()).get('draft') is True: return str(p)
+-        except (OSError,ValueError): pass
++            data = json.loads((Path(path) / "config.json").read_text(encoding="utf-8"))
++        except (OSError, ValueError, TypeError):
++            continue
++        if isinstance(data, dict) and data.get("draft") is True:
++            return str(path)
+     return None
+diff --git a/test_solution.py b/test_solution.py
+index 9e3963e..eac5f66 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,158 @@
++import json
++import os
++import tempfile
+ import unittest
++from pathlib import Path
++from unittest import mock
++
+ import solution
+ 
+-class Smoke(unittest.TestCase):
+-    def test_existing_behavior(self):
+-        self.assertEqual(solution.configured_path('org/model', '/tmp/home'), 'org/model')
++
++def _scratch():
++    """Return a temporary directory that lives inside the working tree."""
++    return tempfile.TemporaryDirectory(dir=str(Path(__file__).resolve().parent))
++
++
++class ConfiguredPathTests(unittest.TestCase):
++    HOME = "/custom/home"
++
++    def test_none_is_unchanged(self):
++        self.assertIsNone(solution.configured_path(None, self.HOME))
++
++    def test_remote_id_is_unchanged(self):
++        self.assertEqual(solution.configured_path("org/model", self.HOME), "org/model")
++
++    def test_absolute_path_is_unchanged(self):
++        self.assertEqual(
++            solution.configured_path("/opt/models/draft", self.HOME),
++            "/opt/models/draft",
++        )
++
++    def test_relative_path_is_unchanged(self):
++        self.assertEqual(solution.configured_path("models/draft", self.HOME), "models/draft")
++
++    def test_bare_tilde_is_the_supplied_home(self):
++        self.assertEqual(solution.configured_path("~", self.HOME), self.HOME)
++
++    def test_tilde_path_is_expanded_against_supplied_home(self):
++        self.assertEqual(
++            solution.configured_path("~/models/draft", self.HOME),
++            os.path.join(self.HOME, "models", "draft"),
++        )
++
++    def test_tilde_slash_is_the_supplied_home(self):
++        self.assertEqual(solution.configured_path("~/", self.HOME), self.HOME)
++
++    def test_other_tilde_forms_are_unchanged(self):
++        for value in ("~user/model", "~foo", "~user"):
++            self.assertEqual(solution.configured_path(value, self.HOME), value)
++
++    def test_expansion_uses_supplied_home_not_process_home(self):
++        with mock.patch.dict(os.environ, {"HOME": "/process/user/home"}, clear=False):
++            self.assertEqual(
++                solution.configured_path("~/models/draft", "/supplied/home"),
++                "/supplied/home/models/draft",
++            )
++            self.assertEqual(solution.configured_path("~", "/supplied/home"), "/supplied/home")
++
++    def test_trailing_slash_in_home(self):
++        self.assertEqual(
++            solution.configured_path("~/model", self.HOME + "/"),
++            os.path.join(self.HOME, "model"),
++        )
++
++
++class FindDraftTests(unittest.TestCase):
++    def _write_config(self, directory, payload):
++        path = Path(directory, "config.json")
++        path.write_text(payload, encoding="utf-8")
++        return path
++
++    def test_first_matching_candidate_is_returned(self):
++        with _scratch() as tmp:
++            first = Path(tmp, "first")
++            second = Path(tmp, "second")
++            first.mkdir()
++            second.mkdir()
++            self._write_config(first, json.dumps({"draft": True}))
++            self._write_config(second, json.dumps({"draft": True, "note": "second"}))
++            self.assertEqual(
++                solution.find_draft([str(second), str(first)], tmp),
++                str(second),
++            )
++
++    def test_missing_invalid_and_non_draft_configs_are_skipped(self):
++        with _scratch() as tmp:
++            names = [
++                "no-config",                 # config.json does not exist
++                "malformed",                 # not valid JSON
++                "draft-false",               # false is not true
++                "draft-text",                # string is not true
++                "draft-number",              # 1 is not true
++                "draft-not-object",          # top level JSON is not an object
++                "not-a-directory",           # candidate is not a directory
++            ]
++            for name in names:
++                directory = Path(tmp, name)
++                if name == "not-a-directory":
++                    directory.write_text("not a directory", encoding="utf-8")
++                    continue
++                directory.mkdir()
++                payloads = {
++                    "malformed": "{not json",
++                    "draft-false": '{"draft": false}',
++                    "draft-text": '{"draft": "true"}',
++                    "draft-number": '{"draft": 1}',
++                    "draft-not-object": "[1, 2]",
++                }
++                if name in payloads:
++                    self._write_config(directory, payloads[name])
++            candidates = []
++            for name in names:
++                path = Path(tmp, name)
++                if name == "not-a-directory":
++                    candidates.append(path)
++                else:
++                    candidates.append(str(path))
++            self.assertIsNone(solution.find_draft(candidates, tmp))
++
++    def test_empty_candidate_list_returns_none(self):
++        with _scratch() as tmp:
++            self.assertIsNone(solution.find_draft([], tmp))
++
++    def test_none_and_nonexistent_candidates_are_skipped(self):
++        with _scratch() as tmp:
++            self.assertIsNone(solution.find_draft([None, os.path.join(tmp, "absent")], tmp))
++
++    def test_absolute_candidate_unchanged_and_expanded_returned(self):
++        with _scratch() as tmp:
++            project = Path(tmp, "project")
++            project.mkdir()
++            self._write_config(project, json.dumps({"draft": True}))
++            self.assertEqual(solution.find_draft([str(project)], "/some/home"), str(project))
++
++    def test_tilde_candidate_expands_against_supplied_home(self):
++        with _scratch() as home_dir:
++            project = Path(home_dir, "projects", "example")
++            project.mkdir(parents=True)
++            self._write_config(project, json.dumps({"draft": True}))
++            with mock.patch.dict(os.environ, {"HOME": "/process/user/home"}, clear=False):
++                self.assertEqual(
++                    solution.find_draft(["~/projects/example"], home_dir),
++                    str(project),
++                )
++                self.assertEqual(
++                    solution.find_draft(["~/projects/example"], home_dir),
++                    os.path.join(home_dir, "projects", "example"),
++                )
++
++    def test_unreadable_and_invalid_config_files_are_skipped(self):
++        with _scratch() as tmp:
++            config = Path(tmp, "broken-bom")
++            config.mkdir()
++            (config / "config.json").write_bytes(b"\xff\xfe\x00")
++            self.assertIsNone(solution.find_draft([str(config), str(Path(tmp, "absent"))], tmp))
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

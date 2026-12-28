@@ -1,0 +1,219 @@
+diff --git a/solution.py b/solution.py
+index 7dd83c8..92739d5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,52 @@
++"""Rename tracking from inotify-style move events.
++
++``RenameIndex`` maintains a mapping of path -> file identity (the visible
++``files`` attribute).  It ingests ``(kind, cookie, path, identity)`` tuples via
++:meth:`RenameIndex.feed` and forgets unmatched departures via
++:meth:`RenameIndex.flush`.
++
++Semantics:
++
++* ``kind == 'from'`` removes ``path`` from ``files`` immediately and retains
++  the identity associated with that path, keyed by ``cookie``.  A tracked path
++  keeps the identity already stored in ``files``; an untracked path retains the
++  identity the event itself reports.
++* ``kind == 'to'`` with a cookie that has a retained departure is a match: the
++  retained identity is placed at the destination ``path``.  Otherwise the
++  ``to`` event is an incoming file and its ``identity`` is used.
++* Matching is done by cookie, never by event adjacency, so cookies may interleave
++  and a departure and its match may arrive in different ``feed`` calls.
++* ``flush`` discards retained departures that were never matched.  The paths
++  already removed stay removed.
++"""
++
++
++_UNSET = object()
++
++
+ class RenameIndex:
+-    def __init__(self,initial):self.files=dict(initial);self.pending=None
+-    def feed(self,events):
+-        for kind,cookie,path,identity in events:
+-            if kind=='from':self.pending=self.files.pop(path,None)
++    def __init__(self, initial):
++        self.files = dict(initial)
++        self.pending = {}
++
++    def feed(self, events):
++        for kind, cookie, path, identity in events:
++            if kind == 'from':
++                old = self.files.pop(path, _UNSET)
++                if old is not _UNSET:
++                    # A tracked path keeps the identity it already had.
++                    if old is not None:
++                        self.pending[cookie] = old
++                elif identity is not None:
++                    # The path was not indexed: retain the identity the from
++                    # event reports, still keyed by cookie.
++                    self.pending[cookie] = identity
+             else:
+-                self.files[path]=self.pending if self.pending is not None else identity
+-                self.pending=None
+-    def flush(self):self.pending=None
++                old = self.pending.pop(cookie, None)
++                if old is not None:
++                    self.files[path] = old
++                else:
++                    self.files[path] = identity
++
++    def flush(self):
++        self.pending.clear()
+\ No newline at end of file
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_rename_index.py b/tests/test_rename_index.py
+new file mode 100644
+index 0000000..875871d
+--- /dev/null
++++ b/tests/test_rename_index.py
+@@ -0,0 +1,144 @@
++import unittest
++
++from solution import RenameIndex
++
++
++class RenameIndexTests(unittest.TestCase):
++    def test_initial_mapping_is_copied(self):
++        initial = {"/a": "one"}
++        index = RenameIndex(initial)
++        self.assertEqual(index.files, {"/a": "one"})
++        self.assertIsNot(index.files, initial)
++
++        index.files["/b"] = "two"
++        self.assertEqual(initial, {"/a": "one"})
++
++    def test_initial_mapping_is_not_mutated_by_feed(self):
++        initial = {"/a": "one"}
++        index = RenameIndex(initial)
++        events = [("from", 1, "/a", "one"), ("to", 1, "/b", "one")]
++        index.feed(events)
++
++        self.assertEqual(initial, {"/a": "one"})
++        self.assertEqual(events, [("from", 1, "/a", "one"), ("to", 1, "/b", "one")])
++        self.assertEqual(index.files, {"/b": "one"})
++
++    def test_from_removes_path_immediately(self):
++        index = RenameIndex({"/a": "one"})
++        index.feed([("from", 1, "/a", "one")])
++        self.assertEqual(index.files, {})
++
++    def test_matching_to_moves_retained_identity(self):
++        index = RenameIndex({"/a": "one"})
++        index.feed(
++            [
++                ("from", 1, "/a", "from-event"),
++                ("to", 1, "/b", "supplied-identity"),
++            ]
++        )
++        self.assertEqual(index.files, {"/b": "one"})
++
++    def test_pair_can_span_feed_calls(self):
++        index = RenameIndex({"/a": "one"})
++        index.feed([("from", 7, "/a", "one")])
++        self.assertEqual(index.files, {})
++
++        index.feed([("to", 7, "/b", "supplied-identity")])
++        self.assertEqual(index.files, {"/b": "one"})
++
++    def test_events_from_different_cookies_interleave(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed(
++            [
++                ("from", 1, "/a", "id-a"),
++                ("from", 2, "/b", "id-b"),
++            ]
++        )
++        self.assertEqual(index.files, {})
++
++        index.feed(
++            [
++                ("to", 2, "/B", "id-b"),
++                ("to", 1, "/A", "id-a"),
++            ]
++        )
++        self.assertEqual(index.files, {"/B": "id-b", "/A": "id-a"})
++
++    def test_match_is_by_cookie_not_adjacency(self):
++        index = RenameIndex({"/a": "A", "/b": "B"})
++        index.feed(
++            [
++                ("from", 1, "/a", "A"),
++                ("from", 2, "/b", "B"),
++            ]
++        )
++        # A cookie-1 match arrives adjacent to a cookie-2 match; neither may be
++        # paired with the other cookie's departure.
++        index.feed(
++            [
++                ("to", 2, "/B", "B"),
++                ("to", 1, "/A2", "A"),
++            ]
++        )
++        self.assertEqual(index.files, {"/B": "B", "/A2": "A"})
++
++    def test_to_without_departure_is_an_incoming_file(self):
++        index = RenameIndex({})
++        index.feed([("to", 3, "/new", "fresh")])
++        self.assertEqual(index.files, {"/new": "fresh"})
++
++    def test_from_retains_reported_identity_for_unknown_path(self):
++        index = RenameIndex({})
++        index.feed([("from", 1, "/a", "old")])
++        index.feed([("to", 1, "/b", "new")])
++        self.assertEqual(index.files, {"/b": "old"})
++
++    def test_unmatched_to_overwrites_existing_path(self):
++        index = RenameIndex({"/b": "old"})
++        index.feed([("to", 1, "/b", "new")])
++        self.assertEqual(index.files, {"/b": "new"})
++
++    def test_flush_forgets_unmatched_departures(self):
++        index = RenameIndex({"/a": "one"})
++        index.feed([("from", 4, "/a", "one")])
++        index.flush()
++        self.assertEqual(index.files, {})
++
++        # The departure is gone, so this to event is an incoming file and uses
++        # the identity supplied by the event.
++        index.feed([("to", 4, "/b", "supplied")])
++        self.assertEqual(index.files, {"/b": "supplied"})
++
++    def test_flush_keeps_removals_for_all_cookies(self):
++        index = RenameIndex({"/a": "A", "/b": "B"})
++        index.feed(
++            [
++                ("from", 1, "/a", "A"),
++                ("from", 2, "/b", "B"),
++            ]
++        )
++        index.flush()
++        self.assertEqual(index.files, {})
++
++        index.feed([("to", 1, "/A2", "A")])
++        index.feed([("to", 2, "/B2", "B")])
++        self.assertEqual(index.files, {"/A2": "A", "/B2": "B"})
++
++    def test_match_does_not_survive_flush_for_next_to(self):
++        index = RenameIndex({"/a": "A"})
++        index.feed([("from", 5, "/a", "A")])
++        index.flush()
++        index.feed([("to", 5, "/b", "B")])
++        self.assertEqual(index.files, {"/b": "B"})
++
++    def test_pending_can_be_rebuilt_after_flush(self):
++        index = RenameIndex({"/a": "A", "/b": "B"})
++        index.feed([("from", 1, "/a", "A")])
++        index.flush()
++        index.feed([("from", 1, "/b", "B")])
++        index.feed([("to", 1, "/B", "B")])
++        self.assertEqual(index.files, {"/B": "B"})
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

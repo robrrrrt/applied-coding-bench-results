@@ -1,0 +1,239 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..6c5519a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,20 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    """Refine ``text`` with the tokenizer produced by ``factory``.
++
++    ``factory(model, trust_remote_code=...)`` is the single tokenizer-loading
++    boundary: it is called exactly once, with the caller's ``trust_remote_code``
++    value forwarded unchanged whether refinement is ordinary or streaming.
++
++    The text is encoded with the tokenizer's ``encode`` and normalized with its
++    ``decode``.  Ordinary calls return that normalized text; streaming calls
++    return an iterator over the same normalized text (its concatenated strings
++    equal the normalized text).  A tokenizer may map a token to several Unicode
++    characters, so decoding is done on the whole token sequence rather than by
++    character position.
++    """
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++    if stream:
++        return iter(normalized)
++    return normalized
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_refine.py b/tests/test_refine.py
+new file mode 100644
+index 0000000..54af3bf
+--- /dev/null
++++ b/tests/test_refine.py
+@@ -0,0 +1,199 @@
++"""Regression tests for tokenizer settings in streamed refinement.
++
++The injected ``factory`` is the tokenizer-loading boundary.  These tests pin
++down that it is called exactly once per ``refine`` invocation and that the
++caller's explicit ``trust_remote_code`` value is forwarded unchanged in both
++ordinary and streaming mode.  They also pin down that encoding/decoding uses
++the tokenizer once and that streaming output concatenates to the same
++normalized text as ordinary output -- including tokenizations where one token
++decodes to several Unicode characters.
++"""
++
++import inspect
++import os
++import sys
++import unittest
++from collections.abc import Iterator
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from solution import refine  # noqa: E402
++
++
++class FakeTokenizer:
++    """Tokenizer with recorded encode/decode calls.
++
++    ``char_to_id`` turns each input character into one token id.  ``id_to_text``
++    maps token ids to arbitrary strings, so a single token may expand into
++    several Unicode characters (including combining marks and variation
++    selectors).
++    """
++
++    def __init__(self, char_to_id, id_to_text):
++        self.char_to_id = char_to_id
++        self.id_to_text = id_to_text
++        self.encode_calls = []
++        self.decode_calls = []
++
++    def encode(self, text):
++        self.encode_calls.append(text)
++        return [self.char_to_id[ch] for ch in text]
++
++    def decode(self, tokens):
++        self.decode_calls.append(tokens)
++        return "".join(self.id_to_text[token] for token in tokens)
++
++
++class RecordingFactory:
++    """Factory that records every load and returns one injected tokenizer."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, *args, **kwargs):
++        self.calls.append((args, kwargs))
++        return self.tokenizer
++
++
++def _basic_fixture():
++    char_to_id = {"a": 0, "b": 1, "c": 2}
++    id_to_text = {0: "Alpha", 1: "βeta", 2: "χ"}
++    tokenizer = FakeTokenizer(char_to_id, id_to_text)
++    return tokenizer, RecordingFactory(tokenizer)
++
++
++class RefineTokenizerSettingsTests(unittest.TestCase):
++    def test_public_signature_kept(self):
++        params = inspect.signature(refine).parameters
++        self.assertEqual(
++            list(params),
++            ["model", "text", "trust_remote_code", "factory", "stream"],
++        )
++        self.assertIs(params["stream"].default, False)
++
++    def test_ordinary_returns_normalized_text_and_forwards_true(self):
++        tokenizer, factory = _basic_fixture()
++
++        result = refine("MODEL", "abc", True, factory)
++
++        self.assertEqual(result, "Alphaβetaχ")
++        self.assertIsInstance(result, str)
++        self.assertEqual(factory.calls, [(("MODEL",), {"trust_remote_code": True})])
++        self.assertEqual(len(factory.calls), 1)
++        self.assertEqual(tokenizer.encode_calls, ["abc"])
++        self.assertEqual([list(tokens) for tokens in tokenizer.decode_calls], [[0, 1, 2]])
++
++    def test_ordinary_defaults_to_streaming_false(self):
++        _, factory = _basic_fixture()
++
++        result = refine("MODEL", "abc", False, factory)
++
++        self.assertEqual(result, "Alphaβetaχ")
++        self.assertEqual(factory.calls, [(("MODEL",), {"trust_remote_code": False})])
++
++    def test_streaming_forwards_true_and_joins_to_normalized_text(self):
++        tokenizer, factory = _basic_fixture()
++
++        iterator = refine("MODEL", "abc", True, factory, stream=True)
++
++        self.assertIsInstance(iterator, Iterator)
++        self.assertNotIsInstance(iterator, (str, bytes))
++        self.assertEqual("".join(iterator), "Alphaβetaχ")
++        self.assertEqual(factory.calls, [(("MODEL",), {"trust_remote_code": True})])
++        self.assertEqual(len(factory.calls), 1)
++        self.assertEqual(tokenizer.encode_calls, ["abc"])
++        self.assertEqual([list(tokens) for tokens in tokenizer.decode_calls], [[0, 1, 2]])
++
++    def test_streaming_forwards_false(self):
++        tokenizer, factory = _basic_fixture()
++
++        iterator = refine("MODEL", "abc", False, factory, stream=True)
++
++        self.assertEqual("".join(iterator), "Alphaβetaχ")
++        self.assertEqual(factory.calls, [(("MODEL",), {"trust_remote_code": False})])
++        self.assertEqual(tokenizer.encode_calls, ["abc"])
++
++    def test_streaming_does_not_load_again_when_iterated(self):
++        tokenizer, factory = _basic_fixture()
++
++        iterator = refine("MODEL", "abc", True, factory, stream=True)
++        self.assertEqual(len(factory.calls), 1)
++        "".join(iterator)
++        self.assertEqual(len(factory.calls), 1)
++
++    def test_empty_text(self):
++        tokenizer = FakeTokenizer({}, {})
++        factory = RecordingFactory(tokenizer)
++
++        self.assertEqual(refine("MODEL", "", True, factory), "")
++
++        iterator = refine("MODEL", "", False, factory, stream=True)
++        self.assertIsInstance(iterator, Iterator)
++        self.assertEqual("".join(iterator), "")
++        self.assertEqual(tokenizer.encode_calls, ["", ""])
++        self.assertEqual(tokenizer.decode_calls, [[], []])
++        self.assertEqual(len(factory.calls), 2)
++
++    def test_one_token_maps_to_several_unicode_characters(self):
++        # The token is the single character 'é'; its decoding is two code
++        # points (e + combining acute), and streaming must preserve both.
++        char_to_id = {"é": 7}
++        id_to_text = {7: "é"}
++        tokenizer = FakeTokenizer(char_to_id, id_to_text)
++        factory = RecordingFactory(tokenizer)
++
++        ordinary = refine("MODEL", "é", True, factory)
++        self.assertEqual(ordinary, "é")
++
++        iterator = refine("MODEL", "é", True, factory, stream=True)
++        self.assertEqual("".join(iterator), ordinary)
++        self.assertEqual(factory.calls, [
++            (("MODEL",), {"trust_remote_code": True}),
++            (("MODEL",), {"trust_remote_code": True}),
++        ])
++
++    def test_emoji_token_expands_to_emoji_and_variation_selector(self):
++        char_to_id = {"😀": 8}
++        id_to_text = {8: "😀️"}
++        tokenizer = FakeTokenizer(char_to_id, id_to_text)
++        factory = RecordingFactory(tokenizer)
++
++        ordinary = refine("MODEL", "😀", True, factory)
++        self.assertEqual(ordinary, "😀️")
++
++        iterator = refine("MODEL", "😀", True, factory, stream=True)
++        self.assertEqual("".join(iterator), ordinary)
++        self.assertEqual(len(factory.calls), 2)
++        self.assertTrue(all(call[1] == {"trust_remote_code": True} for call in factory.calls))
++
++    def test_trust_remote_code_value_is_not_coerced(self):
++        tokenizer = FakeTokenizer({}, {})
++        factory = RecordingFactory(tokenizer)
++
++        for value in (True, False):
++            refine("MODEL", "", value, factory, stream=True)
++            self.assertIs(
++                factory.calls[-1][1]["trust_remote_code"],
++                value,
++                "refine() must forward the caller's value unchanged",
++            )
++
++    def test_factory_is_the_only_loader(self):
++        tokenizer = FakeTokenizer({}, {})
++        factory = RecordingFactory(tokenizer)
++
++        refine("MODEL", "", True, factory)
++        self.assertEqual(factory.calls, [(("MODEL",), {"trust_remote_code": True})])
++
++    def test_iterator_yields_strings(self):
++        _, factory = _basic_fixture()
++        iterator = refine("MODEL", "abc", True, factory, stream=True)
++        items = list(iterator)
++        self.assertTrue(items)
++        self.assertTrue(all(isinstance(item, str) for item in items))
++        self.assertEqual("".join(items), "Alphaβetaχ")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

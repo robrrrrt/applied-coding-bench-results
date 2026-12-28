@@ -1,0 +1,252 @@
+diff --git a/accounting.py b/accounting.py
+index 8094466..8967fa7 100644
+--- a/accounting.py
++++ b/accounting.py
+@@ -13,16 +13,26 @@ class Accounting:
+     def observe_death(self, body):
+         if self.closing:
+             return
+-        for pair, owned_body in self.bodies.items():
++        # Every pair's observer receives the notification first, before any
++        # replacement eligibility is filtered.
++        for pair in self.bodies:
+             self.observed[pair].append(body)
+-            if body != owned_body or body in self.pending:
+-                continue
+-            self.pending.add(body)
+-            self.total_deaths += 1
++        # Only a body that is currently owned and is not already pending
++        # replacement increases the lifetime total.  Duplicate and unrelated
++        # notifications have already been delivered to the observers above.
++        if body not in self.bodies.values():
++            return
++        if body in self.pending:
++            return
++        self.pending.add(body)
++        self.total_deaths += 1
+ 
+     def replace(self, pair, body):
+         self.pending.discard(self.bodies[pair])
+         self.bodies[pair] = body
+ 
+     def report(self):
+-        return {"total": self.total_deaths, "window": self.total_deaths}
++        return {
++            "total": self.total_deaths,
++            "window": self.total_deaths - self.window_start,
++        }
+diff --git a/findings.json b/findings.json
+new file mode 100644
+index 0000000..a102666
+--- /dev/null
++++ b/findings.json
+@@ -0,0 +1,10 @@
++{
++  "A": {
++    "verdict": "confirmed",
++    "evidence": "In accounting.py, Accounting.report() returns {'total': self.total_deaths, 'window': self.total_deaths} and Accounting.begin_window() sets self.window_start = self.total_deaths but report() never uses window_start. Consequence: after begin_window() the reported window count still contains every death counted before it (e.g. 5 deaths, begin_window(), 2 more deaths -> report['window'] == 7 rather than 2), so pre-window deaths are included in the window count; the correct window is total_deaths - window_start."
++  },
++  "B": {
++    "verdict": "refuted",
++    "evidence": "In accounting.py, Accounting.observe_death() appends body to self.observed[pair] for every pair before evaluating 'body in self.pending', so duplicate notifications for an already pending body are delivered to the owning pair's observer list (observed[pair] grows) while total_deaths is unchanged; observe_death does not drop duplicates before observers see them. Correct behavior is that duplicates reach observers but cannot increase total_deaths."
++  }
++}
+\ No newline at end of file
+diff --git a/test_accounting.py b/test_accounting.py
+index d077dd8..fb439e3 100644
+--- a/test_accounting.py
++++ b/test_accounting.py
+@@ -1,6 +1,192 @@
+ import unittest
++
+ from accounting import Accounting
+ 
++
+ class Smoke(unittest.TestCase):
+     def test_smoke(self):
+-        a=Accounting({"p":"b"}); a.observe_death("b"); self.assertEqual(a.report()["total"],1)
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        self.assertEqual(a.report()["total"], 1)
++
++
++class WindowAccountingTests(unittest.TestCase):
++    def test_window_starts_at_zero_before_any_begin_window(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        self.assertEqual(a.report(), {"total": 1, "window": 1})
++
++    def test_begin_window_starts_new_window_at_current_total(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        self.assertEqual(a.report(), {"total": 1, "window": 1})
++        a.begin_window()
++        self.assertEqual(a.report(), {"total": 1, "window": 0})
++        a.replace("p", "b2")
++        a.observe_death("b2")
++        self.assertEqual(a.report(), {"total": 2, "window": 1})
++
++    def test_deaths_before_begin_window_are_not_in_window_count(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        a.begin_window()
++        a.observe_death("b1")  # duplicate of an already-counted body
++        a.replace("p", "b2")
++        a.observe_death("b2")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.report(), {"total": 2, "window": 1})
++
++    def test_second_begin_window_rebaselines_the_window(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        a.begin_window()
++        a.replace("p", "b2")
++        a.observe_death("b2")
++        a.begin_window()
++        self.assertEqual(a.report(), {"total": 2, "window": 0})
++        a.replace("p", "b3")
++        a.observe_death("b3")
++        self.assertEqual(a.report(), {"total": 3, "window": 1})
++
++    def test_report_is_read_only(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        a.begin_window()
++        self.assertEqual(a.window_start, 1)
++        first = a.report()
++        second = a.report()
++        self.assertEqual(first, second)
++        self.assertEqual(a.report(), {"total": 1, "window": 0})
++        self.assertEqual(a.window_start, 1)
++        self.assertEqual(a.total_deaths, 1)
++        self.assertEqual(a.observed["p"], ["b1"])
++        self.assertEqual(a.pending, {"b1"})
++
++    def test_report_window_does_not_accumulate_earlier_windows(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        a.begin_window()
++        a.replace("p", "b2")
++        a.observe_death("b2")
++        a.begin_window()
++        a.replace("p", "b3")
++        a.observe_death("b3")
++        self.assertEqual(a.report(), {"total": 3, "window": 1})
++
++
++class ObserverAccountingTests(unittest.TestCase):
++    def test_every_pair_observer_receives_the_notification(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.observe_death("b1")
++        self.assertEqual(a.observed["p"], ["b1"])
++        self.assertEqual(a.observed["q"], ["b1"])
++        self.assertEqual(a.total_deaths, 1)
++
++    def test_duplicate_notification_reaches_observers_but_not_total(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("b")
++        self.assertEqual(a.total_deaths, 1)
++        a.observe_death("b")
++        self.assertEqual(a.total_deaths, 1)
++        self.assertEqual(a.observed["p"], ["b", "b"])
++
++    def test_unrelated_notification_reaches_observers_but_not_total(self):
++        a = Accounting({"p": "b"})
++        a.observe_death("stranger")
++        self.assertEqual(a.total_deaths, 0)
++        self.assertEqual(a.observed["p"], ["stranger"])
++
++    def test_pending_body_notification_reaches_observers(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.observe_death("b1")
++        self.assertEqual(a.pending, {"b1"})
++        a.observe_death("b1")
++        self.assertEqual(a.total_deaths, 1)
++        self.assertEqual(a.observed["p"], ["b1", "b1"])
++        self.assertEqual(a.observed["q"], ["b1", "b1"])
++
++    def test_only_owned_body_increases_total_once(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.observe_death("b1")
++        self.assertEqual(a.total_deaths, 1)
++        a.observe_death("b2")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.pending, {"b1", "b2"})
++        a.observe_death("b1")
++        self.assertEqual(a.total_deaths, 2)
++
++    def test_observers_see_notification_before_filtering(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        self.assertEqual(a.observed["p"], ["b1"])
++        # The body is no longer owned by its pair after replacement, yet the
++        # notification is still delivered to every observer.
++        a.replace("p", "b2")
++        a.observe_death("b1")
++        self.assertEqual(a.observed["p"], ["b1", "b1"])
++        self.assertEqual(a.total_deaths, 1)
++
++
++class ClosingAccountingTests(unittest.TestCase):
++    def test_closing_ignores_notifications_entirely(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        observed = list(a.observed["p"])
++        total = a.total_deaths
++        a.closing = True
++        a.observe_death("b1")
++        a.observe_death("unrelated")
++        self.assertEqual(a.observed["p"], observed)
++        self.assertEqual(a.total_deaths, total)
++        self.assertEqual(a.pending, {"b1"})
++        a.closing = False
++        a.replace("p", "b2")
++        a.observe_death("b2")
++        self.assertEqual(a.total_deaths, 2)
++
++
++class ReplaceAccountingTests(unittest.TestCase):
++    def test_replace_clears_old_pending_body_and_installs_new_body(self):
++        a = Accounting({"p": "b1"})
++        a.observe_death("b1")
++        self.assertEqual(a.pending, {"b1"})
++        self.assertEqual(a.total_deaths, 1)
++        a.replace("p", "b2")
++        self.assertEqual(a.bodies, {"p": "b2"})
++        self.assertEqual(a.pending, set())
++        self.assertEqual(a.total_deaths, 1)
++        a.observe_death("b2")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.pending, {"b2"})
++
++    def test_replace_installs_body_for_its_pair(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.replace("p", "new_p")
++        self.assertEqual(a.bodies["p"], "new_p")
++        self.assertEqual(a.bodies["q"], "b2")
++        self.assertEqual(a.total_deaths, 0)
++
++    def test_replace_only_clears_that_pair_old_pending_body(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.observe_death("b1")
++        a.observe_death("b2")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.pending, {"b1", "b2"})
++        a.replace("p", "b3")
++        self.assertEqual(a.total_deaths, 2)
++        self.assertEqual(a.pending, {"b2"})
++        self.assertEqual(a.bodies, {"p": "b3", "q": "b2"})
++
++    def test_old_body_notification_after_replace_is_unrelated(self):
++        a = Accounting({"p": "b1", "q": "b2"})
++        a.observe_death("b1")
++        self.assertEqual(a.total_deaths, 1)
++        a.replace("p", "b3")
++        a.observe_death("b1")
++        self.assertEqual(a.total_deaths, 1)
++        self.assertEqual(a.observed["p"], ["b1", "b1"])
++        self.assertEqual(a.observed["q"], ["b1", "b1"])
++
++
++if __name__ == "__main__":
++    unittest.main()

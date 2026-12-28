@@ -1,0 +1,318 @@
+diff --git a/reader_test.go b/reader_test.go
+new file mode 100644
+index 0000000..74f688c
+--- /dev/null
++++ b/reader_test.go
+@@ -0,0 +1,269 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++)
++
++// regErrFixture is returned by readers that fail mid-stream.  It must be
++// surfaced unchanged, together with whatever data was already delivered.
++var regErrFixture = errors.New("fixture read failure")
++
++// regFinalBytesEOFReader returns all of its data and io.EOF from the very
++// first Read, mimicking readers that deliver the final chunk together
++// with EOF.  This is the case that used to lose the last bytes.
++type regFinalBytesEOFReader struct {
++	data []byte
++}
++
++func (r *regFinalBytesEOFReader) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data)
++	r.data = r.data[n:]
++	return n, io.EOF
++}
++
++// regErrorWithDataReader returns data and a non-EOF error from the first
++// Read, in any of several shapes.
++type regErrorWithDataReader struct {
++	data   []byte
++	before int // how many successful nil-error reads happen first
++	err    error
++}
++
++func (r *regErrorWithDataReader) Read(p []byte) (int, error) {
++	if r.before > 0 {
++		r.before--
++		return 0, nil
++	}
++	if len(r.data) == 0 {
++		return 0, r.err
++	}
++	n := copy(p, r.data)
++	r.data = r.data[n:]
++	return n, r.err
++}
++
++// regShortReader delivers data one small chunk at a time with nil error;
++// once the data is exhausted it reports io.EOF on its own call.
++type regShortReader struct {
++	data  []byte
++	chunk int
++	first bool
++}
++
++func (r *regShortReader) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, io.EOF
++	}
++	size := r.chunk
++	if size > len(r.data) {
++		size = len(r.data)
++	}
++	if r.first && size > 1 {
++		size = 1 // exercise the short-read path first
++	}
++	r.first = false
++	n := copy(p, r.data[:size])
++	r.data = r.data[size:]
++	return n, nil
++}
++
++// regFinalShortEOFReader delivers most of its data in short reads and hands
++// the final byte(s) to the caller together with io.EOF.
++type regFinalShortEOFReader struct {
++	data []byte
++	done bool
++}
++
++func (r *regFinalShortEOFReader) Read(p []byte) (int, error) {
++	if r.done {
++		return 0, io.EOF
++	}
++	if len(r.data) == 0 {
++		r.done = true
++		return 0, io.EOF
++	}
++	if len(r.data) > 1 {
++		n := len(r.data) - 1
++		if n > len(p) {
++			n = len(p)
++		}
++		copy(p, r.data[:n])
++		r.data = r.data[n:]
++		return n, nil
++	}
++	copy(p, r.data)
++	r.data = nil
++	r.done = true
++	return 1, io.EOF
++}
++
++// regZeroNilReader returns (0, nil) repeatedly, then delivers data, with the
++// final chunk carrying io.EOF.
++type regZeroNilReader struct {
++	data  []byte
++	zeros int
++}
++
++func (r *regZeroNilReader) Read(p []byte) (int, error) {
++	if r.zeros > 0 {
++		r.zeros--
++		return 0, nil
++	}
++	if len(r.data) == 0 {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data)
++	r.data = r.data[n:]
++	return n, io.EOF
++}
++
++// TestRegressionFinalByteTogetherWithEOF checks that the very last short
++// chunk is preserved when it is delivered in the same call as io.EOF.
++func TestRegressionFinalByteTogetherWithEOF(t *testing.T) {
++	data := []byte("the end")
++	got, err := ReadAll(&regFinalShortEOFReader{data: data})
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatalf("ReadAll returned %q, want %q", got, data)
++	}
++}
++
++// TestRegressionPreservesFinalBytesWithEOF is the regression for the issue:
++// a final Read returning n > 0 and io.EOF must not lose buf[:n].
++func TestRegressionPreservesFinalBytesWithEOF(t *testing.T) {
++	for _, n := range []int{1, 2, 5, 63, 64} {
++		data := bytes.Repeat([]byte{0xA5}, n)
++		got, err := ReadAll(&regFinalBytesEOFReader{data: data})
++		if err != nil {
++			t.Fatalf("n=%d: ReadAll returned error %v, want nil", n, err)
++		}
++		if !bytes.Equal(got, data) {
++			t.Fatalf("n=%d: ReadAll returned %d bytes %x, want %d bytes %x", n, len(got), got, len(data), data)
++		}
++	}
++}
++
++// TestRegressionReturnsPartialDataWithNonEOFError checks that data delivered
++// together with an error other than io.EOF is preserved and the same error
++// instance is returned.
++func TestRegressionReturnsPartialDataWithNonEOFError(t *testing.T) {
++	cases := []struct {
++		name string
++		read *regErrorWithDataReader
++	}{
++		{"data and error on first read", &regErrorWithDataReader{data: []byte("abc"), err: regErrFixture}},
++		{"nil-error reads first, then data with error", &regErrorWithDataReader{data: []byte("abc"), err: regErrFixture, before: 2}},
++		{"short data with error", &regErrorWithDataReader{data: []byte("a"), err: regErrFixture}},
++		{"empty data with error", &regErrorWithDataReader{data: nil, err: regErrFixture}},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			want := string(tc.read.data)
++			got, err := ReadAll(tc.read)
++			if !errors.Is(err, regErrFixture) || err != regErrFixture {
++				t.Fatalf("ReadAll returned error %v (%T), want the same regErrFixture", err, err)
++			}
++			if string(got) != want {
++				t.Fatalf("ReadAll returned %q, want %q", got, want)
++			}
++		})
++	}
++}
++
++// TestRegressionPreservesDataBeforeError checks data accumulated over several
++// successful reads, where the error arrives on a later read.
++func TestRegressionPreservesDataBeforeError(t *testing.T) {
++	got, err := ReadAll(&regErrorWithDataReader{data: []byte("0123456789"), err: regErrFixture})
++	if err != regErrFixture {
++		t.Fatalf("ReadAll returned error %v, want regErrFixture", err)
++	}
++	if string(got) != "0123456789" {
++		t.Fatalf("ReadAll returned %q, want %q", got, "0123456789")
++	}
++}
++
++// TestRegressionHandlesShortReads checks a reader that never fills the
++// request buffer before EOF.
++func TestRegressionHandlesShortReads(t *testing.T) {
++	data := []byte("The quick brown fox jumps over the lazy dog.")
++	got, err := ReadAll(&regShortReader{data: data, chunk: 3})
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatalf("ReadAll returned %q, want %q", got, data)
++	}
++}
++
++// TestRegressionToleratesZeroNilReads checks occasional (0, nil) results
++// before the stream makes progress.
++func TestRegressionToleratesZeroNilReads(t *testing.T) {
++	data := []byte("progress after delay")
++	r := &regZeroNilReader{data: data, zeros: 5}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatalf("ReadAll returned %q, want %q", got, data)
++	}
++}
++
++// regAccumulatedErrorReader delivers all of its data in short reads with
++// nil error and then returns the error with no new bytes.
++type regAccumulatedErrorReader struct {
++	data []byte
++	err  error
++	done bool
++}
++
++func (r *regAccumulatedErrorReader) Read(p []byte) (int, error) {
++	if !r.done && len(r.data) > 0 {
++		size := len(r.data)
++		if size > 3 {
++			size = 3
++		}
++		n := copy(p, r.data[:size])
++		r.data = r.data[n:]
++		return n, nil
++	}
++	if !r.done {
++		r.done = true
++		return 0, r.err
++	}
++	return 0, io.EOF
++}
++
++// TestRegressionPreservesAccumulatedDataWithLaterError covers data gathered
++// over many successful reads followed by an error delivered without data.
++func TestRegressionPreservesAccumulatedDataWithLaterError(t *testing.T) {
++	data := []byte("accumulated stream payload")
++	r := &regAccumulatedErrorReader{data: data, err: regErrFixture}
++	got, err := ReadAll(r)
++	if !errors.Is(err, regErrFixture) || err != regErrFixture {
++		t.Fatalf("ReadAll returned error %v, want the same regErrFixture", err)
++	}
++	if string(got) != string(data) {
++		t.Fatalf("ReadAll returned %q, want %q", got, data)
++	}
++}
++
++// TestRegressionEmpty checks a stream that is already at EOF with no data.
++func TestRegressionEmpty(t *testing.T) {
++	r := &regFinalBytesEOFReader{}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll returned error %v, want nil", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("ReadAll returned %d bytes, want empty", len(got))
++	}
++}
+diff --git a/solution.go b/solution.go
+index bcc4630..916669b 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,28 @@
+ package reader
++
+ import "io"
++
++// ReadAll reads from r until either an error occurs or r reports io.EOF.
++// Reads that return both data and an error are not treated as failure-only:
++// the data is preserved and returned with the error.  A final read that
++// returns io.EOF (with or without data) finishes successfully.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++		// A (0, nil) result carries no data and no error; retry so that
++		// occasional zero-progress reads do not stall or truncate the
++		// stream.  Short reads with nil error are simply appended and
++		// the loop continues.
++	}
+ }

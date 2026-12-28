@@ -1,0 +1,254 @@
+diff --git a/solution.py b/solution.py
+index f55509e..0a75b2f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,66 @@
+-import subprocess,tempfile
++"""Mount and eject updater disk images with the macOS diskutil tool."""
++
++import os
++import subprocess
++import time
+ from pathlib import Path
++
++DISKUTIL = "/usr/sbin/diskutil"
++
++MOUNT_DIR_NAME = "mount"
++
++_EJECT_POLL_INTERVAL = 0.05
++_EJECT_POLL_TIMEOUT = 30.0
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
+-    return mount
++    """Attach *dmg* read-only and return its mount point as a Path.
++
++    The mount point is an existing directory named ``mount`` in the same
++    directory as *dmg*.  It is created when missing so that the caller,
++    not some temporary location, owns its cleanup.
++    """
++    dmg = Path(dmg)
++    mountpoint = dmg.parent / MOUNT_DIR_NAME
++    if mountpoint.parent.is_dir():
++        mountpoint.mkdir(exist_ok=True)
++
++    subprocess.run(
++        [
++            DISKUTIL,
++            "image",
++            "attach",
++            "--readOnly",
++            "--nobrowse",
++            "--mountPoint",
++            str(mountpoint),
++            str(dmg),
++        ],
++        check=True,
++        capture_output=True,
++    )
++    return mountpoint
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    """Eject the image mounted at *mountpoint*.
++
++    Returns only after the mount point is no longer a mounted volume, so
++    the image's mounted contents are definitely gone when this returns.
++    """
++    mountpoint = Path(mountpoint)
++    subprocess.run(
++        [DISKUTIL, "eject", str(mountpoint)],
++        check=True,
++        capture_output=True,
++    )
++
++    deadline = time.monotonic() + _EJECT_POLL_TIMEOUT
++    while os.path.ismount(mountpoint):
++        if time.monotonic() >= deadline:
++            raise TimeoutError(
++                "image at {} is still mounted after {} seconds".format(
++                    mountpoint, _EJECT_POLL_TIMEOUT
++                )
++            )
++        time.sleep(_EJECT_POLL_INTERVAL)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..c1b5be7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,171 @@
++"""Regression tests for disk image mount ownership.
++
++These tests create a real, tiny DMG containing a marker file and operate on
++it only inside a temporary directory.  They require no third-party packages
++and can be run with ``python3 -m unittest``.
++"""
++
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++import solution
++
++
++def _create_tiny_image(dmg, marker, volume_name):
++    """Create *dmg* with *marker* written into it, then eject it."""
++    dmg.parent.mkdir(parents=True, exist_ok=True)
++    subprocess.run(
++        [
++            "hdiutil",
++            "create",
++            "-size",
++            "10000000",
++            "-fs",
++            "HFS+",
++            "-type",
++            "UDIF",
++            "-volname",
++            volume_name,
++            str(dmg),
++        ],
++        check=True,
++        capture_output=True,
++    )
++
++    subprocess.run(
++        ["hdiutil", "attach", str(dmg)], check=True, capture_output=True
++    )
++
++    mount_point = None
++    try:
++        info = subprocess.run(
++            ["hdiutil", "info"],
++            check=True,
++            capture_output=True,
++            text=True,
++        ).stdout
++        wanted = "/Volumes/{}".format(volume_name)
++        for line in info.splitlines():
++            fields = line.split()
++            if (
++                len(fields) >= 2
++                and fields[0].startswith("/dev/disk")
++                and fields[-1] == wanted
++            ):
++                mount_point = fields[-1]
++                break
++        if mount_point is None:
++            raise AssertionError(
++                "could not locate mounted volume {}".format(volume_name)
++            )
++        shutil.copyfile(marker, Path(mount_point) / "marker.txt")
++    finally:
++        if mount_point is not None:
++            subprocess.run(
++                ["diskutil", "eject", mount_point],
++                check=True,
++                capture_output=True,
++            )
++
++
++class MountImageTests(unittest.TestCase):
++    def test_mount_reads_marker_and_eject_removes_contents(self):
++        with tempfile.TemporaryDirectory(prefix="updater-test-") as tmp_name:
++            tmp = Path(tmp_name)
++            dmg = tmp / "updater image.dmg"
++            marker = tmp / "marker.txt"
++            marker.write_text("REAL-MARKER-42\n")
++
++            _create_tiny_image(dmg, marker, "UpdaterTestVol")
++
++            mount = solution.mount_image(dmg)
++            self.assertIsInstance(mount, Path)
++            self.assertEqual(mount, dmg.parent / "mount")
++            self.assertTrue(mount.is_dir())
++            self.assertEqual(
++                (mount / "marker.txt").read_text(), "REAL-MARKER-42\n"
++            )
++            self.assertTrue(os.path.ismount(mount))
++
++            # The image is mounted read-only.
++            with self.assertRaises(OSError):
++                (mount / "marker.txt").write_text("clobbered")
++
++            solution.eject_image(mount)
++
++            # The image is detached and its contents are no longer visible.
++            self.assertFalse(os.path.ismount(mount))
++            self.assertFalse((mount / "marker.txt").exists())
++
++    def test_mount_point_is_existing_directory_beside_dmg(self):
++        with tempfile.TemporaryDirectory(prefix="updater-test-") as tmp_name:
++            tmp = Path(tmp_name)
++            dmg = tmp / "updater image.dmg"
++            marker = tmp / "marker.txt"
++            marker.write_text("MARKER\n")
++
++            _create_tiny_image(dmg, marker, "UpdaterTestVol2")
++
++            # The mount point exists as a plain directory beside the DMG.
++            mount_point = dmg.parent / "mount"
++            mount_point.mkdir()
++            self.assertTrue(mount_point.is_dir())
++
++            mount = solution.mount_image(dmg)
++            self.assertEqual(mount, mount_point)
++            self.assertEqual((mount / "marker.txt").read_text(), "MARKER\n")
++
++            solution.eject_image(mount)
++            self.assertFalse(os.path.ismount(mount))
++            # A pre-existing mount point is left in place for the updater
++            # to clean up itself.
++            self.assertTrue(mount.is_dir())
++
++    def test_paths_with_spaces(self):
++        with tempfile.TemporaryDirectory(prefix="updater test dir-") as tmp_name:
++            tmp = Path(tmp_name)
++            spaced = tmp / "image dir with spaces"
++            spaced.mkdir()
++            dmg = spaced / "downloaded image.dmg"
++            marker = tmp / "marker.txt"
++            marker.write_text("SPACE-MARKER\n")
++
++            _create_tiny_image(dmg, marker, "UpdaterTestVol3")
++
++            mount = solution.mount_image(dmg)
++            self.assertEqual(mount, dmg.parent / "mount")
++            self.assertEqual((mount / "marker.txt").read_text(), "SPACE-MARKER\n")
++
++            solution.eject_image(mount)
++            self.assertFalse((mount / "marker.txt").exists())
++
++    def test_mount_failure_propagates(self):
++        with tempfile.TemporaryDirectory(prefix="updater-test-") as tmp_name:
++            tmp = Path(tmp_name)
++            missing = tmp / "does-not-exist.dmg"
++
++            with self.assertRaises(subprocess.CalledProcessError):
++                solution.mount_image(missing)
++
++    def test_mount_failure_propagates_for_missing_parent(self):
++        with tempfile.TemporaryDirectory(prefix="updater-test-") as tmp_name:
++            missing = Path(tmp_name) / "no" / "such dir" / "missing.dmg"
++
++            with self.assertRaises(subprocess.CalledProcessError):
++                solution.mount_image(missing)
++
++    def test_eject_failure_propagates(self):
++        with tempfile.TemporaryDirectory(prefix="updater-test-") as tmp_name:
++            tmp = Path(tmp_name)
++            not_mounted = tmp / "not-mount-point"
++
++            with self.assertRaises(subprocess.CalledProcessError):
++                solution.eject_image(not_mounted)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

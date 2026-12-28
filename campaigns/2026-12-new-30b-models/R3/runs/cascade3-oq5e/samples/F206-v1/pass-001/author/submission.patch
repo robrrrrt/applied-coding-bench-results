@@ -1,0 +1,192 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..cd91567 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,26 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    resolved = aliases.get(requested, requested)
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        text, tokens = engines[fallback].generate(prompt)
++        actual = fallback
++        # The alias-resolved engine raised Unavailable.  Add serving identity
++        # metadata only when the fallback serves a different actual engine;
++        # ordinary alias resolution without a fallback gets no metadata.
++        served_by_other = fallback != resolved
++    else:
++        actual = resolved
++        served_by_other = False
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    accounting = {'engine': actual, 'tokens': tokens}
++    headers = {}
++    if served_by_other:
++        body['serving_model_id'] = fallback
++        headers['x-serving-model'] = fallback
++    return {'body': body, 'headers': headers, 'accounting': accounting}
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..deab5a8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,149 @@
++"""Regression tests for complete() fallback engine identity."""
++
++import unittest
++
++from solution import Unavailable, complete
++
++
++class StubEngine:
++    """A minimal engine double.
++
++    A generate call first drains ``errors`` (in order) and then returns
++    ``result``; use an explicit Unavailable instance when the raised
++    exception object matters.
++    """
++
++    def __init__(self, name, result=("text", 7), errors=()):
++        self.name = name
++        self.result = result
++        self.errors = list(errors)
++        self.prompts = []
++        self.calls = 0
++
++    def generate(self, prompt):
++        self.prompts.append(prompt)
++        self.calls += 1
++        if self.errors:
++            error = self.errors.pop(0)
++            raise error
++        return self.result
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_success_keeps_requested_model_and_no_fallback_metadata(self):
++        engine = StubEngine("direct", result=("hello", 3))
++        result = complete("direct", {}, {"direct": engine}, "direct", "hi")
++
++        self.assertEqual(result["body"]["model"], "direct")
++        self.assertEqual(result["body"]["text"], "hello")
++        self.assertEqual(result["body"]["tokens"], 3)
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"], {"engine": "direct", "tokens": 3})
++        self.assertEqual(engine.prompts, ["hi"])
++
++    def test_alias_resolution_is_one_lookup_and_records_actual_engine(self):
++        engine = StubEngine("real", result=("aliased", 5))
++        result = complete(
++            "alias", {"alias": "real"}, {"real": engine}, "fallback", "hi"
++        )
++
++        # Exactly one alias lookup: "real" is not looked up in aliases again.
++        self.assertEqual(result["body"]["model"], "alias")
++        self.assertEqual(result["body"]["text"], "aliased")
++        self.assertEqual(result["body"]["tokens"], 5)
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"], {"engine": "real", "tokens": 5})
++
++    def test_alias_value_is_not_recursively_resolved(self):
++        engine = StubEngine("b", result=("text", 1))
++        result = complete("a", {"a": "b", "b": "c"}, {"b": engine}, "c", "hi")
++
++        self.assertEqual(result["accounting"]["engine"], "b")
++        self.assertEqual(result["body"]["model"], "a")
++
++    def test_fallback_after_unavailable_uses_fallback_result_and_identity(self):
++        failing = StubEngine("bad")
++        failing.errors = [Unavailable("model down")]
++        fallback_engine = StubEngine("good", result=("fallback text", 11))
++
++        result = complete(
++            "bad", {}, {"bad": failing, "good": fallback_engine}, "good", "hello"
++        )
++
++        self.assertEqual(result["body"]["model"], "bad")  # requested name stays public
++        self.assertEqual(result["body"]["text"], "fallback text")
++        self.assertEqual(result["body"]["tokens"], 11)
++        self.assertEqual(result["body"]["serving_model_id"], "good")
++        self.assertEqual(result["headers"], {"x-serving-model": "good"})
++        self.assertEqual(result["accounting"], {"engine": "good", "tokens": 11})
++        self.assertEqual(failing.prompts, ["hello"])
++        self.assertEqual(fallback_engine.prompts, ["hello"])
++        # Preserve the exact objects generated for the text/tokens.
++        self.assertIs(result["body"]["text"], fallback_engine.result[0])
++        self.assertIs(result["body"]["tokens"], fallback_engine.result[1])
++
++    def test_fallback_error_propagates(self):
++        err = Unavailable("fallback gone")
++        failing = StubEngine("bad", errors=[err])
++        broken = StubEngine("fallback", errors=[err])
++
++        with self.assertRaises(Unavailable) as ctx:
++            complete("bad", {}, {"bad": failing, "fallback": broken}, "fallback", "hi")
++
++        self.assertIs(ctx.exception, err)
++        self.assertEqual(broken.calls, 1)
++
++    def test_non_unavailable_error_does_not_activate_fallback(self):
++        err = RuntimeError("boom")
++        failing = StubEngine("bad", errors=[err])
++        fallback_engine = StubEngine("good", result=("fallback text", 11))
++
++        with self.assertRaises(RuntimeError) as ctx:
++            complete("bad", {}, {"bad": failing, "good": fallback_engine}, "good", "hi")
++
++        self.assertIs(ctx.exception, err)
++        self.assertEqual(fallback_engine.calls, 0)
++
++    def test_alias_then_fallback_reports_actual_engine_only(self):
++        failing = StubEngine("bad")
++        failing.errors = [Unavailable("down")]
++        fallback_engine = StubEngine("good", result=("ok", 9))
++
++        result = complete(
++            "alias-name",
++            {"alias-name": "bad"},
++            {"bad": failing, "good": fallback_engine},
++            "good",
++            "prompt",
++        )
++
++        self.assertEqual(result["body"]["model"], "alias-name")
++        self.assertEqual(result["body"]["text"], "ok")
++        self.assertEqual(result["body"]["tokens"], 9)
++        self.assertEqual(result["body"]["serving_model_id"], "good")
++        self.assertEqual(result["headers"], {"x-serving-model": "good"})
++        self.assertEqual(result["accounting"], {"engine": "good", "tokens": 9})
++
++    def test_text_and_tokens_preserved_verbatim(self):
++        payload = {"summary": "some text", "tokens": [1, 2, 3], "meta": None}
++        engine = StubEngine("engine", result=(payload["summary"], payload["tokens"]))
++        result = complete("engine", {}, {"engine": engine}, "fallback", "hi")
++
++        self.assertIs(result["body"]["text"], payload["summary"])
++        self.assertIs(result["body"]["tokens"], payload["tokens"])
++        self.assertEqual(result["accounting"]["tokens"], payload["tokens"])
++
++    def test_fallback_same_actual_engine_keeps_identity_unmodified(self):
++        engine = StubEngine("bad")
++        engine.errors = [Unavailable("first try")]
++        result = complete("bad", {}, {"bad": engine}, "bad", "hi")
++
++        self.assertEqual(result["body"], {"model": "bad", "text": "text", "tokens": 7})
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"]["engine"], "bad")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

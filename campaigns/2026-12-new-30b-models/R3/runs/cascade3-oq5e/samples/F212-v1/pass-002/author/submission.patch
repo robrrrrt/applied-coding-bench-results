@@ -1,0 +1,364 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..cbc6e7b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,52 @@
++"""Shared-disk LRU cache of immutable byte blocks.
++
++All models share one byte budget.  Every stored (model, key) pair is an
++identity backed by one immutable file; ``put`` replaces the identity's block
++and evicts the globally least recently used blocks until the total size of
++all live blocks fits the shared limit.  ``get`` returns the stored bytes on a
++hit and refreshes that identity's recency.
++"""
++
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self.limit = limit
++        # identity -> (path, stored size), in global LRU order (oldest first).
++        self.entries = OrderedDict()
++        self.total = 0
++
++    def put(self, model, key, data):
++        size = len(data)
++        if size > self.limit:
++            return False
++
++        identity = (model, key)
++        old = self.entries.pop(identity, None)
++        if old is not None:
++            self.total -= old[1]
++
++        path = self.root / (model + "-" + key)
++        path.write_bytes(data)
++
++        self.entries[identity] = (path, size)
++        self.total += size
++
++        # Evict globally least recently used blocks until the shared budget fits.
++        while self.entries and self.total > self.limit:
++            victim, (victim_path, victim_size) = self.entries.popitem(last=False)
++            self.total -= victim_size
++            victim_path.unlink()
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        self.entries.move_to_end(identity)
++        return entry[0].read_bytes()
+diff --git a/test_cache.py b/test_cache.py
+new file mode 100644
+index 0000000..58a830d
+--- /dev/null
++++ b/test_cache.py
+@@ -0,0 +1,288 @@
++"""Regression tests for the shared-disk LRU byte-block cache.
++
++Run from the repository root with:
++
++    python -m unittest -v test_cache
++
++The tests exercise the public API only (Cache(root, limit), put, get) and
++verify the on-disk state implied by the spec: no stale or temporary files
++remain counted or on disk.
++"""
++
++import random
++import tempfile
++import unittest
++from collections import Counter
++from pathlib import Path
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = Path(self._tmp.name) / "cache"
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def make_cache(self, limit):
++        return Cache(self.root, limit)
++
++    def file_names(self):
++        return sorted(p.name for p in self.root.iterdir())
++
++    def file_contents(self):
++        return [p.read_bytes() for p in self.root.iterdir()]
++
++    def file_counter(self):
++        return Counter(p.read_bytes() for p in self.root.iterdir())
++
++    def test_put_and_get_identity(self):
++        cache = self.make_cache(100)
++        self.assertTrue(cache.put("model-a", "key-1", b"hello"))
++        self.assertEqual(cache.get("model-a", "key-1"), b"hello")
++        self.assertIsNone(cache.get("model-a", "missing"))
++        # Same key name in another model is a distinct identity.
++        self.assertTrue(cache.put("model-b", "key-1", b"world"))
++        self.assertEqual(cache.get("model-a", "key-1"), b"hello")
++        self.assertEqual(cache.get("model-b", "key-1"), b"world")
++        self.assertEqual(len(self.file_contents()), 2)
++
++    def test_shared_limit_evicts_across_models(self):
++        cache = self.make_cache(10)
++        self.assertTrue(cache.put("m1", "a", b"123456"))
++        self.assertEqual(cache.total, 6)
++        # Combined 12 bytes exceed the shared limit of 10: the older m1 block
++        # is the globally least recently used block and must be evicted.
++        self.assertTrue(cache.put("m2", "b", b"123456"))
++        self.assertIsNone(cache.get("m1", "a"))
++        self.assertEqual(cache.get("m2", "b"), b"123456")
++        self.assertEqual(len(self.file_contents()), 1)
++        self.assertLessEqual(sum(len(v) for v in cache.entries.values()), 10)
++
++    def test_global_lru_with_get_refresh(self):
++        cache = self.make_cache(11)
++        cache.put("m1", "a", b"1234")   # [a]
++        cache.put("m2", "b", b"1234")   # total 8, order [a, b]
++        self.assertEqual(cache.get("m1", "a"), b"1234")  # order [b, a]
++        cache.put("m3", "c", b"1234")   # total 12 > 11 -> evict m2 b
++        self.assertIsNone(cache.get("m2", "b"))
++        self.assertEqual(cache.get("m1", "a"), b"1234")
++        self.assertEqual(cache.get("m3", "c"), b"1234")
++        self.assertEqual(len(self.file_contents()), 2)
++
++    def test_replacement_counts_only_new_bytes(self):
++        cache = self.make_cache(10)
++        self.assertTrue(cache.put("m", "a", b"12345"))
++        self.assertEqual(cache.get("m", "a"), b"12345")
++        self.assertTrue(cache.put("m", "a", b"12"))
++        self.assertEqual(cache.get("m", "a"), b"12")
++        self.assertEqual(cache.total, 2)
++        self.assertEqual(len(self.file_contents()), 1)
++        self.assertEqual(self.file_contents(), [b"12"])
++        # A larger replacement likewise replaces the bytes, not adds to them.
++        self.assertTrue(cache.put("m", "a", b"1234567890"))
++        self.assertEqual(cache.get("m", "a"), b"1234567890")
++        self.assertEqual(cache.total, 10)
++        self.assertEqual(self.file_contents(), [b"1234567890"])
++
++    def test_oversized_block_rejected_without_touching_prior_entries(self):
++        cache = self.make_cache(10)
++        cache.put("m", "a", b"12345")
++        before = self.file_names()
++        self.assertFalse(cache.put("m", "a", b"x" * 11))
++        self.assertEqual(cache.get("m", "a"), b"12345")
++        self.assertEqual(self.file_names(), before)
++        self.assertEqual(cache.total, 5)
++
++        # A rejected write for a brand new key must not create a file.
++        self.assertFalse(cache.put("m", "b", b"y" * 11))
++        self.assertIsNone(cache.get("m", "b"))
++        self.assertEqual(len(self.file_contents()), 1)
++
++        # Rejected overwrite leaves the old block on disk and counted.
++        cache.put("m2", "k", b"123")
++        self.assertFalse(cache.put("m2", "k", b"z" * 20))
++        self.assertEqual(cache.get("m2", "k"), b"123")
++        self.assertEqual(cache.total, 8)
++
++    def test_rejected_write_does_not_refresh_recency(self):
++        # With 12 bytes live the oldest entry is m1 a.  Its oversized put is
++        # rejected and must leave the LRU order untouched, so a later write
++        # evicts m1 a rather than promoting it.
++        cache = self.make_cache(12)
++        cache.put("m1", "a", b"1234")
++        cache.put("m2", "b", b"1234")
++        cache.put("m3", "c", b"1234")      # total 12, order [a, b, c]
++        cache.get("m2", "b")               # refresh b -> order [a, c, b]
++        self.assertFalse(cache.put("m1", "a", b"x" * 13))
++        cache.put("m4", "d", b"1234")      # total 16 > 12 -> evict LRU
++        self.assertIsNone(cache.get("m1", "a"))
++        self.assertEqual(cache.get("m2", "b"), b"1234")
++        self.assertEqual(cache.get("m3", "c"), b"1234")
++        self.assertEqual(cache.get("m4", "d"), b"1234")
++        self.assertEqual(cache.total, 12)
++
++    def test_exact_limit_allowed_for_single_entry(self):
++        cache = self.make_cache(5)
++        self.assertTrue(cache.put("m", "a", b"12345"))
++        self.assertEqual(cache.get("m", "a"), b"12345")
++        self.assertEqual(cache.total, 5)
++
++    def test_exact_limit_forces_global_eviction(self):
++        cache = self.make_cache(10)
++        cache.put("m1", "a", b"12345")
++        self.assertTrue(cache.put("m2", "b", b"1234567890"))
++        self.assertIsNone(cache.get("m1", "a"))
++        self.assertEqual(cache.get("m2", "b"), b"1234567890")
++        self.assertEqual(len(self.file_contents()), 1)
++
++    def test_replacement_then_global_eviction(self):
++        cache = self.make_cache(10)
++        cache.put("m1", "a", b"AAAA")   # 4
++        cache.put("m2", "b", b"BBBB")   # total 8
++        cache.put("m1", "a", b"CC")     # replaces 4 bytes with 2 bytes: total 6
++        self.assertEqual(cache.total, 6)
++        cache.put("m3", "c", b"DDDDDDDD")  # 8 -> total 14 > 10
++        self.assertIsNone(cache.get("m2", "b"))  # LRU block evicted first
++        self.assertEqual(cache.get("m1", "a"), b"CC")
++        self.assertEqual(cache.get("m3", "c"), b"DDDDDDDD")
++        self.assertEqual(len(self.file_contents()), 2)
++
++    def test_repeated_get_promotes_to_mru(self):
++        cache = self.make_cache(10)
++        cache.put("m1", "a", b"1234")   # order [a]
++        cache.put("m2", "b", b"1234")   # order [a, b], total 8
++        cache.get("m1", "a")            # order [b, a]
++        cache.get("m1", "a")            # still [b, a]
++        cache.put("m3", "c", b"1234")   # total 12 -> evict b
++        self.assertIsNone(cache.get("m2", "b"))
++        self.assertEqual(cache.get("m1", "a"), b"1234")
++        self.assertEqual(cache.get("m3", "c"), b"1234")
++        self.assertEqual(len(self.file_contents()), 2)
++
++    def test_miss_does_not_change_disk_state(self):
++        cache = self.make_cache(10)
++        cache.put("m1", "a", b"1234")
++        cache.put("m2", "b", b"1234")
++        before = self.file_names()
++        self.assertIsNone(cache.get("m1", "zzz"))
++        self.assertIsNone(cache.get("m9", "nope"))
++        self.assertEqual(self.file_names(), before)
++        self.assertEqual(cache.total, 8)
++
++    def test_zero_limit_allows_empty_block(self):
++        cache = self.make_cache(0)
++        self.assertTrue(cache.put("m", "empty", b""))
++        self.assertEqual(cache.get("m", "empty"), b"")
++        self.assertEqual(cache.total, 0)
++        self.assertFalse(cache.put("m", "nonempty", b"x"))
++        self.assertIsNone(cache.get("m", "nonempty"))
++        self.assertEqual(len(self.file_contents()), 1)
++
++    def test_same_key_different_models_are_distinct(self):
++        cache = self.make_cache(100)
++        cache.put("alpha", "shared-key", b"one")
++        cache.put("beta", "shared-key", b"two")
++        self.assertEqual(cache.get("alpha", "shared-key"), b"one")
++        self.assertEqual(cache.get("beta", "shared-key"), b"two")
++        self.assertEqual(
++            self.file_counter(), Counter({b"one": 1, b"two": 1})
++        )
++
++    def test_key_names_are_distinct_identities(self):
++        cache = self.make_cache(100)
++        cache.put("m", "a", b"first")
++        cache.put("m", "ab", b"second")
++        cache.put("ma", "key", b"third")
++        self.assertEqual(cache.get("m", "a"), b"first")
++        self.assertEqual(cache.get("m", "ab"), b"second")
++        self.assertEqual(cache.get("ma", "key"), b"third")
++        self.assertEqual(cache.total, 16)
++        self.assertEqual(len(self.file_contents()), 3)
++
++    def test_stored_block_is_a_snapshot_of_put_time(self):
++        payload = bytearray(b"abcdef")
++        cache = self.make_cache(100)
++        self.assertTrue(cache.put("m", "a", payload))
++        payload[0:3] = b"XYZ"
++        self.assertEqual(cache.get("m", "a"), b"abcdef")
++        payload[0] = ord("Q")
++        self.assertEqual(cache.get("m", "a"), b"abcdef")
++
++    def test_evicted_files_are_removed_from_disk(self):
++        cache = self.make_cache(10)
++        cache.put("m1", "a", b"AAAAA")
++        cache.put("m2", "b", b"BBBBB")
++        cache.put("m3", "c", b"CCCCC")   # total 15 -> evict m1 a
++        self.assertIsNone(cache.get("m1", "a"))
++        self.assertEqual(cache.get("m2", "b"), b"BBBBB")
++        self.assertEqual(cache.get("m3", "c"), b"CCCCC")
++        self.assertEqual(len(self.file_contents()), 2)
++        self.assertEqual(len(self.file_names()), 2)
++
++    def test_random_operations_match_reference_model(self):
++        rng = random.Random(20240607)
++        limit = 17
++        cache = self.make_cache(limit)
++        live = {}       # identity -> bytes
++        order = []      # identities, oldest LRU first
++
++        def reference_put(model, key, data):
++            if len(data) > limit:
++                return False
++            identity = (model, key)
++            if identity in live:
++                live.pop(identity)
++                order.remove(identity)
++            live[identity] = data
++            order.append(identity)
++            total = sum(len(value) for value in live.values())
++            while total > limit and order:
++                victim = order.pop(0)
++                value = live.pop(victim)
++                total -= len(value)
++            return True
++
++        def reference_get(model, key):
++            identity = (model, key)
++            if identity not in live:
++                return None
++            order.remove(identity)
++            order.append(identity)
++            return live[identity]
++
++        models = ["m0", "m1", "m2"]
++        keys = ["k0", "k1", "k2", "k3"]
++        for _ in range(300):
++            if rng.random() < 0.6:
++                model = rng.choice(models)
++                key = rng.choice(keys)
++                size = rng.randint(0, 25)
++                data = bytes(rng.randrange(256) for _ in range(size))
++                self.assertEqual(
++                    cache.put(model, key, data), reference_put(model, key, data)
++                )
++            else:
++                model = rng.choice(models)
++                key = rng.choice(keys)
++                self.assertEqual(
++                    cache.get(model, key), reference_get(model, key)
++                )
++            self.assertEqual(
++                cache.total, sum(len(value) for value in live.values())
++            )
++            self.assertLessEqual(
++                sum(len(value) for value in live.values()), limit
++            )
++            # Every live block is on disk exactly once; no stale/temporary file
++            # of another block's bytes may remain.
++            expected = Counter(live.values())
++            actual = Counter(p.read_bytes() for p in self.root.iterdir())
++            self.assertEqual(actual, expected)
++            self.assertTrue(all(p.is_file() for p in self.root.iterdir()))
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

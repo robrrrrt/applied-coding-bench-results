@@ -1,14 +1,16 @@
 # R3 runs, in progress
 
-Results so far for the [new 30B models campaign](../campaign.json), on [runtime epoch R3](../../../epochs/README.md) (the official oMLX 0.8.9 release), as of December 27, 2026.
+Results so far for the [new 30B models campaign](../campaign.json), on [runtime epoch R3](../../../epochs/README.md) (the official oMLX 0.8.9 release), as of December 28, 2026.
 
 | Build | Sampling | Pass 1 | Pass 2 |
 |---|---|---|---|
-| Cascade 3 30B-A3B oQ5e (Metal) | 1.0 / 0.95 / top-k off (NVIDIA model card) | running since December 27 | not started |
+| Cascade 3 30B-A3B oQ5e (Metal) | 1.0 / 0.95 / top-k off (NVIDIA model card) | 70 of 76 passed | 68 of 76 passed |
 | Cascade 3 30B-A3B oQ5e (Metal), first run | fixed 0.6 / 0.95 / top-k 20 | stopped after 21 of 76: 18 passed | not run |
-| Muse Glimmer 1.5 30B oQ5e (Metal), text only | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | not built yet | |
+| Muse Glimmer 1.5 30B oQ5e (Metal), text only | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | built; run paused after 4 samples, not published yet | |
 
 From December 27, 2026 each model runs at the sampling its publisher recommends, declared in the run's configuration and recorded in every sample's policy. The first Cascade run used the fixed sampling ACB applied to every model until then; it was stopped and the model restarted from scratch. Its samples stay here as `runs/cascade3-oq5e-fixed-sampling`. Two of its three non-passes ended in a repetition loop in the model's reasoning.
+
+The Cascade run at recommended sampling is complete (December 27, 2026). Six fixtures failed in both passes: F101, F103, F104 and F108 (reasoning questions), F217 and F401 (patches that failed grader checks). In pass 2, F405 also failed and F012 ended in an agent error: the agent's own context compaction returned an empty summary. No sample was lost to timeouts or infrastructure.
 
 Fixtures a build has not reached yet show as "Not run" in [RESULTS.md](../../../RESULTS.md).
 

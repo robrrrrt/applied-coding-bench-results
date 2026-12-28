@@ -1,0 +1,240 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..3473a8f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,70 @@
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Drain readiness notifications from a socket using edge-triggered epoll.
++
++    The socket is registered with ``EPOLLIN | EPOLLET`` and left
++    non-blocking.  ``read_ready`` blocks for readiness, then keeps reading
++    until the kernel reports no more data (``EAGAIN``) or the peer has closed
++    the connection (``EOF``).  Because the edge is edge-triggered, a single
++    notification may cover more than one receive buffer, so every byte that
++    is currently available is drained in this call instead of waiting for a
++    second edge.
++    """
++
++    #: Maximum number of bytes requested per ``recv`` call.
++    READ_CHUNK_SIZE = 4096
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++
++    def read_ready(self, timeout):
++        """Return all bytes currently available, or ``b''`` if none arrive.
++
++        ``timeout`` is expressed in seconds and is passed to
++        ``select.epoll.poll``.  An empty byte string is returned when the
++        timeout elapses without readiness, as well as when readiness was
++        signalled but the receive buffer turned out to hold nothing usable
++        (for example, a peer that already closed its side).  When readiness
++        is signalled the whole receive buffer is drained before returning:
++        all bytes available on this edge are returned in one call, without
++        waiting for a second edge.
++        """
++        if not self.poller.poll(timeout):
++            # Timeout expired (or poll was called with timeout 0) and no
++            # event was signalled.
++            return b''
++
++        chunks = []
++        while True:
++            try:
++                chunk = self.sock.recv(self.READ_CHUNK_SIZE)
++            except BlockingIOError:
++                # No more bytes are available for this edge.
++                break
++            except ConnectionResetError:
++                # The peer aborted the connection; treat it like EOF so
++                # bytes received before the reset are still returned.
++                break
++            if not chunk:
++                # EOF: nothing more will ever be readable.
++                break
++            chunks.append(chunk)
++
++        return b''.join(chunks)
++
++    def close(self):
++        """Close the epoll object, leaving the socket open and unchanged.
++
++        The socket's original timeout is restored so it behaves exactly as
++        before the reader was created.  The socket itself is not closed.
++        """
++        try:
++            self.poller.close()
++        finally:
++            self.sock.settimeout(self.old)
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_edge_reader.py b/tests/test_edge_reader.py
+new file mode 100644
+index 0000000..8da269b
+--- /dev/null
++++ b/tests/test_edge_reader.py
+@@ -0,0 +1,148 @@
++"""Regression tests for the edge-triggered socket reader."""
++
++import contextlib
++import select
++import socket
++import time
++import unittest
++from unittest import mock
++
++import solution
++from solution import EdgeReader
++
++
++@contextlib.contextmanager
++def pair(original_timeout=None):
++    """Yield (reader, peer, sock); close everything deterministically."""
++    peer, sock = socket.socketpair()
++    if original_timeout is not None:
++        sock.settimeout(original_timeout)
++    reader = EdgeReader(sock)
++    try:
++        yield reader, peer, sock
++    finally:
++        reader.close()
++        peer.close()
++        sock.close()
++
++
++class EdgeReaderTests(unittest.TestCase):
++    def test_reads_all_bytes_available_in_one_call(self):
++        """One edge must cover more than one receive buffer."""
++        with pair() as (reader, peer, sock):
++            payload = b"x" * 16384  # 16 KiB, four recv() buffers
++            peer.sendall(payload)
++            self.assertEqual(reader.read_ready(2.0), payload)
++
++    def test_drains_data_sent_in_several_buffers(self):
++        """A single edge covers several receive buffers sent back to back."""
++        with pair() as (reader, peer, sock):
++            first = b"first-buffer"
++            second = b"second-buffer"
++            peer.sendall(first)
++            peer.sendall(second)
++            self.assertEqual(reader.read_ready(2.0), first + second)
++
++    def test_more_data_triggers_a_new_edge(self):
++        """Data arriving after the first drain is read by a later call."""
++        with pair() as (reader, peer, sock):
++            peer.sendall(b"one")
++            self.assertEqual(reader.read_ready(1.0), b"one")
++            peer.sendall(b"two")
++            self.assertEqual(reader.read_ready(1.0), b"two")
++            peer.sendall(b"three")
++            self.assertEqual(reader.read_ready(1.0), b"three")
++
++    def test_timeout_does_not_lose_later_data(self):
++        """A timed-out poll must not consume an edge that arrives later."""
++        with pair() as (reader, peer, sock):
++            self.assertEqual(reader.read_ready(0.1), b"")
++            peer.sendall(b"late")
++            self.assertEqual(reader.read_ready(1.0), b"late")
++
++    def test_timeout_returns_empty_bytes(self):
++        with pair() as (reader, peer, sock):
++            start = time.monotonic()
++            self.assertEqual(reader.read_ready(0.15), b"")
++            elapsed = time.monotonic() - start
++            self.assertGreaterEqual(elapsed, 0.14, "timeout was not waited for")
++            self.assertLess(elapsed, 1.0, "read_ready blocked too long")
++
++    def test_zero_timeout_is_nonblocking(self):
++        with pair() as (reader, peer, sock):
++            start = time.monotonic()
++            self.assertEqual(reader.read_ready(0), b"")
++            self.assertLess(time.monotonic() - start, 0.5)
++
++    def test_data_present_is_returned_even_with_zero_timeout(self):
++        with pair() as (reader, peer, sock):
++            peer.sendall(b"immediate")
++            self.assertEqual(reader.read_ready(0), b"immediate")
++
++    def test_eof_returns_remaining_bytes_then_empty(self):
++        with pair() as (reader, peer, sock):
++            peer.sendall(b"payload")
++            peer.shutdown(socket.SHUT_WR)
++            self.assertEqual(reader.read_ready(1.0), b"payload")
++            self.assertEqual(reader.read_ready(0.1), b"")
++            self.assertNotEqual(sock.fileno(), -1)
++
++    def test_eof_after_several_buffers(self):
++        with pair() as (reader, peer, sock):
++            peer.sendall(b"one")
++            peer.sendall(b"two")
++            peer.shutdown(socket.SHUT_WR)
++            self.assertEqual(reader.read_ready(1.0), b"onetwo")
++            self.assertEqual(reader.read_ready(0.1), b"")
++
++    def test_close_restores_original_timeout_and_keeps_socket_open(self):
++        with pair() as (reader, peer, sock):
++            original_fd = sock.fileno()
++            sock.settimeout(2.75)
++            reader = EdgeReader(sock)
++            self.assertEqual(sock.gettimeout(), 0.0)
++            reader.close()
++            self.assertEqual(sock.gettimeout(), 2.75)
++            self.assertEqual(sock.fileno(), original_fd)
++            self.assertNotEqual(sock.fileno(), -1)
++
++            # The epoll object has been closed.
++            with self.assertRaises(ValueError):
++                reader.poller.poll(0)
++
++            # The socket itself is still usable and was not closed.
++            peer.sendall(b"still usable")
++            self.assertEqual(sock.recv(64), b"still usable")
++
++    def test_close_is_idempotent(self):
++        with pair() as (reader, peer, sock):
++            reader.close()
++            reader.close()
++
++    def test_epoll_is_registered_edge_triggered(self):
++        class FakeEpoll:
++            def __init__(self):
++                self.registered = None
++                self.closed = False
++
++            def register(self, fd, mask):
++                self.registered = (fd, mask)
++
++            def close(self):
++                self.closed = True
++
++        fake = FakeEpoll()
++        fake_sock = mock.Mock()
++        fake_sock.gettimeout.return_value = 7.5
++        fake_sock.fileno.return_value = 42
++
++        with mock.patch.object(solution.select, "epoll", return_value=fake):
++            reader = EdgeReader(fake_sock)
++
++        self.assertEqual(fake.registered, (42, select.EPOLLIN | select.EPOLLET))
++        self.assertEqual(fake_sock.setblocking.call_args, mock.call(False))
++        self.assertIs(reader.poller, fake)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

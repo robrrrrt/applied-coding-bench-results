@@ -1,0 +1,277 @@
+diff --git a/.gitignore b/.gitignore
+index 7a60b85..0a77ff8 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,2 +1,3 @@
+ __pycache__/
+ *.pyc
++test_ticks_to_ns
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..3bd70e9
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,16 @@
++CC ?= cc
++CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror
++TEST_BIN = test_ticks_to_ns
++SOURCES = solution.c tests/test_ticks_to_ns.c
++
++.PHONY: all test clean
++all: test
++
++test: $(TEST_BIN)
++	./$(TEST_BIN)
++
++$(TEST_BIN): $(SOURCES)
++	$(CC) $(CFLAGS) $(SOURCES) -o $@
++
++clean:
++	rm -f $(TEST_BIN)
+\ No newline at end of file
+diff --git a/solution.c b/solution.c
+index 92685c6..3e2c988 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,35 @@
+ #include <stdint.h>
+-uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
++
++/* Public API. */
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++/*
++ * ticks_to_ns(ticks, numer, denom) converts Mach-style clock ticks to
++ * nanoseconds.
++ *
++ * The result is floor(ticks * numer / denom), returned as uint64_t.
++ *
++ * Numerator and denominator are positive 32-bit integers and the exact
++ * quotient is guaranteed to fit in uint64_t.  The direct intermediate
++ * ticks * numer can be as large as roughly 2^96, so it does not fit in
++ * uint64_t and must not be formed directly.  Splitting ticks into a quotient
++ * and remainder by denom makes the division exact without 128-bit or
++ * floating-point arithmetic:
++ *
++ *     ticks = q * denom + r,  0 <= r < denom
++ *     floor(ticks * numer / denom)
++ *         = q * numer + floor(r * numer / denom)
++ *
++ * q * numer cannot overflow uint64_t when the exact quotient fits, because
++ * it is a non-negative addend of that quotient.  Also, r < denom <= 2^32-1
++ * and numer <= 2^32-1, so r * numer is below 2^64.  All operations are exact
++ * unsigned integer arithmetic.
++ */
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom)
++{
++    const uint64_t q = ticks / (uint64_t)denom;
++    const uint64_t r = ticks % (uint64_t)denom;
++    const uint64_t scaled = q * numer;
++    const uint64_t remainder_term = (r * numer) / (uint64_t)denom;
++    return scaled + remainder_term;
+ }
+diff --git a/tests/test_ticks_to_ns.c b/tests/test_ticks_to_ns.c
+new file mode 100644
+index 0000000..f42a9b5
+--- /dev/null
++++ b/tests/test_ticks_to_ns.c
+@@ -0,0 +1,198 @@
++/*
++ * Regression tests for ticks_to_ns().
++ *
++ * Builds against solution.c and checks two things:
++ *   1. a table of hand-computed edge cases, including inputs whose
++ *      ticks * numer intermediate product does not fit in uint64_t, and
++ *   2. a seeded pseudo-random sweep compared against an independent exact
++ *      reference computed with 128-bit integers.
++ *
++ * Run: make test   (or: cc -O2 -Wall -Wextra tests/test_ticks_to_ns.c solution.c -o test_ticks_to_ns && ./test_ticks_to_ns)
++ */
++
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++
++extern uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++#define FUZZ_CASES 400000L
++
++static long cases_run;
++static long failures;
++
++static void check(const char *label, uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t want)
++{
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    cases_run++;
++    if (got != want) {
++        printf("FAIL %-28s ticks_to_ns(%" PRIu64 ", %" PRIu32 ", %" PRIu32
++               ") = %" PRIu64 ", expected %" PRIu64 "\n",
++               label, ticks, numer, denom, got, want);
++        failures++;
++    }
++}
++
++#if defined(__SIZEOF_INT128__) && __SIZEOF_INT128__ >= 16
++#define HAS_WIDE_REFERENCE 1
++#else
++#define HAS_WIDE_REFERENCE 0
++#endif
++
++#if HAS_WIDE_REFERENCE
++
++/*
++ * Independent exact reference: floor(ticks * numer / denom) computed with
++ * unsigned 128-bit integers.  Both operands fit in 128 bits (the product is
++ * below 2^96), so this is exact and unaffected by any 64-bit overflow.
++ */
++static uint64_t exact_floor(uint64_t ticks, uint32_t numer, uint32_t denom, int *fits)
++{
++    const __uint128_t product = (__uint128_t)ticks * (__uint128_t)numer;
++    const __uint128_t quotient = product / (__uint128_t)denom;
++    if (fits != NULL) {
++        *fits = (quotient <= (__uint128_t)UINT64_MAX);
++    }
++    return (uint64_t)quotient;
++}
++
++#else
++static uint64_t exact_floor(uint64_t ticks, uint32_t numer, uint32_t denom, int *fits)
++{
++    (void)ticks; (void)numer; (void)denom;
++    if (fits != NULL) {
++        *fits = 0;
++    }
++    return 0;
++}
++#endif
++
++/* xorshift64*: deterministic, good low-bit dispersion for this sweep. */
++static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
++static uint64_t next_rand(void)
++{
++    uint64_t x = rng_state;
++    x ^= x << 13;
++    x ^= x >> 7;
++    x ^= x << 17;
++    rng_state = x;
++    return x;
++}
++
++int main(void)
++{
++    /* --- Hand-computed cases -------------------------------------------- */
++    check("zero ticks", 0ULL, 12345U, 67890U, 0ULL);
++    check("floor tie", 1ULL, 1U, 2U, 0ULL);
++    check("floor", 3ULL, 1U, 2U, 1ULL);
++    check("small exact", 5ULL, 3U, 2U, 7ULL);
++    check("max ratio 1", UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT64_MAX);
++    check("product overflow", 1ULL << 63, 3U, 2U, 13835058055282163712ULL);
++    check("denom is 2^32-1", UINT64_MAX, 1U, UINT32_MAX, 4294967297ULL);
++    check("ratio 1 with product overflow", (1ULL << 33) + 1ULL, UINT32_MAX, UINT32_MAX,
++          8589934593ULL);
++    check("near top", UINT64_MAX - 1ULL, 2U, 2U, UINT64_MAX - 1ULL);
++    check("max odd", UINT64_MAX - 2ULL, 2U, 2U, UINT64_MAX - 2ULL);
++    check("denominator 1", UINT64_MAX, 1U, 1U, UINT64_MAX);
++    check("equal max values", UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX);
++    check("huge tick equal ratio", 1ULL << 40, UINT32_MAX, UINT32_MAX,
++          1ULL << 40);
++    check("near top quotient", UINT64_MAX - 1ULL, UINT32_MAX, UINT32_MAX,
++          UINT64_MAX - 1ULL);
++    check("small quotient", 1ULL, UINT32_MAX, 1U, UINT32_MAX);
++    check("coprime timebase", 1234567890123456789ULL, 987654321U, 123456789U,
++          9876543210987654321ULL);
++
++    /* --- Seeded sweep ---------------------------------------------------- */
++#if HAS_WIDE_REFERENCE
++    {
++        long contract = 0;
++        long wide_with_overflow = 0;
++        uint64_t seed = 0x243F6A8885A308D3ULL;
++
++        rng_state = seed;
++        for (long i = 0; i < FUZZ_CASES; i++) {
++            uint64_t ticks = next_rand();
++            uint32_t numer = (uint32_t)next_rand();
++            uint32_t denom = (uint32_t)next_rand();
++            if (numer == 0) {
++                numer = 1;
++            }
++            if (denom == 0) {
++                denom = 1;
++            }
++            int fits = 0;
++            uint64_t want = exact_floor(ticks, numer, denom, &fits);
++            if (!fits) {
++                continue;  /* outside the supported contract */
++            }
++            contract++;
++            if ((__uint128_t)ticks * (__uint128_t)numer > (__uint128_t)UINT64_MAX) {
++                wide_with_overflow++;
++            }
++            uint64_t got = ticks_to_ns(ticks, numer, denom);
++            if (got != want) {
++                printf("FAIL fuzz[%ld] ticks_to_ns(%" PRIu64 ", %" PRIu32
++                       ", %" PRIu32 ") = %" PRIu64 ", expected %" PRIu64 "\n",
++                       i, ticks, numer, denom, got, want);
++                failures++;
++                if (failures > 10) {
++                    break;
++                }
++            }
++        }
++        cases_run += contract;
++        printf("fuzz: %ld contract-compliant cases, %ld with a 64-bit-overflowing "
++               "product (all matched reference)\n", contract, wide_with_overflow);
++        if (wide_with_overflow < 1000L) {
++            printf("FAIL too few product-overflowing cases were exercised\n");
++            failures++;
++        }
++    }
++#else
++    printf("note: no 128-bit reference available; skipping randomised sweep\n");
++#endif
++
++#if HAS_WIDE_REFERENCE
++    {
++        /* The domain where the direct ticks * numer product always fits in
++         * 64 bits: t < 2^32 and numer < 2^32.  This exercises the behaviour
++         * the original implementation had whenever it did not overflow. */
++        long legacy = 0;
++        rng_state = 0x452821E638D01377ULL;
++        for (long i = 0; i < FUZZ_CASES / 2L; i++) {
++            uint64_t ticks = next_rand() & 0xFFFFFFFFULL;
++            uint32_t numer = (uint32_t)next_rand();
++            uint32_t denom = (uint32_t)next_rand();
++            if (numer == 0) {
++                numer = 1;
++            }
++            if (denom == 0) {
++                denom = 1;
++            }
++            int fits = 0;
++            uint64_t want = exact_floor(ticks, numer, denom, &fits);
++            if (!fits) {
++                continue;
++            }
++            legacy++;
++            uint64_t got = ticks_to_ns(ticks, numer, denom);
++            if (got != want) {
++                printf("FAIL legacy[%ld] ticks_to_ns(%" PRIu64 ", %" PRIu32
++                       ", %" PRIu32 ") = %" PRIu64 ", expected %" PRIu64 "\n",
++                       i, ticks, numer, denom, got, want);
++                failures++;
++                if (failures > 10) {
++                    break;
++                }
++            }
++        }
++        cases_run += legacy;
++        printf("legacy domain: %ld cases, all matched reference\n", legacy);
++    }
++#endif
++
++    printf("ran %ld checks, %ld failures\n", cases_run, failures);
++    return failures != 0;
++}

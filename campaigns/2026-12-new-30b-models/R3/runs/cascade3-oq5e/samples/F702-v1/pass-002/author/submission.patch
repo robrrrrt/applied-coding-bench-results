@@ -1,0 +1,160 @@
+diff --git a/solution.py b/solution.py
+index 8687490..0ce94ab 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,21 @@
++import errno
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Consume a nonblocking Linux eventfd and return the sum of the
++    counter values read until EAGAIN.
++
++    A read returns the counter as a native-endian unsigned 64-bit value.
++    In ordinary mode the read also resets the counter to zero; in
++    EFD_SEMAPHORE mode each read returns 1 and decrements the counter
++    by one.  The descriptor is left open and its flags are unchanged.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except OSError as exc:
++            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++                return total
++            raise
+diff --git a/test_drain_counter.py b/test_drain_counter.py
+new file mode 100644
+index 0000000..f21d884
+--- /dev/null
++++ b/test_drain_counter.py
+@@ -0,0 +1,123 @@
++import errno
++import fcntl
++import os
++import struct
++import unittest
++
++from solution import drain_counter
++
++
++class DrainCounterTests(unittest.TestCase):
++    def setUp(self):
++        self._fds = []
++
++    def tearDown(self):
++        for fd in self._fds:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
++    def _eventfd(self, flags=os.EFD_NONBLOCK, initval=0):
++        fd = os.eventfd(initval, flags)
++        self._fds.append(fd)
++        return fd
++
++    def _write(self, fd, value):
++        os.eventfd_write(fd, value)
++
++    def test_empty_ordinary_counter_returns_zero(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        self.assertEqual(drain_counter(fd), 0)
++        # The descriptor stays open and usable.
++        os.fstat(fd)
++
++    def test_empty_semaphore_counter_returns_zero(self):
++        fd = self._eventfd(os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 0)
++        os.fstat(fd)
++
++    def test_ordinary_counter_is_returned_and_reset(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        self._write(fd, 42)
++        self.assertEqual(drain_counter(fd), 42)
++        # The counter is drained; a second call sees an empty counter.
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_accumulated_writes_are_summed(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        self._write(fd, 5)
++        self._write(fd, 7)
++        self.assertEqual(drain_counter(fd), 12)
++
++    def test_ordinary_native_64bit_counter_value(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        value = 0x0102030405060708
++        os.write(fd, struct.pack("=Q", value))
++        self.assertEqual(drain_counter(fd), value)
++
++    def test_ordinary_maximum_storable_counter(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        value = 0xFFFFFFFFFFFFFFFE  # UINT64_MAX - 1
++        os.write(fd, struct.pack("=Q", value))
++        self.assertEqual(drain_counter(fd), value)
++
++    def test_ordinary_initial_value_is_consumed(self):
++        fd = self._eventfd(os.EFD_NONBLOCK, initval=17)
++        self.assertEqual(drain_counter(fd), 17)
++
++    def test_semaphore_counter_is_drained_until_eagain(self):
++        fd = self._eventfd(os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self._write(fd, 5)
++        self.assertEqual(drain_counter(fd), 5)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_accumulated_writes_are_summed(self):
++        fd = self._eventfd(os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self._write(fd, 3)
++        self._write(fd, 4)
++        self.assertEqual(drain_counter(fd), 7)
++
++    def test_semaphore_initial_value_is_drained(self):
++        fd = self._eventfd(os.EFD_NONBLOCK | os.EFD_SEMAPHORE, initval=11)
++        self.assertEqual(drain_counter(fd), 11)
++
++    def test_fd_stays_open_and_flags_are_unchanged(self):
++        flags = os.EFD_NONBLOCK | os.EFD_CLOEXEC | os.EFD_SEMAPHORE
++        fd = self._eventfd(flags)
++        before_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertFalse(os.get_blocking(fd))
++
++        self._write(fd, 9)
++        self.assertEqual(drain_counter(fd), 9)
++
++        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), before_flags)
++        self.assertFalse(os.get_blocking(fd))
++        # fstat succeeds: the descriptor is still open.
++        os.fstat(fd)
++
++    def test_drain_does_not_consume_a_failed_read(self):
++        # An empty counter must not raise through to the caller: EAGAIN is
++        # how the drain terminates, not an error.
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_unexpected_read_errors_are_propagated(self):
++        # Reading from a directory fails; drain_counter must not treat that
++        # as "drained".
++        fd = os.open(os.curdir, os.O_RDONLY | os.O_DIRECTORY)
++        self._fds.append(fd)
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(fd)
++        self.assertEqual(ctx.exception.errno, errno.EISDIR)
++
++    def test_closed_descriptor_error_is_propagated(self):
++        fd = self._eventfd(os.EFD_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(fd)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

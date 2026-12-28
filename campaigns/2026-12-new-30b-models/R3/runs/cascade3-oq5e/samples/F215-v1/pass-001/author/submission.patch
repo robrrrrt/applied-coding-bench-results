@@ -1,0 +1,224 @@
+diff --git a/solution.py b/solution.py
+index ac0feb6..bd98129 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,30 @@
+-def extract_row(batch,index):
+-    return dict(batch[index])
++"""Independent extraction of cache rows.
++
++A row extracted by :func:`extract_row` owns every nested container it
++contains: mutating any list, dict (or any other mutable object reachable
++from the returned row) must never mutate the batch it came from, nor any
++row produced by another extraction.
++"""
++
++import copy
++
++__all__ = ["extract_row"]
++
++
++def extract_row(batch, index):
++    """Return an independently owned copy of ``batch[index]``.
++
++    The row is a nested JSON-like mapping of mutable lists/dictionaries
++    and immutable scalar metadata (keys, values, positions, offset).  The
++    whole row, including all nested mutable objects, is deep-copied so the
++    returned row can be changed freely without affecting the batch or any
++    other extraction.  All original values are preserved exactly.
++
++    Indexing is delegated to ``batch``; sequences raise ``IndexError`` for
++    out-of-range positive and negative indices, as before.
++    """
++    # ``dict()`` keeps the existing outer-shape behaviour (a fresh plain
++    # dict keyed like the row); ``deepcopy`` then gives every nested
++    # container its own private object graph.
++    row = dict(batch[index])
++    return copy.deepcopy(row)
+diff --git a/test_extract_row.py b/test_extract_row.py
+new file mode 100644
+index 0000000..d7bbb4e
+--- /dev/null
++++ b/test_extract_row.py
+@@ -0,0 +1,180 @@
++"""Regression tests for independent ownership of extracted cache rows."""
++
++import copy
++import unittest
++
++from solution import extract_row
++
++
++def make_batch():
++    """Build a batch with the row shape described by the fixture.
++
++    ``keys``, ``values``, ``positions`` are nested mutable containers and
++    ``offset`` is an immutable scalar.  Two rows deliberately share one
++    nested list, which makes it possible to check that sharing in the
++    batch never leaks into an extraction.
++    """
++    shared = [["shared"]]
++    row0 = {
++        "keys": [["q1", 1], ["q2", 2]],
++        "values": [[[1.0, 2.0]], [[3.0]]],
++        "positions": [[0], [1], [2]],
++        "offset": 17,
++        "metadata": {"nested": {"deep": ["a", "b"]}, "flag": True},
++        "shared": shared,
++    }
++    row1 = {
++        "keys": [["r1", 3], ["r2", 4]],
++        "values": [[[5.0]], [[6.0], [7.0]]],
++        "positions": [[10], [11]],
++        "offset": -3,
++        "metadata": {"nested": {"deep": ["c"]}, "flag": False},
++        "shared": shared,
++    }
++    row2 = {
++        "keys": [],
++        "values": [],
++        "positions": [],
++        "offset": 0,
++        "metadata": {"nested": {}, "list": [], "dict": {}},
++        "shared": [],
++    }
++    return [row0, row1, row2]
++
++
++class ExtractRowTests(unittest.TestCase):
++    def test_all_values_preserved(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++        for index in range(len(batch)):
++            row = extract_row(batch, index)
++            self.assertEqual(row, batch[index])
++            self.assertEqual(row, snapshot[index])
++            self.assertEqual(list(row), list(batch[index]))
++
++    def test_returns_new_outer_dict(self):
++        batch = make_batch()
++        for index in range(len(batch)):
++            row = extract_row(batch, index)
++            self.assertIsInstance(row, dict)
++            self.assertIsNot(row, batch[index])
++
++    def test_nested_mutation_does_not_affect_batch(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++        row = extract_row(batch, 0)
++
++        row["keys"][0].append("mutated-key")
++        row["keys"][0][0] = "replaced"
++        row["values"][0].append([99.0])
++        row["values"].append([[0.0]])
++        row["positions"][0].append(99)
++        row["metadata"]["nested"]["deep"].append("extra")
++        row["metadata"]["nested"]["new"] = "value"
++        row["metadata"]["flag"] = "changed"
++        row["offset"] = "not-an-int"
++        row["brand_new"] = []
++        del row["shared"]
++        row["shared"] = "replaced-shared"
++
++        self.assertEqual(batch, snapshot)
++
++        # A fresh extraction is untouched by the mutations above.
++        self.assertEqual(extract_row(batch, 0), snapshot[0])
++
++    def test_two_extractions_are_independent(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        first = extract_row(batch, 1)
++        second = extract_row(batch, 1)
++
++        first["keys"][0].append("only-in-first")
++        first["metadata"]["nested"]["deep"].append("only-in-first")
++        first["metadata"]["flag"] = "mutated"
++        first["new"] = {"anything": [1, 2]}
++
++        self.assertEqual(batch, snapshot)
++        self.assertEqual(second, snapshot[1])
++        self.assertEqual(extract_row(batch, 1), snapshot[1])
++
++    def test_shared_batch_substructure_is_not_shared_with_extractee(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        row0 = extract_row(batch, 0)
++        row1 = extract_row(batch, 1)
++
++        # Both rows were copied independently; their copies never alias.
++        self.assertIsNot(row0["shared"], row1["shared"])
++        self.assertIsNot(row0["shared"], batch[0]["shared"])
++
++        row0["shared"][0].append("leaked")
++        self.assertEqual(batch, snapshot)
++        self.assertEqual(row1["shared"], snapshot[1]["shared"])
++        self.assertEqual(row0["shared"], [["shared", "leaked"]])
++
++    def test_mutating_batch_after_extraction_does_not_change_row(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++        row = extract_row(batch, 2)
++
++        batch[2]["keys"].append(["late"])
++        batch[2]["values"].append([[1.0]])
++        batch[2]["metadata"]["nested"]["late"] = ["value"]
++        batch.append({"late": True})
++
++        self.assertEqual(row, snapshot[2])
++        self.assertEqual(snapshot[2]["keys"], [])
++
++    def test_negative_in_range_index(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        row = extract_row(batch, -1)
++        self.assertEqual(row, batch[-1])
++        self.assertIsNot(row, batch[-1])
++
++        row["keys"].append(["x"])
++        self.assertEqual(batch, snapshot)
++        self.assertEqual(extract_row(batch, -1), snapshot[-1])
++
++    def test_out_of_range_indices_raise_index_error(self):
++        batch = make_batch()
++        empty = []
++
++        for batch_like, length in ((batch, len(batch)), (empty, 0)):
++            for index in (
++                length,
++                length + 1,
++                -length - 1 if length else -1,
++                -1000,
++            ):
++                with self.assertRaises(IndexError):
++                    extract_row(batch_like, index)
++
++    def test_empty_batch_out_of_range(self):
++        for index in (0, 1, -1, -2):
++            with self.assertRaises(IndexError):
++                extract_row([], index)
++
++    def test_nested_empty_containers_preserved(self):
++        batch = [{"keys": {}, "values": [[]], "positions": [], "offset": 1.5,
++                  "metadata": {"nested": [], "list": [], "dict": {}}}]
++        row = extract_row(batch, 0)
++        self.assertEqual(row, batch[0])
++        self.assertEqual(row["keys"], {})
++        self.assertEqual(row["values"], [[]])
++        self.assertEqual(row["metadata"]["nested"], [])
++
++    def test_repeated_extractions_share_no_mutable_identity(self):
++        batch = make_batch()
++        rows = [extract_row(batch, 0) for _ in range(5)]
++        for other in rows[1:]:
++            self.assertIsNot(other, rows[0])
++            self.assertIsNot(other["keys"], rows[0]["keys"])
++            self.assertIsNot(other["shared"], rows[0]["shared"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

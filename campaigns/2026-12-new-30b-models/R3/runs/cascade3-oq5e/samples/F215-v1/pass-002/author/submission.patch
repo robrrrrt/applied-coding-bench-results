@@ -1,0 +1,259 @@
+diff --git a/solution.py b/solution.py
+index ac0feb6..d8d77a7 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,30 @@
+-def extract_row(batch,index):
+-    return dict(batch[index])
++"""Cache-row extraction with independent ownership semantics."""
++
++import copy
++
++
++def extract_row(batch, index):
++    """Return an independently owned copy of the cache row at ``index``.
++
++    The row at ``batch[index]`` is a nested JSON-like mapping: its values may
++    be mutable lists or dictionaries, while the scalar metadata (``keys``,
++    ``values``, ``positions``, ``offset``, and so on) is immutable.  The
++    returned row is a deep copy, so mutating any nested object in it never
++    changes ``batch`` and never changes a row returned by another call.
++
++    All values, including the immutable scalar metadata, are preserved.  An
++    out-of-range index raises :class:`IndexError`, matching normal sequence
++    indexing.
++    """
++    try:
++        row = batch[index]
++    except KeyError:
++        # Mapping-backed batches report an absent key with KeyError; an
++        # absent index is still an out-of-range index and must surface as
++        # IndexError.
++        raise IndexError("row index out of range") from None
++
++    # dict(...) keeps the existing behaviour of normalising a row mapping to
++    # a plain dict; deepcopy then copies every nested container so the result
++    # owns all of its mutable state while sharing immutable scalars.
++    return copy.deepcopy(dict(row))
+\ No newline at end of file
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_extract_row.py b/tests/test_extract_row.py
+new file mode 100644
+index 0000000..edc6ad3
+--- /dev/null
++++ b/tests/test_extract_row.py
+@@ -0,0 +1,211 @@
++"""Regression tests for extract_row ownership semantics."""
++
++import copy
++import unittest
++
++from solution import extract_row
++
++
++def make_batch():
++    """A batch whose rows contain deeply nested mutable containers."""
++    return [
++        {
++            "keys": [1, 2, 3],
++            "values": {"alpha": [1, 2], "beta": {"gamma": [3, 4]}},
++            "positions": [0, 1, 2],
++            "offset": 12,
++            "scale": 1.5,
++            "active": True,
++            "label": "row",
++            "empty": None,
++        },
++        {
++            "keys": [4, 5],
++            "values": {"alpha": [6]},
++            "positions": [3, 4],
++            "offset": 13,
++        },
++    ]
++
++
++class ExtractRowTests(unittest.TestCase):
++    def test_returns_all_values_unchanged(self):
++        batch = make_batch()
++        before = copy.deepcopy(batch)
++
++        row = extract_row(batch, 0)
++
++        self.assertEqual(row, batch[0])
++        self.assertEqual(list(row), list(batch[0]))
++        self.assertEqual(
++            row,
++            {
++                "keys": [1, 2, 3],
++                "values": {"alpha": [1, 2], "beta": {"gamma": [3, 4]}},
++                "positions": [0, 1, 2],
++                "offset": 12,
++                "scale": 1.5,
++                "active": True,
++                "label": "row",
++                "empty": None,
++            },
++        )
++        # Extraction itself must not mutate the batch.
++        self.assertEqual(batch, before)
++
++    def test_top_level_mutation_is_independent(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        row = extract_row(batch, 0)
++        row["keys"].append(99)
++        row["values"]["alpha"].append(99)
++        row["values"]["beta"]["gamma"].append(99)
++        row["positions"].append(99)
++        row["offset"] = 999
++        row["new_key"] = "added"
++        del row["label"]
++
++        self.assertEqual(batch, snapshot)
++
++    def test_each_nested_object_is_owned_independently(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        row = extract_row(batch, 0)
++
++        row["keys"][0] = -1
++        row["values"]["alpha"][0] = -2
++        row["values"]["beta"]["gamma"].clear()
++        row["positions"][1] = -3
++        row["offset"] = -4
++        row["scale"] = -5.0
++        row["active"] = False
++        row["label"] = ""
++        row["empty"] = 0
++
++        self.assertEqual(batch, snapshot)
++
++    def test_scalar_metadata_is_preserved(self):
++        batch = make_batch()
++        row = extract_row(batch, 0)
++
++        self.assertEqual(row["keys"], [1, 2, 3])
++        self.assertEqual(row["positions"], [0, 1, 2])
++        self.assertEqual(row["offset"], 12)
++        self.assertEqual(row["scale"], 1.5)
++        self.assertIs(row["active"], True)
++        self.assertEqual(row["label"], "row")
++        self.assertIsNone(row["empty"])
++        self.assertEqual(row["values"], batch[0]["values"])
++
++    def test_extracting_twice_gives_independent_rows(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        first = extract_row(batch, 0)
++        second = extract_row(batch, 0)
++
++        self.assertIsNot(first, second)
++        self.assertIsNot(first["keys"], second["keys"])
++        self.assertIsNot(first["values"], second["values"])
++        self.assertIsNot(first["values"]["alpha"], second["values"]["alpha"])
++        self.assertIsNot(first["values"]["beta"], second["values"]["beta"])
++
++        first["keys"].append(100)
++        first["values"]["alpha"].append(101)
++        first["values"]["beta"]["gamma"].append(102)
++        first["positions"].append(103)
++        first["offset"] = 104
++
++        self.assertEqual(second, batch[0])
++        self.assertEqual(batch, snapshot)
++
++    def test_nested_containers_in_deeply_nested_rows(self):
++        row = {
++            "keys": [1],
++            "values": [
++                {"positions": [[1, 2], {"deep": [3, 4]}]},
++            ],
++            "offset": 0,
++        }
++        batch = [row]
++
++        extracted = extract_row(batch, 0)
++
++        extracted["values"][0]["positions"][0].append(99)
++        extracted["values"][0]["positions"][1]["deep"].append(98)
++        extracted["keys"].append(97)
++
++        self.assertEqual(row, {"keys": [1], "values": [{"positions": [[1, 2], {"deep": [3, 4]}]}], "offset": 0})
++        self.assertEqual(batch[0]["values"][0]["positions"][0], [1, 2])
++
++    def test_out_of_range_indices_raise_index_error(self):
++        batch = make_batch()
++        count = len(batch)
++
++        for index in (
++            count,
++            count + 1,
++            count + 100,
++            -count - 1,
++            -count - 100,
++        ):
++            with self.assertRaises(IndexError, msg=f"index={index}"):
++                extract_row(batch, index)
++
++    def test_negative_index_within_range_keeps_supported_behaviour(self):
++        batch = make_batch()
++        self.assertEqual(extract_row(batch, -1), batch[-1])
++        self.assertEqual(extract_row(batch, 0), batch[0])
++        self.assertEqual(extract_row(batch, -2), batch[0])
++
++    def test_mapping_backed_batch_out_of_range_raises_index_error(self):
++        batch = {0: {"keys": [1]}, 1: {"keys": [2]}}
++
++        self.assertEqual(extract_row(batch, 0), {"keys": [1]})
++
++        for index in (2, -3, 100):
++            with self.assertRaises(IndexError, msg=f"index={index}"):
++                extract_row(batch, index)
++
++    def test_non_integer_index_raises_type_error(self):
++        batch = make_batch()
++        with self.assertRaises(TypeError):
++            extract_row(batch, "0")
++        with self.assertRaises(TypeError):
++            extract_row(batch, 1.0)
++
++    def test_extraction_is_independent_of_between_rows(self):
++        batch = make_batch()
++        snapshot = copy.deepcopy(batch)
++
++        row0 = extract_row(batch, 0)
++        row0["values"]["alpha"].append(500)
++
++        self.assertEqual(batch[1], {"keys": [4, 5], "values": {"alpha": [6]}, "positions": [3, 4], "offset": 13})
++        self.assertEqual(batch, snapshot)
++
++    def test_shared_reference_within_a_row_does_not_leak_to_batch(self):
++        shared = [1, 2]
++        batch = [{"a": shared, "b": shared}]
++
++        extracted = extract_row(batch, 0)
++
++        self.assertIs(extracted["a"], extracted["b"])
++        extracted["a"].append(3)
++
++        self.assertEqual(batch[0]["a"], [1, 2])
++        self.assertEqual(batch[0]["b"], [1, 2])
++
++    def test_batch_of_rows_can_be_mutated_safely(self):
++        batch = make_batch()
++        row = extract_row(batch, 0)
++        row["keys"][0] = 777
++
++        self.assertEqual(batch[0]["keys"], [1, 2, 3])
++        self.assertEqual(batch[1]["keys"], [4, 5])
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,196 @@
+diff --git a/solution.py b/solution.py
+index 6556a99..d7e3594 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,11 +1,60 @@
++"""Per-model saved settings persisted in a JSON document.
++
++The persisted file has the shape ``{"models": {id: {field: value}}}``.
++Only fields present in a patch are applied; an explicit ``None`` value
++clears that field's saved override so :func:`effective` falls back to the
++default.
++"""
+ import json
+ from pathlib import Path
++
++
++def _load(path):
++    """Read the persisted document, tolerating a missing/empty file."""
++    if not Path(path).exists():
++        return {"models": {}}
++    text = Path(path).read_text()
++    if not text.strip():
++        return {"models": {}}
++    data = json.loads(text)
++    if not isinstance(data, dict):
++        return {"models": {}}
++    data.setdefault("models", {})
++    if not isinstance(data["models"], dict):
++        data["models"] = {}
++    return data
++
++
+ def save_patch(path, model, patch):
+-    p=Path(path); data=json.loads(p.read_text()) if p.exists() else {'models':{}}
+-    saved=data['models'].setdefault(model,{})
+-    for key,value in patch.items():
+-        if value is not None: saved[key]=value
++    """Apply *patch* to the saved settings of *model* at *path*.
++
++    Fields absent from *patch* keep their current saved values.  A field
++    explicitly set to ``None`` has its saved override removed.  ``False``,
++    ``0`` and ``""`` are ordinary valid saved values.  Other models and
++    other top-level document keys are preserved.
++    """
++    p = Path(path)
++    data = _load(p)
++    saved = data["models"].setdefault(model, {})
++    for key, value in patch.items():
++        if value is None:
++            saved.pop(key, None)
++        else:
++            saved[key] = value
+     p.write_text(json.dumps(data))
++
++
+ def effective(path, model, defaults):
+-    data=json.loads(Path(path).read_text())
+-    return dict(defaults,**data['models'].get(model,{}))
++    """Return *defaults* merged with *model*'s saved overrides.
++
++    The result is a fresh dictionary and *defaults* is never modified.
++    Saved ``None`` values are treated as cleared overrides and therefore
++    leave the default in place.
++    """
++    data = _load(path)
++    saved = data["models"].get(model, {})
++    merged = dict(defaults)
++    for key, value in saved.items():
++        if value is not None:
++            merged[key] = value
++    return merged
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..1c78040
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,118 @@
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++import solution
++
++
++class SavePatchTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.path = Path(self._tmp.name) / "settings.json"
++
++    def read(self):
++        return json.loads(self.path.read_text())
++
++    def test_fresh_file_gets_models_shape(self):
++        solution.save_patch(self.path, "m", {"alias": "x"})
++        self.assertEqual(self.read(), {"models": {"m": {"alias": "x"}}})
++
++    def test_patch_applies_and_merges_defaults(self):
++        solution.save_patch(self.path, "m", {"alias": "x"})
++        self.assertEqual(
++            solution.effective(self.path, "m", {"alias": "d", "lang": "py"}),
++            {"alias": "x", "lang": "py"},
++        )
++
++    def test_absent_fields_preserve_existing_saved_values(self):
++        solution.save_patch(self.path, "m", {"alias": "first", "lang": "en"})
++        solution.save_patch(self.path, "m", {"alias": "second"})
++        self.assertEqual(self.read()["models"]["m"], {"alias": "second", "lang": "en"})
++        self.assertEqual(
++            solution.effective(self.path, "m", {"alias": "d", "lang": "d"}),
++            {"alias": "second", "lang": "en"},
++        )
++
++    def test_explicit_null_clears_saved_override(self):
++        solution.save_patch(self.path, "m", {"alias": "saved", "lang": "en"})
++        solution.save_patch(self.path, "m", {"alias": None})
++        self.assertEqual(self.read()["models"]["m"], {"lang": "en"})
++        self.assertEqual(
++            solution.effective(self.path, "m", {"alias": "d", "lang": "d"}),
++            {"alias": "d", "lang": "en"},
++        )
++
++    def test_explicit_null_never_saved_keeps_default(self):
++        solution.save_patch(self.path, "m", {"alias": None})
++        self.assertEqual(self.read(), {"models": {"m": {}}})
++        self.assertEqual(
++            solution.effective(self.path, "m", {"alias": "d"}),
++            {"alias": "d"},
++        )
++
++    def test_false_zero_and_empty_string_are_valid_saved_values(self):
++        patch = {"enabled": False, "retries": 0, "name": ""}
++        solution.save_patch(self.path, "m", patch)
++        self.assertEqual(self.read()["models"]["m"], patch)
++        self.assertEqual(
++            solution.effective(self.path, "m", {"enabled": True, "retries": 3, "name": "x"}),
++            {"enabled": False, "retries": 0, "name": ""},
++        )
++
++    def test_other_models_and_top_level_fields_are_preserved(self):
++        solution.save_patch(self.path, "m1", {"alias": "one"})
++        self.path.write_text(
++            json.dumps({"models": {"m1": {"alias": "one"}}, "version": 3})
++        )
++        solution.save_patch(self.path, "m2", {"lang": "fr"})
++        data = self.read()
++        self.assertEqual(data["models"]["m1"], {"alias": "one"})
++        self.assertEqual(data["models"]["m2"], {"lang": "fr"})
++        self.assertEqual(data["version"], 3)
++
++    def test_save_does_not_rewrite_other_saved_fields(self):
++        solution.save_patch(self.path, "m", {"a": 1, "b": 2})
++        solution.save_patch(self.path, "m", {"a": 3})
++        self.assertEqual(self.read()["models"]["m"], {"a": 3, "b": 2})
++
++
++class EffectiveTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.path = Path(self._tmp.name) / "settings.json"
++
++    def test_missing_file_uses_all_defaults(self):
++        self.assertEqual(solution.effective(self.path, "m", {"a": 1}), {"a": 1})
++
++    def test_result_is_fresh_and_defaults_are_not_changed(self):
++        defaults = {"a": 1, "b": 2}
++        snapshot = dict(defaults)
++        solution.save_patch(self.path, "m", {"a": 9})
++        first = solution.effective(self.path, "m", defaults)
++        self.assertEqual(first, {"a": 9, "b": 2})
++        first["a"] = 100
++        first["extra"] = True
++        second = solution.effective(self.path, "m", defaults)
++        self.assertEqual(second, {"a": 9, "b": 2})
++        self.assertEqual(defaults, snapshot)
++
++    def test_saved_none_is_ignored_when_merging(self):
++        self.path.write_text(json.dumps({"models": {"m": {"a": None}}}))
++        self.assertEqual(
++            solution.effective(self.path, "m", {"a": 1, "b": 2}),
++            {"a": 1, "b": 2},
++        )
++
++    def test_other_models_do_not_leak(self):
++        solution.save_patch(self.path, "other", {"a": 7})
++        self.assertEqual(
++            solution.effective(self.path, "m", {"a": 1}),
++            {"a": 1},
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

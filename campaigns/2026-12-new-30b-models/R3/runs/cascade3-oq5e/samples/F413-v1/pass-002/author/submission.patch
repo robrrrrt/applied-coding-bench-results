@@ -1,0 +1,229 @@
+diff --git a/solution.py b/solution.py
+index ab4560b..c257467 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,45 @@
+-import json,os,sys
++"""Run squared work in spawned worker processes.
++
++Importing this module is inert: no worker processes are started and no pool is
++created at import time.  ``run_jobs`` creates its pool lazily using the
++``spawn`` start method, so the module is safe to import under any start method
++(including ``multiprocessing.set_start_method('spawn')``) and behaves the same
++on macOS and Linux.  The pool is closed and joined before ``run_jobs`` returns.
++"""
++
++import json
++import os
++import sys
+ from multiprocessing import get_context
+-def work(value):return value*value,os.getpid()
+-POOL=get_context('spawn').Pool(2)
+-def run_jobs(values):return POOL.map(work,values)
+-if __name__=='__main__':print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
++
++#: Number of worker processes used by :func:`run_jobs`.
++WORKERS = 2
++
++
++def work(value):
++    """Return ``(square, worker_pid)`` for *value* in a worker process."""
++    return value * value, os.getpid()
++
++
++def run_jobs(values):
++    """Square every value using spawned worker processes.
++
++    Returns one ``(square, worker_pid)`` pair per input value, in input order.
++    The pool is closed and joined before this function returns, so no worker
++    processes are left running.
++    """
++    pool = get_context('spawn').Pool(WORKERS)
++    try:
++        result = pool.map(work, values)
++    except BaseException:
++        pool.terminate()
++        pool.join()
++        raise
++    else:
++        pool.close()
++        pool.join()
++        return result
++
++
++if __name__ == '__main__':
++    print(json.dumps(run_jobs(json.loads(sys.argv[1]))))
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..5debf9a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,167 @@
++"""Regression tests for spawn-safe worker startup in solution.py."""
++
++import json
++import multiprocessing
++import os
++import subprocess
++import sys
++import unittest
++
++REPO = os.path.dirname(os.path.abspath(__file__))
++
++import solution  # noqa: E402  (deliberately imported after constants, module is inert)
++
++
++def run_python(code):
++    return subprocess.run(
++        [sys.executable, '-c', code],
++        cwd=REPO,
++        capture_output=True,
++        text=True,
++    )
++
++
++class InertImportTests(unittest.TestCase):
++    """Importing solution must never start worker processes."""
++
++    def _run(self, code):
++        return run_python(code)
++
++    def test_import_under_spawn_start_method_is_inert(self):
++        code = (
++            "import multiprocessing\n"
++            "multiprocessing.set_start_method('spawn', force=True)\n"
++            "import solution\n"
++            "assert multiprocessing.active_children() == [], 'import started workers'\n"
++            "assert not hasattr(solution, 'POOL'), 'module-level pool remains'\n"
++            "print('ok')\n"
++        )
++        result = self._run(code)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), 'ok')
++        self.assertEqual(result.stderr, '')
++
++    def test_import_is_quiet(self):
++        result = self._run('import solution')
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout, '')
++        self.assertEqual(result.stderr, '')
++
++
++class RunJobsTests(unittest.TestCase):
++    def test_squares_and_pids_in_input_order(self):
++        values = [10, 3, 100, 7, 42, 1]
++        pairs = solution.run_jobs(values)
++        self.assertEqual(len(pairs), len(values))
++        self.assertEqual([pair[0] for pair in pairs], [v * v for v in values])
++        for value, (square, pid) in zip(values, pairs):
++            self.assertEqual(square, value * value)
++            self.assertIsInstance(pid, int)
++            self.assertNotEqual(pid, os.getpid())
++
++    def test_empty_input_returns_empty_list(self):
++        self.assertEqual(solution.run_jobs([]), [])
++
++    def test_pool_is_closed_and_joined_before_return(self):
++        solution.run_jobs([1, 2, 3])
++        # Every worker must be reaped before run_jobs returns.
++        self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_repeated_calls_do_not_leak_workers(self):
++        for _ in range(3):
++            pairs = solution.run_jobs([5, 6, 7, 8])
++            self.assertEqual([p[0] for p in pairs], [25, 36, 49, 64])
++            self.assertEqual(multiprocessing.active_children(), [])
++
++    def test_workers_are_spawned_processes(self):
++        code = (
++            "import multiprocessing\n"
++            "real = multiprocessing.get_context\n"
++            "seen = []\n"
++            "def recorder(name):\n"
++            "    seen.append(name)\n"
++            "    return real(name)\n"
++            "multiprocessing.get_context = recorder\n"
++            "import solution\n"
++            "solution.run_jobs([1, 2])\n"
++            "assert seen == ['spawn'], seen\n"
++            "assert multiprocessing.active_children() == [], multiprocessing.active_children()\n"
++            "print('ok')\n"
++        )
++        result = run_python(code)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), 'ok')
++        self.assertEqual(result.stderr, '')
++
++    def test_run_jobs_under_global_spawn_start_method(self):
++        code = (
++            "import multiprocessing\n"
++            "multiprocessing.set_start_method('spawn', force=True)\n"
++            "import solution\n"
++            "pairs = solution.run_jobs([2, 3, 4])\n"
++            "assert [p[0] for p in pairs] == [4, 9, 16], pairs\n"
++            "assert multiprocessing.active_children() == [], multiprocessing.active_children()\n"
++            "print('ok')\n"
++        )
++        result = run_python(code)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), 'ok')
++        self.assertEqual(result.stderr, '')
++
++    def test_run_jobs_never_uses_python_fork(self):
++        code = (
++            "import os\n"
++            "def _boom(*args, **kwargs):\n"
++            "    raise AssertionError('fork() was used')\n"
++            "os.fork = _boom\n"
++            "import solution, multiprocessing\n"
++            "pairs = solution.run_jobs([1, 2, 3])\n"
++            "assert [p[0] for p in pairs] == [1, 4, 9], pairs\n"
++            "assert multiprocessing.active_children() == [], multiprocessing.active_children()\n"
++            "print('ok')\n"
++        )
++        result = run_python(code)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), 'ok')
++        self.assertEqual(result.stderr, '')
++
++
++class CliTests(unittest.TestCase):
++    def _run(self, argument):
++        return subprocess.run(
++            [sys.executable, 'solution.py', argument],
++            cwd=REPO,
++            capture_output=True,
++            text=True,
++        )
++
++    def test_cli_prints_json_array_of_pairs(self):
++        values = [4, -2, 0, 11]
++        result = self._run(json.dumps(values))
++        self.assertEqual(result.returncode, 0, result.stderr)
++        payload = json.loads(result.stdout)
++        self.assertEqual([pair[0] for pair in payload], [v * v for v in values])
++        self.assertEqual(len(payload), len(values))
++        # Worker pids are real integers.
++        self.assertTrue(all(isinstance(pid, int) for _, pid in payload))
++        self.assertEqual(result.stdout, json.dumps(payload) + '\n')
++        self.assertEqual(result.stderr, '')
++
++    def test_cli_empty_input(self):
++        result = self._run('[]')
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(json.loads(result.stdout), [])
++        self.assertEqual(result.stdout, '[]\n')
++
++    def test_cli_requires_an_argument(self):
++        result = subprocess.run(
++            [sys.executable, 'solution.py'],
++            cwd=REPO,
++            capture_output=True,
++            text=True,
++        )
++        self.assertNotEqual(result.returncode, 0)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file

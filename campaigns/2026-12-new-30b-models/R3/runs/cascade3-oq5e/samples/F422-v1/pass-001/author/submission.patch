@@ -1,0 +1,237 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..7bbddfc 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,17 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    """Create a parent row or update its name, keeping its children intact.
++
++    The caller owns the transaction: this helper neither commits nor rolls
++    back.  An upsert is used instead of INSERT OR REPLACE because the
++    latter deletes and re-inserts the parent row, which cascades to the
++    child rows.
++    """
++    connection.execute(
++        """
++        INSERT INTO parent(id, name)
++        VALUES (?, ?)
++        ON CONFLICT(id)
++        DO UPDATE SET name = excluded.name
++        """,
++        (id, name),
++    )
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_save_parent.py b/tests/test_save_parent.py
+new file mode 100644
+index 0000000..f3b9915
+--- /dev/null
++++ b/tests/test_save_parent.py
+@@ -0,0 +1,203 @@
++"""Regression tests for save_parent.
++
++Run with either:
++    python -m unittest discover -s tests -v
++    python -m pytest tests -q
++"""
++
++import os
++import sqlite3
++import sys
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from solution import save_parent  # noqa: E402
++
++SCHEMA = """
++CREATE TABLE parent(
++    id INTEGER PRIMARY KEY,
++    name TEXT
++);
++CREATE TABLE child(
++    id INTEGER PRIMARY KEY,
++    parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE,
++    value TEXT
++);
++"""
++
++
++class SaveParentTestCase(unittest.TestCase):
++    def setUp(self):
++        self.connection = sqlite3.connect(":memory:")
++        self.connection.execute("PRAGMA foreign_keys = ON")
++        self.connection.executescript(SCHEMA)
++        self.connection.commit()
++
++    def tearDown(self):
++        self.connection.close()
++
++    def _create_parent_with_children(self, parent_id=1):
++        self.connection.execute(
++            "INSERT INTO parent(id, name) VALUES (?, ?)", (parent_id, "Old name")
++        )
++        for child_id, value in enumerate(("one", "two", "three"), start=1):
++            self.connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES (?, ?, ?)",
++                (child_id, parent_id, value),
++            )
++        self.connection.commit()
++
++    def _children(self, parent_id=1):
++        return self.connection.execute(
++            "SELECT id, parent_id, value FROM child WHERE parent_id = ? "
++            "ORDER BY id",
++            (parent_id,),
++        ).fetchall()
++
++    # --- public behaviour -------------------------------------------------
++
++    def test_creates_parent_and_returns_none(self):
++        result = save_parent(self.connection, 42, "Created")
++        self.assertIsNone(result)
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (42,)
++            ).fetchone(),
++            (42, "Created"),
++        )
++
++    def test_update_keeps_identity_and_children(self):
++        self._create_parent_with_children()
++
++        result = save_parent(self.connection, 1, "New name")
++
++        self.assertIsNone(result)
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (1,)
++            ).fetchone(),
++            (1, "New name"),
++        )
++        # Identity and every child row are untouched by the name change.
++        self.assertEqual(self._children(), [
++            (1, 1, "one"),
++            (2, 1, "two"),
++            (3, 1, "three"),
++        ])
++
++    def test_update_many_times_keeps_children(self):
++        self._create_parent_with_children()
++
++        for expected_name in ("Name 2", "Name 3", "Name 4"):
++            save_parent(self.connection, 1, expected_name)
++
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (1,)
++            ).fetchone(),
++            (1, "Name 4"),
++        )
++        self.assertEqual(self._children(), [
++            (1, 1, "one"),
++            (2, 1, "two"),
++            (3, 1, "three"),
++        ])
++
++    def test_update_parent_without_children(self):
++        self.connection.execute(
++            "INSERT INTO parent(id, name) VALUES (?, ?)", (7, "Old")
++        )
++        self.connection.commit()
++        save_parent(self.connection, 7, "Fresh")
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (7,)
++            ).fetchone(),
++            (7, "Fresh"),
++        )
++
++    def test_update_does_not_affect_sibling_parents(self):
++        self._create_parent_with_children(1)
++        self.connection.execute(
++            "INSERT INTO parent(id, name) VALUES (?, ?)", (2, "Sibling")
++        )
++        self.connection.execute(
++            "INSERT INTO child(id, parent_id, value) VALUES (?, ?, ?)",
++            (4, 2, "sibling child"),
++        )
++        self.connection.commit()
++
++        save_parent(self.connection, 1, "Updated")
++
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (1,)
++            ).fetchone(),
++            (1, "Updated"),
++        )
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, name FROM parent WHERE id = ?", (2,)
++            ).fetchone(),
++            (2, "Sibling"),
++        )
++        self.assertEqual(self._children(), [
++            (1, 1, "one"),
++            (2, 1, "two"),
++            (3, 1, "three"),
++        ])
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT id, parent_id, value FROM child WHERE id = ?", (4,)
++            ).fetchone(),
++            (4, 2, "sibling child"),
++        )
++
++    def test_delete_still_cascades_children(self):
++        self._create_parent_with_children()
++        self.connection.execute("DELETE FROM parent WHERE id = ?", (1,))
++        self.connection.commit()
++        self.assertEqual(self._children(), [])
++
++    # --- transaction ownership --------------------------------------------
++
++    def test_helper_does_not_commit_or_rollback(self):
++        self.connection.execute("BEGIN")
++        save_parent(self.connection, 9, "Pending name")
++        # The caller's transaction is still open and sees the change.
++        self.assertTrue(self.connection.in_transaction)
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT name FROM parent WHERE id = ?", (9,)
++            ).fetchone(),
++            ("Pending name",),
++        )
++        # Rolling the whole transaction back removes everything, so the
++        # helper cannot have committed (or rolled back) on its own.
++        self.connection.rollback()
++        self.assertEqual(
++            self.connection.execute("SELECT id FROM parent").fetchall(), []
++        )
++
++    def test_updates_are_visible_in_open_transaction(self):
++        self.connection.execute("BEGIN")
++        save_parent(self.connection, 5, "First")
++        save_parent(self.connection, 5, "Second")
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT name FROM parent WHERE id = ?", (5,)
++            ).fetchone(),
++            ("Second",),
++        )
++        self.connection.execute("COMMIT")
++        self.assertEqual(
++            self.connection.execute(
++                "SELECT name FROM parent WHERE id = ?", (5,)
++            ).fetchone(),
++            ("Second",),
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

@@ -1,0 +1,272 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..0e80aaa 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,98 @@
++"""Run a child process and capture its stdout and stderr without deadlocking.
++
++The implementation starts two reader threads that drain the child's stdout
++and stderr pipes concurrently while the parent waits for the child to
++exit.  That way a child producing more data than the pipe buffers can hold
++keeps writing (and eventually exiting) instead of blocking forever.  On a
++timeout the child is killed and reaped, and every byte already written to
++either stream is collected exactly once before returning.
++"""
++
++import os
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++_READ_CHUNK = 1 << 16
++
++
++def _drain(fd, chunks):
++    """Read *fd* to EOF, appending each chunk to *chunks*."""
++    while True:
++        try:
++            chunk = os.read(fd, _READ_CHUNK)
++        except OSError:
++            # The stream ended or the descriptor became unusable; whatever
++            # was readable has already been consumed exactly once.
++            break
++        if not chunk:
++            break
++        chunks.append(chunk)
++
++
++def capture(command, timeout):
++    """Run one child process and capture its output.
++
++    Returns a dict with ``stdout`` and ``stderr`` as bytes, ``returncode``
++    as an int (preserved when the child exits on its own), and
++    ``timed_out`` as a bool.  *timeout* is the maximum time to wait for the
++    child; if it expires the child is killed, reaped, and the bytes already
++    written to both streams are returned.
++    """
++    process = subprocess.Popen(
++        command,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++    )
++
++    stdout_chunks = []
++    stderr_chunks = []
++
++    stdout_reader = threading.Thread(
++        target=_drain,
++        args=(process.stdout.fileno(), stdout_chunks),
++    )
++    stderr_reader = threading.Thread(
++        target=_drain,
++        args=(process.stderr.fileno(), stderr_chunks),
++    )
++    stdout_reader.start()
++    stderr_reader.start()
++
++    timed_out = False
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
++        process.wait(timeout=timeout)
+     except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        timed_out = True
++        try:
++            process.kill()
++        except ProcessLookupError:
++            # The child exited on its own between the timeout and the kill.
++            pass
++        process.wait()
++    except BaseException:
++        # Never leave a child running or a reader thread blocked on a pipe.
++        if process.poll() is None:
++            try:
++                process.kill()
++            except ProcessLookupError:
++                pass
++            process.wait()
++        stdout_reader.join()
++        stderr_reader.join()
++        raise
++
++    stdout_reader.join()
++    stderr_reader.join()
++
++    stdout = b"".join(stdout_chunks)
++    stderr = b"".join(stderr_chunks)
++
++    process.stdout.close()
++    process.stderr.close()
++
++    return {
++        "stdout": stdout,
++        "stderr": stderr,
++        "returncode": process.returncode,
++        "timed_out": timed_out,
++    }
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/test_capture.py b/tests/test_capture.py
+new file mode 100644
+index 0000000..a1275a7
+--- /dev/null
++++ b/tests/test_capture.py
+@@ -0,0 +1,153 @@
++"""Regression tests for solution.capture."""
++
++import os
++import sys
++import tempfile
++import unittest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from solution import capture  # noqa: E402
++
++PAYLOAD = 256 * 1024
++
++
++class CaptureTests(unittest.TestCase):
++    def test_stdout_stderr_and_returncode(self):
++        script = (
++            "import sys\n"
++            'print("out")\n'
++            'print("err", file=sys.stderr)\n'
++        )
++        result = capture([sys.executable, "-c", script], 10)
++        self.assertEqual(result["stdout"], b"out\n")
++        self.assertEqual(result["stderr"], b"err\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertIs(result["timed_out"], False)
++
++    def test_nonzero_exit_is_preserved(self):
++        result = capture([sys.executable, "-c", "raise SystemExit(5)"], 10)
++        self.assertEqual(result["returncode"], 5)
++        self.assertFalse(result["timed_out"])
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"")
++
++    def test_nonzero_exit_with_output(self):
++        script = (
++            "import sys\n"
++            "sys.stdout.buffer.write(b'ok')\n"
++            "sys.stdout.buffer.flush()\n"
++            "sys.exit(4)\n"
++        )
++        result = capture([sys.executable, "-c", script], 10)
++        self.assertEqual(result["stdout"], b"ok")
++        self.assertEqual(result["returncode"], 4)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_stdout_output(self):
++        script = (
++            "import sys\n"
++            f"sys.stdout.buffer.write(b'a' * {PAYLOAD})\n"
++            "sys.stdout.buffer.flush()\n"
++        )
++        result = capture([sys.executable, "-c", script], 10)
++        self.assertEqual(result["stdout"], b"a" * PAYLOAD)
++        self.assertEqual(result["stderr"], b"")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_stderr_output(self):
++        script = (
++            "import sys\n"
++            f"sys.stderr.buffer.write(b'b' * {PAYLOAD})\n"
++            "sys.stderr.buffer.flush()\n"
++        )
++        result = capture([sys.executable, "-c", script], 10)
++        self.assertEqual(result["stderr"], b"b" * PAYLOAD)
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_output_on_both_streams_at_once(self):
++        script = (
++            "import sys\n"
++            f"sys.stdout.buffer.write(b'x' * {PAYLOAD})\n"
++            "sys.stdout.buffer.flush()\n"
++            f"sys.stderr.buffer.write(b'y' * {PAYLOAD})\n"
++            "sys.stderr.buffer.flush()\n"
++        )
++        result = capture([sys.executable, "-c", script], 10)
++        self.assertEqual(result["stdout"], b"x" * PAYLOAD)
++        self.assertEqual(result["stderr"], b"y" * PAYLOAD)
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_quick_child_with_timeout_none(self):
++        script = "print('done')"
++        result = capture([sys.executable, "-c", script], None)
++        self.assertEqual(result["stdout"], b"done\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_normal_exit_is_reaped(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            pidfile = os.path.join(tmp, "pid")
++            script = (
++                "import os, sys\n"
++                f"open({pidfile!r}, 'w').write(str(os.getpid()))\n"
++                "sys.stdout.buffer.write(b'exit marker')\n"
++                "sys.stdout.buffer.flush()\n"
++                "sys.exit(3)\n"
++            )
++            result = capture([sys.executable, "-c", script], 10)
++            self.assertEqual(result["stdout"], b"exit marker")
++            self.assertEqual(result["returncode"], 3)
++            self.assertFalse(result["timed_out"])
++
++            with open(pidfile) as f:
++                pid = int(f.read())
++            with self.assertRaises(ProcessLookupError):
++                os.kill(pid, 0)
++
++    def test_timeout_retains_written_bytes_and_reaps_child(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            pidfile = os.path.join(tmp, "pid")
++            script = (
++                "import os, sys, time\n"
++                f"with open({pidfile!r}, 'w') as f:\n"
++                "    f.write(str(os.getpid()))\n"
++                "sys.stdout.buffer.write(b'marker\\n')\n"
++                "sys.stdout.buffer.flush()\n"
++                "sys.stderr.buffer.write(b'err\\n')\n"
++                "sys.stderr.buffer.flush()\n"
++                "time.sleep(30)\n"
++            )
++            result = capture([sys.executable, "-c", script], 1)
++            self.assertTrue(result["timed_out"])
++            self.assertEqual(result["stdout"], b"marker\n")
++            self.assertEqual(result["stderr"], b"err\n")
++            self.assertLess(result["returncode"], 0)
++
++            with open(pidfile) as f:
++                pid = int(f.read())
++            # The child must be gone: not running and not left as a zombie.
++            with self.assertRaises(ProcessLookupError):
++                os.kill(pid, 0)
++
++    def test_timeout_retains_large_partial_output(self):
++        script = (
++            "import sys, time\n"
++            "data = b'z' * (200 * 1024)\n"
++            "sys.stdout.buffer.write(data)\n"
++            "sys.stdout.buffer.flush()\n"
++            "time.sleep(30)\n"
++        )
++        result = capture([sys.executable, "-c", script], 1)
++        self.assertTrue(result["timed_out"])
++        self.assertEqual(result["stdout"], b"z" * (200 * 1024))
++        self.assertEqual(result["stderr"], b"")
++        self.assertLess(result["returncode"], 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

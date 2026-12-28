@@ -1,0 +1,261 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..cf7e063 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,17 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    """Create a parent row or update the name of an existing one.
++
++    The update happens in place (an UPSERT), so the parent row keeps its
++    identity and any child rows that reference it by parent_id.  Using
++    INSERT OR REPLACE here would delete the existing row and, because the
++    child table declares ON DELETE CASCADE, delete all of its children.
++
++    The caller owns the transaction: this helper neither commits nor rolls
++    back and returns None.
++    """
++    connection.execute(
++        "INSERT INTO parent(id, name) VALUES(?, ?) "
++        "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
++        (id, name),
++    )
++    return None
+diff --git a/test_save_parent.py b/test_save_parent.py
+new file mode 100644
+index 0000000..0627f29
+--- /dev/null
++++ b/test_save_parent.py
+@@ -0,0 +1,230 @@
++"""Regression tests for save_parent().
++
++The central regression: renaming an existing parent must keep the parent row
++and every child row that references it.  The old implementation used
++INSERT OR REPLACE, which deletes the conflicting parent row and therefore
++deletes its children because the child table declares ON DELETE CASCADE.
++"""
++
++import sqlite3
++import unittest
++
++from solution import save_parent
++
++SCHEMA = """
++CREATE TABLE parent(id INTEGER PRIMARY KEY, name TEXT);
++CREATE TABLE child(
++    id INTEGER PRIMARY KEY,
++    parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE,
++    value TEXT
++);
++"""
++
++
++def make_connection():
++    connection = sqlite3.connect(":memory:")
++    connection.execute("PRAGMA foreign_keys = ON")
++    connection.executescript(SCHEMA)
++    return connection
++
++
++class SaveParentTests(unittest.TestCase):
++    def test_create_parent_returns_none(self):
++        connection = make_connection()
++        try:
++            self.assertIsNone(save_parent(connection, 7, "alpha"))
++            self.assertEqual(
++                connection.execute(
++                    "SELECT id, name FROM parent WHERE id = ?", (7,)
++                ).fetchone(),
++                (7, "alpha"),
++            )
++        finally:
++            connection.close()
++
++    def test_rename_preserves_parent_identity_and_children(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, 1, "old")
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (101, 1, "first"),
++            )
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (102, 1, "second"),
++            )
++            connection.commit()
++
++            rowid_before = connection.execute(
++                "SELECT rowid FROM parent WHERE id = ?", (1,)
++            ).fetchone()[0]
++            save_parent(connection, 1, "new")
++            connection.commit()
++
++            self.assertEqual(
++                connection.execute(
++                    "SELECT rowid, id, name FROM parent WHERE id = ?", (1,)
++                ).fetchone(),
++                (rowid_before, 1, "new"),
++            )
++            self.assertEqual(
++                connection.execute(
++                    "SELECT id, parent_id, value FROM child "
++                    "ORDER BY id",
++                    (),
++                ).fetchall(),
++                [(101, 1, "first"), (102, 1, "second")],
++            )
++            self.assertEqual(
++                connection.execute("PRAGMA foreign_key_check").fetchall(), []
++            )
++        finally:
++            connection.close()
++
++    def test_repeated_renames_keep_children(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, 2, "first")
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (201, 2, "child"),
++            )
++            connection.commit()
++
++            for name in ("second", "third", "first"):
++                save_parent(connection, 2, name)
++                self.assertEqual(
++                    connection.execute("SELECT COUNT(*) FROM child").fetchone()[0],
++                    1,
++                )
++                self.assertEqual(
++                    connection.execute(
++                        "SELECT name FROM parent WHERE id = ?", (2,)
++                    ).fetchone(),
++                    (name,),
++                )
++        finally:
++            connection.close()
++
++    def test_rename_one_parent_leaves_other_parent_children_alone(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, 1, "one")
++            save_parent(connection, 2, "two")
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (11, 1, "c1"),
++            )
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (21, 2, "c2"),
++            )
++            connection.commit()
++
++            save_parent(connection, 1, "renamed")
++
++            self.assertEqual(
++                connection.execute(
++                    "SELECT id, parent_id, value FROM child ORDER BY id"
++                ).fetchall(),
++                [(11, 1, "c1"), (21, 2, "c2")],
++            )
++            self.assertEqual(
++                connection.execute(
++                    "SELECT id, name FROM parent WHERE id = ?", (2,)
++                ).fetchone(),
++                (2, "two"),
++            )
++        finally:
++            connection.close()
++
++    def test_children_can_be_added_after_rename(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, 3, "parent")
++            save_parent(connection, 3, "renamed parent")
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(?, ?, ?)",
++                (301, 3, "late child"),
++            )
++            connection.commit()
++
++            self.assertEqual(
++                connection.execute(
++                    "SELECT id, parent_id, value FROM child"
++                ).fetchall(),
++                [(301, 3, "late child")],
++            )
++        finally:
++            connection.close()
++
++    def test_child_insert_still_enforced_when_foreign_keys_enabled(self):
++        connection = make_connection()
++        try:
++            with self.assertRaises(sqlite3.IntegrityError):
++                connection.execute(
++                    "INSERT INTO child(id, parent_id, value) VALUES(1, 99, 'x')"
++                )
++        finally:
++            connection.close()
++
++    def test_deleting_parent_still_cascades_children(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, 4, "parent")
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(401, 4, 'x')"
++            )
++            connection.execute(
++                "INSERT INTO child(id, parent_id, value) VALUES(402, 4, 'y')"
++            )
++            connection.commit()
++
++            connection.execute("DELETE FROM parent WHERE id = ?", (4,))
++            connection.commit()
++
++            self.assertEqual(
++                connection.execute("SELECT COUNT(*) FROM parent").fetchone()[0],
++                0,
++            )
++            self.assertEqual(
++                connection.execute("SELECT COUNT(*) FROM child").fetchone()[0],
++                0,
++            )
++        finally:
++            connection.close()
++
++    def test_helper_does_not_commit_or_rollback_callers_transaction(self):
++        connection = sqlite3.connect(":memory:", isolation_level=None)
++        connection.execute("PRAGMA foreign_keys = ON")
++        connection.executescript(SCHEMA)
++        try:
++            connection.execute("BEGIN")
++            self.assertIsNone(save_parent(connection, 5, "in transaction"))
++            self.assertTrue(connection.in_transaction)
++            connection.execute("ROLLBACK")
++
++            self.assertEqual(
++                connection.execute("SELECT COUNT(*) FROM parent").fetchone()[0],
++                0,
++            )
++        finally:
++            connection.close()
++
++    def test_null_id_still_creates_a_fresh_row(self):
++        connection = make_connection()
++        try:
++            save_parent(connection, None, "first")
++            save_parent(connection, None, "second")
++            rows = connection.execute(
++                "SELECT id, name FROM parent ORDER BY id"
++            ).fetchall()
++            self.assertEqual([name for _, name in rows], ["first", "second"])
++            self.assertEqual(len({row_id for row_id, _ in rows}), 2)
++        finally:
++            connection.close()
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

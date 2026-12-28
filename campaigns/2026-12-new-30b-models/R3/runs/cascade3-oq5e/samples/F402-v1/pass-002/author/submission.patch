@@ -1,0 +1,204 @@
+diff --git a/solution.py b/solution.py
+index 16501bd..0c56cf4 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,45 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    root = Path(destination).resolve()
++    (root / "bin").mkdir(parents=True, exist_ok=True)
++    (root / "lib").mkdir(parents=True, exist_ok=True)
++
++    source = Path(__file__).resolve().parent
++    lib = root / "lib" / "libanswer.dylib"
++
++    # The shared library gets a relocation-safe identity.  @rpath means the
++    # executable looks it up relative to itself, never at a build-time
++    # absolute path, so the whole bundle still works after it is moved.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            "-dynamiclib",
++            "-install_name",
++            "@rpath/libanswer.dylib",
++            "-o",
++            str(lib),
++            str(source / "answer.c"),
++        ],
++        check=True,
++    )
++
++    # demo lives in <bundle>/bin/, so its ../lib rpath reaches the bundle's
++    # lib/ directory.  Both tokens expand at load time, which keeps lookup
++    # inside the relocated bundle and makes it independent of the working
++    # directory and of DYLD_* environment variables.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            str(source / "main.c"),
++            str(lib),
++            "-Wl,-rpath,@loader_path/../lib",
++            "-o",
++            str(root / "bin" / "demo"),
++        ],
++        check=True,
++    )
+diff --git a/test_build.py b/test_build.py
+new file mode 100644
+index 0000000..4c76271
+--- /dev/null
++++ b/test_build.py
+@@ -0,0 +1,142 @@
++"""Regression tests for the relocation-safe build in solution.py.
++
++The tests exercise the real toolchain (clang/xcrun) and the real dynamic
++loader, so they fail if build() bakes in build-time paths, installs the
++library globally, or relies on DYLD_* environment variables.
++"""
++
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++import solution  # noqa: E402  (path setup must come first)
++
++
++def run_demo(demo, cwd=None, dyld_env=None):
++    """Run a built demo without any DYLD_* variables (unless requested)."""
++    env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD_")}
++    if dyld_env:
++        env.update(dyld_env)
++    return subprocess.run(
++        [str(demo)],
++        cwd=cwd,
++        env=env,
++        capture_output=True,
++        text=True,
++    )
++
++
++class BuildTests(unittest.TestCase):
++    def test_builds_expected_paths(self):
++        with tempfile.TemporaryDirectory(prefix="regression-build-") as base:
++            root = Path(base) / "destination with spaces"
++            solution.build(root)
++
++            self.assertTrue((root / "bin" / "demo").is_file())
++            self.assertTrue((root / "lib" / "libanswer.dylib").is_file())
++
++    def test_build_is_repeatable_at_same_destination(self):
++        with tempfile.TemporaryDirectory(prefix="regression-build-") as base:
++            root = Path(base) / "destination with spaces"
++            solution.build(root)
++            first = run_demo(root / "bin" / "demo", cwd=root)
++            self.assertEqual(first.stdout.strip(), "42")
++
++            # Building again must not fail because the directories exist.
++            solution.build(root)
++            second = run_demo(root / "bin" / "demo", cwd=root)
++            self.assertEqual(second.stdout.strip(), "42")
++
++    def test_works_from_arbitrary_working_directory(self):
++        with tempfile.TemporaryDirectory(prefix="regression-cwd-") as base:
++            root = Path(base) / "destination with spaces"
++            solution.build(root)
++            demo = root / "bin" / "demo"
++
++            elsewhere = Path(base) / "somewhere with spaces"
++            elsewhere.mkdir()
++            result = run_demo(demo, cwd=elsewhere)
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout.strip(), "42")
++
++            result = run_demo(demo, cwd=root)
++            self.assertEqual(result.stdout.strip(), "42")
++
++
++class RelocationTests(unittest.TestCase):
++    def test_works_after_relocation_and_removal_of_original(self):
++        with tempfile.TemporaryDirectory(prefix="regression-move-") as base:
++            original = Path(base) / "original location"
++            solution.build(original)
++
++            relocated = Path(base) / "new location with spaces"
++            shutil.copytree(original, relocated)
++            shutil.rmtree(original)
++            self.assertFalse(original.exists())
++
++            elsewhere = Path(base) / "elsewhere with spaces"
++            elsewhere.mkdir()
++            demo = relocated / "bin" / "demo"
++            result = run_demo(demo, cwd=elsewhere)
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout.strip(), "42")
++
++    def test_relocation_with_spaces_in_every_path_component(self):
++        with tempfile.TemporaryDirectory(prefix="regression-move-") as base:
++            original = Path(base) / "original dir"
++            solution.build(original)
++
++            relocated = Path(base) / "moved bundle (copy)"
++            shutil.copytree(original, relocated)
++            shutil.rmtree(original)
++
++            demo = relocated / "bin" / "demo"
++            result = run_demo(demo, cwd=relocated / "bin")
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout.strip(), "42")
++
++    def test_demo_does_not_depend_on_dyld_environment(self):
++        with tempfile.TemporaryDirectory(prefix="regression-dyld-") as base:
++            root = Path(base) / "destination with spaces"
++            solution.build(root)
++            demo = root / "bin" / "demo"
++
++            # No DYLD_* at all.
++            result = run_demo(demo)
++            self.assertEqual(result.stdout.strip(), "42")
++
++            # A bogus DYLD_LIBRARY_PATH must not help or hurt.
++            result = run_demo(
++                demo,
++                dyld_env={
++                    "DYLD_LIBRARY_PATH": "/nonexistent/dyld/lib",
++                    "DYLD_FALLBACK_LIBRARY_PATH": "/nonexistent/dyld/lib",
++                },
++            )
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout.strip(), "42")
++
++    def test_works_when_copied_only_without_original_build_dir(self):
++        with tempfile.TemporaryDirectory(prefix="regression-clean-") as base:
++            original = Path(base) / "source build dir"
++            solution.build(original)
++
++            relocated = Path(base) / "relocated bundle"
++            shutil.move(str(original), str(relocated))
++
++            demo = relocated / "bin" / "demo"
++            result = run_demo(demo, cwd=Path(base))
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout.strip(), "42")
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

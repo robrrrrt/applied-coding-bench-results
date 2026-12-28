@@ -1,0 +1,215 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..6c18c22 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,17 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    """Normalize ``text`` with the tokenizer produced by ``factory``.
++
++    ``factory`` is the tokenizer-loading boundary and is called exactly once,
++    with the caller's ``trust_remote_code`` value forwarded unchanged in both
++    ordinary and streaming mode.  The loaded tokenizer is used for both
++    encoding and decoding.
++
++    Ordinary calls return the normalized text.  Streaming calls return an
++    iterator whose concatenated strings are that same normalized text.
++    """
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++    if stream:
++        return iter(normalized)
++    return normalized
+diff --git a/tests/test_refine.py b/tests/test_refine.py
+new file mode 100644
+index 0000000..e3d246e
+--- /dev/null
++++ b/tests/test_refine.py
+@@ -0,0 +1,181 @@
++"""Regression tests for tokenizer settings in streamed refinement.
++
++These tests use an injected factory/tokenizer so that no model code or remote
++code is ever executed.  The fake tokenizer may map one token to several
++Unicode characters, including multi-code-point combining sequences.
++"""
++
++import collections.abc
++import unittest
++
++import solution
++
++
++MODEL = object()
++
++# One "ab" token expands to three Unicode code points (base char, combining
++# accent, base char); the "c" token expands to a single astral character.
++DECODE_MAP = {"ab": "áb", "c": "\U0001F642"}
++ENTRIES = ["ab", "c"]
++
++
++class ToyTokenizer:
++    """Fake tokenizer loaded through the injected factory boundary."""
++
++    def __init__(self, entries=ENTRIES, decode_map=DECODE_MAP):
++        self.entries = list(entries)
++        self.decode_map = dict(decode_map)
++        self.encode_calls = []
++        self.decode_calls = []
++
++    def encode(self, text):
++        self.encode_calls.append(text)
++        tokens = []
++        i = 0
++        while i < len(text):
++            for entry in self.entries:
++                if entry and text.startswith(entry, i):
++                    tokens.append(entry)
++                    i += len(entry)
++                    break
++            else:
++                raise ValueError("no token matches %r at offset %d" % (text[i:], i))
++        return tokens
++
++    def decode(self, tokens):
++        self.decode_calls.append(tokens)
++        return "".join(self.decode_map[token] for token in tokens)
++
++
++class RecordingFactory:
++    """Factory that records the arguments it was called with."""
++
++    def __init__(self, tokenizer):
++        self.tokenizer = tokenizer
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code=None):
++        self.calls.append((model, trust_remote_code))
++        return self.tokenizer
++
++
++class SingleLoadFactory(RecordingFactory):
++    """Factory that fails if refine tries to load the tokenizer twice."""
++
++    def __call__(self, model, trust_remote_code=None):
++        if self.calls:
++            raise AssertionError("tokenizer factory was called more than once")
++        return super().__call__(model, trust_remote_code)
++
++
++class RefineRegressionTests(unittest.TestCase):
++    def setUp(self):
++        self.tokenizer = ToyTokenizer()
++        self.factory = RecordingFactory(self.tokenizer)
++
++    def test_ordinary_returns_normalized_text_and_forwards_trust(self):
++        result = solution.refine(MODEL, "abc", True, self.factory)
++
++        self.assertIsInstance(result, str)
++        self.assertEqual(result, "áb\U0001F642")
++        self.assertEqual(self.factory.calls, [(MODEL, True)])
++        # Encode and decode are each used exactly once, with the real tokenizer.
++        self.assertEqual(self.tokenizer.encode_calls, ["abc"])
++        self.assertEqual(self.tokenizer.decode_calls, [["ab", "c"]])
++
++    def test_ordinary_false_forwards_false(self):
++        result = solution.refine(MODEL, "ab", False, self.factory)
++
++        self.assertEqual(result, "áb")
++        self.assertEqual(self.factory.calls, [(MODEL, False)])
++
++    def test_streaming_returns_iterator_with_same_concatenated_text(self):
++        result = solution.refine(MODEL, "abc", True, self.factory, stream=True)
++
++        self.assertIsInstance(result, collections.abc.Iterator)
++        self.assertNotIsInstance(result, str)
++        self.assertEqual(self.factory.calls, [(MODEL, True)])
++        self.assertEqual("".join(result), "áb\U0001F642")
++        self.assertEqual(self.tokenizer.encode_calls, ["abc"])
++        self.assertEqual(self.tokenizer.decode_calls, [["ab", "c"]])
++
++    def test_streaming_false_forwards_false(self):
++        result = solution.refine(MODEL, "ab", False, self.factory, stream=True)
++
++        self.assertEqual(self.factory.calls, [(MODEL, False)])
++        self.assertEqual("".join(result), "áb")
++
++    def test_streaming_trust_value_is_not_coerced(self):
++        # The regression: streaming previously rewrote True to False.
++        factory = RecordingFactory(ToyTokenizer())
++        result = solution.refine(MODEL, "ab", True, factory, stream=True)
++
++        self.assertEqual(factory.calls, [(MODEL, True)])
++        self.assertEqual("".join(result), "áb")
++
++    def test_factory_loaded_once_for_streaming(self):
++        factory = SingleLoadFactory(ToyTokenizer())
++
++        result = solution.refine(MODEL, "abc", True, factory, stream=True)
++        self.assertEqual(factory.calls, [(MODEL, True)])
++        # Consuming the stream must not reload the tokenizer.
++        self.assertEqual("".join(result), "áb\U0001F642")
++        self.assertEqual(factory.calls, [(MODEL, True)])
++
++    def test_default_stream_is_ordinary_text(self):
++        factory = RecordingFactory(ToyTokenizer())
++
++        result = solution.refine(MODEL, "ab", True, factory)
++
++        self.assertIsInstance(result, str)
++        self.assertEqual(result, "áb")
++        self.assertEqual(factory.calls, [(MODEL, True)])
++
++    def test_factory_loaded_once_for_ordinary(self):
++        factory = SingleLoadFactory(ToyTokenizer())
++
++        result = solution.refine(MODEL, "abc", False, factory, stream=False)
++
++        self.assertIsInstance(result, str)
++        self.assertEqual(result, "áb\U0001F642")
++        self.assertEqual(factory.calls, [(MODEL, False)])
++
++    def test_encode_decode_used_once_for_each_mode(self):
++        for stream in (False, True):
++            tokenizer = ToyTokenizer()
++            factory = RecordingFactory(tokenizer)
++            solution.refine(MODEL, "ababc", True, factory, stream=stream)
++
++            self.assertEqual(tokenizer.encode_calls, ["ababc"])
++            self.assertEqual(len(tokenizer.decode_calls), 1)
++            self.assertEqual(tokenizer.decode_calls[0], ["ab", "ab", "c"])
++
++    def test_empty_text_both_modes(self):
++        for stream in (False, True):
++            tokenizer = ToyTokenizer()
++            factory = RecordingFactory(tokenizer)
++            result = solution.refine(MODEL, "", True, factory, stream=stream)
++
++            if stream:
++                self.assertEqual(list(result), [])
++            else:
++                self.assertEqual(result, "")
++            self.assertEqual(factory.calls, [(MODEL, True)])
++            self.assertEqual(tokenizer.encode_calls, [""])
++            self.assertEqual(tokenizer.decode_calls, [[]])
++
++    def test_normalized_text_is_decode_of_encode_for_various_texts(self):
++        for text in ("", "c", "ab", "abc", "cab", "ababc", "abab"):
++            for stream in (False, True):
++                tokenizer = ToyTokenizer()
++                factory = RecordingFactory(tokenizer)
++                result = solution.refine(
++                    MODEL, text, True, factory, stream=stream
++                )
++                expected = tokenizer.decode(tokenizer.encode(text))
++                actual = result if not stream else "".join(result)
++                self.assertEqual(actual, expected)
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file

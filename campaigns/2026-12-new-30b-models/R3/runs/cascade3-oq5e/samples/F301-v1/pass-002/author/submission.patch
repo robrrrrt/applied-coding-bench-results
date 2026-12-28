@@ -1,0 +1,356 @@
+diff --git a/solution.py b/solution.py
+index 6019100..577aec9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,42 @@
++"""Run a Python script with a bundled interpreter in a subprocess."""
++
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++#: Wall-clock limit for the child to finish before the subprocess is aborted.
++TIMEOUT_SECONDS = 10
++
++#: Inherited overrides that point the child at a different interpreter.  They
++#: must not reach the child so it uses its own standard library and import path.
++_OVERRIDE_ENV_VARS = frozenset({"PYTHONHOME", "PYTHONPATH"})
++
++
++def run_child(interpreter, script, environment):
++    """Start *interpreter* with *script* and return its standard output.
++
++    *interpreter* is an absolute interpreter path and *script* is the absolute
++    path of a Python script to execute.  *environment* is a mapping of
++    environment variables for the child.  The mapping is copied; it is never
++    modified.  ``PYTHONHOME`` and ``PYTHONPATH`` are removed from the copy so
++    the child uses the supplied interpreter's own standard library and normal
++    import path even when the host process inherited overrides pointing at
++    another interpreter.  Every other entry is passed through unchanged.
++    """
++    if environment is None:
++        environment = os.environ
++
++    child_environment = {
++        name: value
++        for name, value in environment.items()
++        if name not in _OVERRIDE_ENV_VARS
++    }
++
++    completed = subprocess.run(
++        [interpreter, script],
++        env=child_environment,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=TIMEOUT_SECONDS,
++    )
++    return completed.stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..201edf2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,301 @@
++"""Regression tests for run_child().
++
++The tests are dependency-free (standard library only) so they can be run with
++``python -m unittest discover``.
++"""
++
++import ast
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import time
++import unittest
++
++from solution import run_child
++
++OVERRIDE_VARS = ("PYTHONHOME", "PYTHONPATH")
++MARKER = "SOLUTION_MARKER"
++
++_CHILD_PROBE = textwrap.dedent(
++    """\
++    import json
++    import os
++    import sys
++
++    print("MARKER:" + os.environ.get("SOLUTION_MARKER", "<missing>"))
++    print("PYTHONHOME:" + os.environ.get("PYTHONHOME", "<missing>"))
++    print("PYTHONPATH:" + os.environ.get("PYTHONPATH", "<missing>"))
++    print("JSONFILE:" + json.__file__)
++    print("SYS_PATH:" + repr(sys.path))
++    print("PREFIX:" + sys.prefix)
++    print("BASE_PREFIX:" + sys.base_prefix)
++    print("EXECUTABLE:" + sys.executable)
++    """
++)
++
++_ENV_PROBE = textwrap.dedent(
++    """\
++    import os
++    import sys
++
++    print("ENV:" + repr(dict(os.environ)))
++    print("SYS_PATH:" + repr(sys.path))
++    """
++)
++
++_TIMED_OUT_SCRIPT = textwrap.dedent(
++    """\
++    import time
++
++    time.sleep(30)
++    """
++)
++
++_FAIL_SCRIPT = textwrap.dedent(
++    """\
++    import sys
++
++    print("about to fail", file=sys.stderr)
++    print("partial stdout")
++    sys.exit(7)
++    """
++)
++
++_STDOUT_SCRIPT = textwrap.dedent(
++    """\
++    import sys
++
++    print("stdout-only")
++    print("captured stderr", file=sys.stderr)
++    """
++)
++
++
++def _write_script(directory, name, source):
++    path = os.path.join(directory, name)
++    with open(path, "w", encoding="utf-8") as handle:
++        handle.write(source)
++    return path
++
++
++def _child_env(**extra):
++    env = {
++        key: value
++        for key, value in os.environ.items()
++        if key not in OVERRIDE_VARS
++    }
++    env["SOLUTION_FIRST"] = "one"
++    env["SOLUTION_SECOND"] = "two with spaces"
++    env.update(extra)
++    return env
++
++
++class RunChildEnvTests(unittest.TestCase):
++    def test_child_ignores_inherited_overrides_and_uses_own_stdlib(self):
++        with tempfile.TemporaryDirectory() as base:
++            hostile = os.path.join(base, "hostile-site-packages")
++            os.mkdir(hostile)
++            with open(os.path.join(hostile, "json.py"), "w", encoding="utf-8") as fh:
++                fh.write("raise RuntimeError('hostile shadowed json module')\n")
++
++            script = _write_script(base, "probe.py", _CHILD_PROBE)
++            env = _child_env()
++            env["PYTHONHOME"] = "/nonexistent/bundled-python-home"
++            env["PYTHONPATH"] = hostile
++            env[MARKER] = "preserved-value"
++
++            env_snapshot = dict(env)
++            os_environ_snapshot = dict(os.environ)
++
++            output = run_child(sys.executable, script, env)
++
++            # The supplied mapping is copied, never mutated.
++            self.assertEqual(env, env_snapshot)
++            self.assertEqual(dict(os.environ), os_environ_snapshot)
++
++            lines = dict(line.split(":", 1) for line in output.splitlines())
++            self.assertEqual(lines["MARKER"], "preserved-value")
++            self.assertEqual(lines["PYTHONHOME"], "<missing>")
++            self.assertEqual(lines["PYTHONPATH"], "<missing>")
++
++            expected_stdlib_json = os.path.join(
++                os.path.dirname(os.__file__), "json", "__init__.py"
++            )
++            self.assertEqual(lines["JSONFILE"], expected_stdlib_json)
++            self.assertEqual(lines["EXECUTABLE"], sys.executable)
++            self.assertEqual(lines["PREFIX"], sys.prefix)
++            self.assertEqual(lines["BASE_PREFIX"], sys.base_prefix)
++
++            sys_path = ast.literal_eval(lines["SYS_PATH"])
++            self.assertNotIn(hostile, sys_path)
++            self.assertIn(os.path.dirname(os.__file__), sys_path)
++
++    def test_child_ignores_valid_other_interpreter_pythonhome(self):
++        with tempfile.TemporaryDirectory() as base:
++            hostile = os.path.join(base, "hostile-site-packages")
++            os.mkdir(hostile)
++            with open(os.path.join(hostile, "json.py"), "w", encoding="utf-8") as fh:
++                fh.write("raise RuntimeError('hostile shadowed json module')\n")
++
++            script = _write_script(base, "probe.py", _CHILD_PROBE)
++            env = _child_env()
++            env["PYTHONHOME"] = sys.base_prefix
++            env["PYTHONPATH"] = hostile
++            env[MARKER] = "preserved-value"
++
++            output = run_child(sys.executable, script, env)
++            lines = dict(line.split(":", 1) for line in output.splitlines())
++            self.assertEqual(lines["PYTHONHOME"], "<missing>")
++            self.assertEqual(lines["PYTHONPATH"], "<missing>")
++            self.assertEqual(lines["PREFIX"], sys.prefix)
++            self.assertEqual(lines["BASE_PREFIX"], sys.base_prefix)
++            expected_stdlib_json = os.path.join(
++                os.path.dirname(os.__file__), "json", "__init__.py"
++            )
++            self.assertEqual(lines["JSONFILE"], expected_stdlib_json)
++
++    def test_unrelated_environment_entries_are_preserved(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "probe.py", _ENV_PROBE)
++            env = {
++                "PATH": os.environ.get("PATH", ""),
++                "SOLUTION_FIRST": "one",
++                "SOLUTION_SECOND": "two with spaces",
++                "EMPTY_VALUE": "",
++                "PYTHONHOME": "/nonexistent/bundled-python-home",
++                "PYTHONPATH": os.path.join(base, "shadow"),
++            }
++            expected = {
++                key: value
++                for key, value in env.items()
++                if key not in OVERRIDE_VARS
++            }
++            env_snapshot = dict(env)
++
++            output = run_child(sys.executable, script, env)
++
++            self.assertEqual(env, env_snapshot)
++            env_lines = [line for line in output.splitlines()
++                         if line.startswith("ENV:")]
++            self.assertEqual(len(env_lines), 1)
++            child_env = ast.literal_eval(env_lines[0][len("ENV:"):])
++            # Every unrelated entry supplied by the caller is preserved.
++            for key, value in expected.items():
++                self.assertEqual(child_env.get(key), value)
++            # The two overrides never reach the child.
++            for key in OVERRIDE_VARS:
++                self.assertNotIn(key, child_env)
++            sys_path = ast.literal_eval(
++                [line for line in output.splitlines()
++                 if line.startswith("SYS_PATH:")][0][len("SYS_PATH:"):]
++            )
++            self.assertNotIn(os.path.join(base, "shadow"), sys_path)
++
++    def test_supplied_mapping_and_actual_environ_are_not_mutated(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "probe.py", _CHILD_PROBE)
++            env = {
++                "PATH": os.environ.get("PATH", ""),
++                "UNRELATED": "value",
++                "PYTHONHOME": "/nonexistent/bundled-python-home",
++                "PYTHONPATH": os.path.join(base, "shadow"),
++            }
++            env_snapshot = dict(env)
++
++            run_child(sys.executable, script, env)
++            self.assertEqual(env, env_snapshot)
++
++            second_script = _write_script(
++                base,
++                "environ-probe.py",
++                textwrap.dedent(
++                    """\
++                    import os
++                    import sys
++
++                    print("MARKER:" + os.environ.get("SOLUTION_MARKER", "<missing>"))
++                    print("EXECUTABLE:" + sys.executable)
++                    """
++                ),
++            )
++            os_environ_snapshot = dict(os.environ)
++            run_child(sys.executable, second_script, os.environ)
++            self.assertEqual(dict(os.environ), os_environ_snapshot)
++
++    def test_script_path_containing_spaces(self):
++        with tempfile.TemporaryDirectory() as base:
++            spaced_directory = os.path.join(base, "my script directory")
++            os.mkdir(spaced_directory)
++            script = _write_script(
++                spaced_directory,
++                "child script with spaces.py",
++                textwrap.dedent(
++                    """\
++                    import os
++                    import sys
++
++                    print("script-ok")
++                    print("exec:" + sys.executable)
++                    print("prefix:" + sys.prefix)
++                    """
++                ),
++            )
++            env = _child_env()
++
++            output = run_child(sys.executable, script, env)
++
++            self.assertIn("script-ok", output)
++            self.assertIn("exec:" + sys.executable, output)
++            self.assertIn("prefix:" + sys.prefix, output)
++
++    def test_nonzero_exit_raises_and_stderr_is_captured(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "fail.py", _FAIL_SCRIPT)
++            env = _child_env()
++            with self.assertRaises(subprocess.CalledProcessError) as raised:
++                run_child(sys.executable, script, env)
++
++        error = raised.exception
++        self.assertEqual(error.returncode, 7)
++        self.assertIn("about to fail", error.stderr)
++
++    def test_stdout_only_is_returned(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "stdout.py", _STDOUT_SCRIPT)
++            output = run_child(sys.executable, script, {})
++            self.assertEqual(output, "stdout-only\n")
++
++    def test_overrides_removed_even_when_their_values_are_empty(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "probe.py", _ENV_PROBE)
++            env = {"PYTHONHOME": "", "PYTHONPATH": "", "KEEP": "yes"}
++
++            output = run_child(sys.executable, script, env)
++            child_env = ast.literal_eval(
++                [line for line in output.splitlines()
++                 if line.startswith("ENV:")][0][len("ENV:"):]
++            )
++            self.assertNotIn("PYTHONHOME", child_env)
++            self.assertNotIn("PYTHONPATH", child_env)
++            self.assertEqual(child_env.get("KEEP"), "yes")
++            self.assertEqual(env, {"PYTHONHOME": "", "PYTHONPATH": "", "KEEP": "yes"})
++
++    def test_subprocess_is_bounded_by_ten_second_timeout(self):
++        with tempfile.TemporaryDirectory() as base:
++            script = _write_script(base, "sleep.py", _TIMED_OUT_SCRIPT)
++            env = _child_env()
++            started = time.monotonic()
++            with self.assertRaises(subprocess.TimeoutExpired):
++                run_child(sys.executable, script, env)
++            elapsed = time.monotonic() - started
++
++        # The default timeout is 10 seconds; allow a little slack for
++        # interpreter shutdown.
++        self.assertGreaterEqual(elapsed, 9.0)
++        self.assertLess(elapsed, 11.5)
++
++
++if __name__ == "__main__":
++    unittest.main()

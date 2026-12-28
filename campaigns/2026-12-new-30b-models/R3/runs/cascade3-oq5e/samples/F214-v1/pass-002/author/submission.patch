@@ -1,0 +1,133 @@
+diff --git a/solution.py b/solution.py
+index a781184..6cebf38 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,27 @@
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Generation tokens per second for a batch on one monotonic clock.
++
++    The measured generation window runs from the latest first-token time to
++    the latest completion time.  Only cumulative-count increments that happen
++    strictly after the window start are generation work: a token exactly at
++    the start boundary belongs to prefill and is not counted.  Requests whose
++    timelines ended before the window (earlier waves) contribute nothing.
++    """
++    if not requests:
++        return 0.0
++
++    start = max(r['first'] for r in requests)
++    end = max(r['end'] for r in requests)
++    if end <= start:
++        return 0.0
++
++    generated = 0.0
++    for r in requests:
++        previous = 0.0
++        for point in r['timeline']:
++            when, cumulative = point[0], point[1]
++            if start < when <= end:
++                generated += cumulative - previous
++            previous = cumulative
++
++    return generated / (end - start)
+\ No newline at end of file
+diff --git a/test_generation_rate.py b/test_generation_rate.py
+new file mode 100644
+index 0000000..9bff1d6
+--- /dev/null
++++ b/test_generation_rate.py
+@@ -0,0 +1,90 @@
++"""Regression tests for generation_rate()."""
++
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++def request(first, end, timeline):
++    return {"first": first, "end": end, "timeline": timeline}
++
++
++class GenerationRateTests(unittest.TestCase):
++    def test_empty_batch_returns_zero(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_zero_duration_window_returns_zero(self):
++        req = request(4.0, 4.0, [(4.0, 3.0)])
++        self.assertEqual(generation_rate([req]), 0.0)
++
++    def test_zero_duration_via_latest_first_and_end_returns_zero(self):
++        early = request(1.0, 3.0, [(1.0, 0.0), (3.0, 5.0)])
++        late = request(5.0, 5.0, [(5.0, 0.0)])
++        self.assertEqual(generation_rate([early, late]), 0.0)
++
++    def test_simple_single_request(self):
++        req = request(1.0, 7.0, [(1.0, 0.0), (3.0, 6.0), (7.0, 12.0)])
++        self.assertEqual(generation_rate([req]), 2.0)
++
++    def test_tokens_at_start_boundary_are_prefill(self):
++        req = request(2.0, 6.0, [(2.0, 0.0), (2.0, 3.0), (4.0, 5.0), (6.0, 5.0)])
++        # 3 tokens at the start boundary belong to prefill; only the 2
++        # increments between 4 and 6 are generation work.
++        self.assertAlmostEqual(generation_rate([req]), 0.5)
++
++    def test_boundary_increment_from_nonzero_cumulative_is_prefill(self):
++        req = request(0.0, 10.0, [(0.0, 5.0), (5.0, 8.0)])
++        self.assertAlmostEqual(generation_rate([req]), 0.3)
++
++    def test_increments_before_start_are_excluded(self):
++        early = request(0.0, 7.0, [(0.0, 0.0), (2.0, 10.0)])
++        late = request(6.0, 8.0, [(6.0, 0.0), (7.0, 4.0)])
++        self.assertAlmostEqual(generation_rate([early, late]), 4.0 / 2.0)
++
++    def test_tokens_at_completion_time_count(self):
++        req = request(1.0, 5.0, [(1.0, 0.0), (5.0, 3.0)])
++        self.assertAlmostEqual(generation_rate([req]), 0.75)
++
++    def test_earlier_completed_wave_contributes_zero(self):
++        old = request(0.0, 2.0, [(0.0, 0.0), (2.0, 10.0)])
++        new = request(3.0, 6.0, [(3.0, 0.0), (4.0, 5.0), (6.0, 5.0)])
++        self.assertAlmostEqual(generation_rate([old, new]), 5.0 / 3.0)
++
++    def test_window_uses_latest_first_and_end(self):
++        slow = request(0.0, 10.0, [(0.0, 0.0), (2.0, 2.0), (4.0, 6.0), (10.0, 10.0)])
++        fast = request(2.0, 6.0, [(2.0, 0.0), (4.0, 5.0), (6.0, 5.0)])
++        # Window [2, 10] (8s).  Slow contributes 2->4->10 increments after
++        # start; its token at 2 is a boundary prefill token.  Fast adds 5.
++        self.assertAlmostEqual(generation_rate([slow, fast]), 13.0 / 8.0)
++
++    def test_flat_sections_and_repeated_times(self):
++        req = request(1.0, 9.0, [(1.0, 0.0), (4.0, 6.0), (7.0, 6.0), (9.0, 9.0)])
++        self.assertAlmostEqual(generation_rate([req]), 9.0 / 8.0)
++
++    def test_empty_timeline_contributes_nothing_but_defines_window(self):
++        empty = request(2.0, 4.0, [])
++        later = request(4.0, 5.0, [(4.0, 0.0), (5.0, 10.0)])
++        self.assertAlmostEqual(generation_rate([empty, later]), 10.0)
++
++    def test_multiple_increments_at_completion_are_counted(self):
++        req = request(0.0, 5.0, [(0.0, 0.0), (5.0, 3.0), (5.0, 7.0)])
++        self.assertAlmostEqual(generation_rate([req]), 7.0 / 5.0)
++
++    def test_returns_float_for_empty_and_nonzero(self):
++        self.assertIsInstance(generation_rate([]), float)
++        req = request(1.0, 2.0, [(1.0, 0.0), (2.0, 1.0)])
++        self.assertIsInstance(generation_rate([req]), float)
++
++    def test_inputs_are_not_mutated(self):
++        reqs = [
++            request(1.0, 5.0, [(1.0, 0.0), (3.0, 4.0), (5.0, 8.0)]),
++            request(2.0, 4.0, []),
++        ]
++        snapshot = copy.deepcopy(reqs)
++        generation_rate(reqs)
++        self.assertEqual(reqs, snapshot)
++
++
++if __name__ == '__main__':
++    unittest.main()
+\ No newline at end of file
