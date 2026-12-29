@@ -1,0 +1,366 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..2632af5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,119 @@
++"""Validation for staged Python extension ABIs.
++
++The staged extension must be built for the same interpreter as the
++bundled Python.  Descriptors are recorded metadata only; this module
++does not attempt to load any extension.
++"""
++
++import re
++from collections.abc import Mapping
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++_FIELDS = ("implementation", "cache_tag", "version", "extension_suffix")
++_MISSING = object()
++_VERSION_RE = re.compile(r"\d+\.\d+")
++
++
++def _get_field(descriptor, field, label):
++    try:
++        if isinstance(descriptor, Mapping):
++            if field not in descriptor:
++                return _MISSING
++            return descriptor[field]
++        if hasattr(descriptor, "get"):
++            try:
++                return descriptor.get(field, _MISSING)
++            except Exception as exc:
++                raise ValueError(f"{label} descriptor is unreadable") from exc
++        if hasattr(descriptor, field):
++            return getattr(descriptor, field)
++    except ValueError:
++        raise
++    except Exception as exc:
++        raise ValueError(f"{label} descriptor is unreadable") from exc
++    raise ValueError(f"{label} descriptor is missing field {field!r}")
++
++
++def _require_nonempty_string(value, field, label):
++    if not isinstance(value, str) or not value.strip():
++        raise ValueError(f"{label} descriptor has missing or empty {field!r}")
++    return value
++
++
++def _normalize_version(value, label):
++    if isinstance(value, str):
++        if _VERSION_RE.fullmatch(value) is None:
++            raise ValueError(f"{label} descriptor has malformed version: {value!r}")
++        major, minor = value.split(".")
++        return (int(major), int(minor))
++    if isinstance(value, (list, tuple)):
++        if len(value) != 2:
++            raise ValueError(f"{label} descriptor has malformed version: {value!r}")
++        if any(type(component) is not int or component < 0 for component in value):
++            raise ValueError(f"{label} descriptor has malformed version: {value!r}")
++        return (value[0], value[1])
++    raise ValueError(f"{label} descriptor has malformed version: {value!r}")
++
++
++def _validate_descriptor(descriptor, label):
++    if descriptor is None:
++        raise ValueError(f"{label} descriptor is missing")
++
++    normalized = {}
++    for field in _FIELDS:
++        value = _get_field(descriptor, field, label)
++        if value is _MISSING or value is None:
++            raise ValueError(f"{label} descriptor is missing field {field!r}")
++        if field == "version":
++            normalized[field] = _normalize_version(value, label)
++        else:
++            normalized[field] = _require_nonempty_string(value, field, label)
++
++    if normalized["implementation"] != "CPython":
++        raise ValueError(f"{label} descriptor is not CPython")
++    if "abi3" in normalized["extension_suffix"].lower():
++        raise ValueError("extension_suffix uses the limited ABI (abi3)")
++    if not normalized["extension_suffix"].endswith(".so"):
++        raise ValueError("extension_suffix does not name a shared object")
++    return normalized
++
++
++def validate(build, donor, directory):
++    """Validate that a staged extension matches the bundled Python.
++
++    Both ``build`` and ``donor`` descriptors must describe the same
++    CPython interpreter: identical ``implementation``, ``cache_tag``,
++    ``version`` (two integer components) and ``extension_suffix``.
++    The ``directory`` must exist and contain at least one
++    ``_ext*.so`` file, recursively, and every such file must be
++    exactly ``_ext`` plus the donor's ``extension_suffix``.
++
++    Returns ``None`` on success; raises ``ValueError`` otherwise.
++    """
++    build_norm = _validate_descriptor(build, "build")
++    donor_norm = _validate_descriptor(donor, "donor")
++
++    for field in _FIELDS:
++        if build_norm[field] != donor_norm[field]:
++            raise ValueError(f"descriptors differ in {field!r}")
++
++    try:
++        staged = Path(directory)
++    except Exception as exc:
++        raise ValueError("staged directory is invalid") from exc
++    if not staged.is_dir():
++        raise ValueError("staged directory does not exist")
++
++    expected_name = "_ext" + donor_norm["extension_suffix"]
++    try:
++        candidates = [
++            path for path in staged.rglob("_ext*.so") if path.is_file()
++        ]
++    except Exception as exc:
++        raise ValueError("staged directory cannot be searched") from exc
++    if not candidates:
++        raise ValueError("missing extensions")
++    for path in candidates:
++        if path.name != expected_name:
++            raise ValueError(f"stale or mismatched extension file: {path.name!r}")
++    return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..87af725
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,233 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import validate
++
++
++SUFFIX = ".cpython-312-x86_64-linux-gnu.so"
++GOOD_NAME = "_ext" + SUFFIX
++
++
++def good_descriptor():
++    return {
++        "implementation": "CPython",
++        "cache_tag": "cpython-312",
++        "version": (3, 12),
++        "extension_suffix": SUFFIX,
++    }
++
++
++def make_dir(files):
++    tmp = tempfile.TemporaryDirectory()
++    root = Path(tmp.name)
++    for name in files:
++        path = root / name
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(b"")
++    return tmp, root
++
++
++class ValidateTests(unittest.TestCase):
++    def test_success_returns_none(self):
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            self.assertIsNone(validate(good_descriptor(), good_descriptor(), root))
++
++    def test_success_with_string_version(self):
++        tmp, root = make_dir([GOOD_NAME])
++        build = good_descriptor()
++        donor = good_descriptor()
++        build["version"] = "3.12"
++        donor["version"] = "3.12"
++        with tmp:
++            self.assertIsNone(validate(build, donor, root))
++
++    def test_success_with_mixed_version_representations(self):
++        tmp, root = make_dir([GOOD_NAME])
++        build = good_descriptor()
++        donor = good_descriptor()
++        donor["version"] = "3.12"
++        with tmp:
++            self.assertIsNone(validate(build, donor, root))
++
++    def test_success_with_nested_extension(self):
++        tmp, root = make_dir(["nested/deeper/" + GOOD_NAME])
++        with tmp:
++            self.assertIsNone(validate(good_descriptor(), good_descriptor(), root))
++
++    def test_success_ignores_unrelated_files(self):
++        tmp, root = make_dir(
++            [GOOD_NAME, "other.so", "_ext.txt", "README.md", "nested/thing.so"]
++        )
++        with tmp:
++            self.assertIsNone(validate(good_descriptor(), good_descriptor(), root))
++
++    def test_mismatched_implementation(self):
++        donor = good_descriptor()
++        donor["implementation"] = "PyPy"
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), donor, root)
++
++    def test_matching_non_cpython_rejected(self):
++        build = good_descriptor()
++        donor = good_descriptor()
++        build["implementation"] = donor["implementation"] = "PyPy"
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(build, donor, root)
++
++    def test_mismatched_cache_tag(self):
++        donor = good_descriptor()
++        donor["cache_tag"] = "cpython-311"
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), donor, root)
++
++    def test_mismatched_version(self):
++        donor = good_descriptor()
++        donor["version"] = (3, 11)
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), donor, root)
++
++    def test_mismatched_extension_suffix(self):
++        donor = good_descriptor()
++        donor["extension_suffix"] = ".cpython-311-x86_64-linux-gnu.so"
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), donor, root)
++
++    def test_missing_field(self):
++        for field in ("implementation", "cache_tag", "version", "extension_suffix"):
++            with self.subTest(field=field):
++                donor = good_descriptor()
++                del donor[field]
++                tmp, root = make_dir([GOOD_NAME])
++                with tmp:
++                    with self.assertRaises(ValueError):
++                        validate(good_descriptor(), donor, root)
++
++    def test_empty_field(self):
++        for field in ("implementation", "cache_tag", "extension_suffix"):
++            with self.subTest(field=field):
++                donor = good_descriptor()
++                donor[field] = ""
++                tmp, root = make_dir([GOOD_NAME])
++                with tmp:
++                    with self.assertRaises(ValueError):
++                        validate(good_descriptor(), donor, root)
++        with self.subTest(field="version"):
++            donor = good_descriptor()
++            donor["version"] = ""
++            tmp, root = make_dir([GOOD_NAME])
++            with tmp:
++                with self.assertRaises(ValueError):
++                    validate(good_descriptor(), donor, root)
++
++    def test_none_field(self):
++        donor = good_descriptor()
++        donor["cache_tag"] = None
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), donor, root)
++
++    def test_malformed_version(self):
++        bad_versions = [
++            "3",
++            "3.12.1",
++            "3.x",
++            "x.12",
++            "",
++            (3,),
++            (3, 12, 1),
++            (),
++            ("3", "12"),
++            (3.0, 12),
++            (True, 12),
++            (-1, 12),
++            3.12,
++            312,
++            None,
++        ]
++        for bad in bad_versions:
++            with self.subTest(version=bad):
++                donor = good_descriptor()
++                donor["version"] = bad
++                tmp, root = make_dir([GOOD_NAME])
++                with tmp:
++                    with self.assertRaises(ValueError):
++                        validate(good_descriptor(), donor, root)
++
++    def test_missing_directory(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            with self.assertRaises(ValueError):
++                validate(
++                    good_descriptor(),
++                    good_descriptor(),
++                    Path(tmp) / "does-not-exist",
++                )
++
++    def test_directory_is_file(self):
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root / GOOD_NAME)
++
++    def test_no_extension_files(self):
++        tmp, root = make_dir([])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root)
++
++    def test_only_unrelated_files(self):
++        tmp, root = make_dir(["other.so", "README.md", "_ext.txt"])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root)
++
++    def test_mismatched_filename(self):
++        tmp, root = make_dir(["_ext.cpython-311-x86_64-linux-gnu.so"])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root)
++
++    def test_stale_file_alongside_matching_file(self):
++        tmp, root = make_dir([GOOD_NAME, "_ext.cpython-311-x86_64-linux-gnu.so"])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root)
++
++    def test_stale_nested_file_alongside_matching_file(self):
++        tmp, root = make_dir([GOOD_NAME, "nested/_ext.abi3.so"])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), good_descriptor(), root)
++
++    def test_limited_abi_suffix_rejected(self):
++        build = good_descriptor()
++        donor = good_descriptor()
++        build["extension_suffix"] = donor["extension_suffix"] = ".abi3.so"
++        tmp, root = make_dir(["_ext.abi3.so"])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(build, donor, root)
++
++    def test_none_descriptor(self):
++        tmp, root = make_dir([GOOD_NAME])
++        with tmp:
++            with self.assertRaises(ValueError):
++                validate(None, good_descriptor(), root)
++            with self.assertRaises(ValueError):
++                validate(good_descriptor(), None, root)
++
++
++if __name__ == "__main__":
++    unittest.main()

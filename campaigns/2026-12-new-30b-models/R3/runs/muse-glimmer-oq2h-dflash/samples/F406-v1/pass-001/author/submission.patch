@@ -1,0 +1,185 @@
+diff --git a/solution.py b/solution.py
+index ad9f478..b2e52d4 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,10 @@
+ from pathlib import Path
++
++
+ def index_files(directory):
+-    root=Path(directory)
+-    return {p.relative_to(root).as_posix().casefold():p.read_bytes() for p in root.rglob('*') if p.is_file() and not p.is_symlink()}
++    root = Path(directory)
++    return {
++        p.relative_to(root).as_posix(): p.read_bytes()
++        for p in root.rglob("*")
++        if p.is_file() and not p.is_symlink()
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..1fdb8a2
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,162 @@
++"""Regression tests for index_files.
++
++Tests that require two files differing only by case to coexist are
++skipped on case-insensitive filesystems, where such a pair cannot be
++created in the first place. On a case-sensitive volume they exercise
++the reported bug: paths must be preserved exactly as stored, not
++casefolded/lowercased.
++"""
++
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import index_files
++
++
++class CaseSensitiveIndexTests(unittest.TestCase):
++    def setUp(self):
++        # Probe a separate directory first: on a case-insensitive
++        # filesystem, writing "probe" overwrites "Probe" (or vice versa).
++        probe_tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(probe_tmp.cleanup)
++        probe = Path(probe_tmp.name)
++        (probe / "Probe").write_bytes(b"upper")
++        (probe / "probe").write_bytes(b"lower")
++        if (
++            sorted(os.listdir(probe)) != ["Probe", "probe"]
++            or (probe / "Probe").read_bytes() != b"upper"
++            or (probe / "probe").read_bytes() != b"lower"
++        ):
++            self.skipTest("filesystem is not case-sensitive")
++
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++
++    def write(self, relative, data):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(data)
++        return path
++
++    def test_distinct_case_top_level_files(self):
++        self.write("Readme", b"mixed case")
++        self.write("README", b"all caps")
++
++        result = index_files(self.root)
++
++        self.assertEqual(
++            result,
++            {"Readme": b"mixed case", "README": b"all caps"},
++        )
++
++    def test_distinct_case_nested_directories(self):
++        self.write("Upper/file.txt", b"upper dir")
++        self.write("upper/file.txt", b"lower dir")
++        self.write("Mixed/Readme", b"mixed file")
++        self.write("Mixed/README", b"caps file")
++
++        result = index_files(self.root)
++
++        self.assertEqual(
++            result,
++            {
++                "Upper/file.txt": b"upper dir",
++                "upper/file.txt": b"lower dir",
++                "Mixed/Readme": b"mixed file",
++                "Mixed/README": b"caps file",
++            },
++        )
++
++    def test_unicode_casefold_collision_is_not_merged(self):
++        # casefold("Ä") == casefold("ä") and casefold("STRASSE") ==
++        # casefold("straße"), so a casefolding implementation merges
++        # these distinct names into one entry.
++        self.write("Ä.txt", b"capital A umlaut")
++        self.write("ä.txt", b"small a umlaut")
++        self.write("STRASSE", b"all caps")
++        self.write("straße", b"with ess-zet")
++
++        result = index_files(self.root)
++
++        self.assertEqual(
++            result,
++            {
++                "Ä.txt": b"capital A umlaut",
++                "ä.txt": b"small a umlaut",
++                "STRASSE": b"all caps",
++                "straße": b"with ess-zet",
++            },
++        )
++
++    def test_mixed_case_names_preserved_exactly(self):
++        self.write("CamelCase.TXT", b"camel")
++        self.write("UPPER/lower.Md", b"nested")
++
++        result = index_files(self.root)
++
++        self.assertEqual(
++            result,
++            {"CamelCase.TXT": b"camel", "UPPER/lower.Md": b"nested"},
++        )
++
++
++class GeneralIndexTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++
++    def write(self, relative, data):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_bytes(data)
++        return path
++
++    def test_nested_regular_files_use_relative_posix_paths(self):
++        self.write("a/b/c.txt", b"deep")
++        self.write("top.txt", b"top")
++        (self.root / "empty").mkdir()
++
++        result = index_files(self.root)
++
++        self.assertEqual(result, {"a/b/c.txt": b"deep", "top.txt": b"top"})
++
++    def test_hidden_files_are_included(self):
++        self.write(".hidden", b"hidden")
++        self.write(".dir/inner.txt", b"inner")
++
++        result = index_files(self.root)
++
++        self.assertEqual(
++            result, {".hidden": b"hidden", ".dir/inner.txt": b"inner"}
++        )
++
++    def test_empty_tree_returns_empty_mapping(self):
++        self.assertEqual(index_files(self.root), {})
++
++    def test_accepts_str_directory(self):
++        self.write("file.txt", b"data")
++        self.assertEqual(index_files(str(self.root)), {"file.txt": b"data"})
++
++    def test_symlinks_are_excluded(self):
++        real = self.write("real/a.txt", b"real bytes")
++        try:
++            (self.root / "link.txt").symlink_to(real)
++            (self.root / "linkdir").symlink_to(
++                self.root / "real", target_is_directory=True
++            )
++        except (OSError, NotImplementedError) as exc:
++            self.skipTest(f"symlinks unavailable: {exc}")
++
++        result = index_files(self.root)
++
++        # Only the real file appears; neither the file symlink nor a
++        # second copy via the directory symlink is indexed.
++        self.assertEqual(result, {"real/a.txt": b"real bytes"})
++
++
++if __name__ == "__main__":
++    unittest.main()

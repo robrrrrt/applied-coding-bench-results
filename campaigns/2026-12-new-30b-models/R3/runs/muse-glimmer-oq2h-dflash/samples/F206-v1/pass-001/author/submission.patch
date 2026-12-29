@@ -1,0 +1,250 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..cffbae8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,30 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    # Resolve the requested name through exactly one alias lookup.
++    resolved = aliases.get(requested, requested)
++
++    actual = resolved
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        # Only Unavailable activates fallback; any other error from the
++        # primary engine, and any error from the fallback engine, propagates.
++        actual = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {"model": requested, "text": text, "tokens": tokens}
++    headers = {}
++    if actual != resolved:
++        # The fallback served the request under a different actual engine
++        # than the requested (alias-resolved) one.
++        body["serving_model_id"] = actual
++        headers["x-serving-model"] = actual
++
++    return {
++        "body": body,
++        "headers": headers,
++        "accounting": {"engine": actual, "tokens": tokens},
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f8f338b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,204 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class OkEngine:
++    def __init__(self, text, tokens):
++        self.text = text
++        self.tokens = tokens
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        return self.text, self.tokens
++
++
++class UnavailableEngine:
++    def __init__(self):
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        raise Unavailable("engine unavailable")
++
++
++class ErrorEngine:
++    def __init__(self, exc):
++        self.exc = exc
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        raise self.exc
++
++
++class FlakyEngine:
++    """Raises Unavailable on the first call, succeeds on the second."""
++
++    def __init__(self, text, tokens):
++        self.text = text
++        self.tokens = tokens
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        if len(self.calls) == 1:
++            raise Unavailable("first attempt unavailable")
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_request_no_fallback(self):
++        engine = OkEngine("hello", 5)
++        result = complete("primary", {}, {"primary": engine}, "fallback", "p")
++
++        self.assertEqual(
++            result,
++            {
++                "body": {"model": "primary", "text": "hello", "tokens": 5},
++                "headers": {},
++                "accounting": {"engine": "primary", "tokens": 5},
++            },
++        )
++        self.assertEqual(engine.calls, ["p"])
++
++    def test_alias_resolution_does_not_add_serving_identity(self):
++        primary = OkEngine("aliased", 7)
++        fallback = OkEngine("unused", 99)
++        result = complete(
++            "alias-name",
++            {"alias-name": "primary"},
++            {"primary": primary, "fallback": fallback},
++            "fallback",
++            "p",
++        )
++
++        self.assertEqual(result["body"], {"model": "alias-name", "text": "aliased", "tokens": 7})
++        self.assertNotIn("serving_model_id", result["body"])
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"], {"engine": "primary", "tokens": 7})
++        self.assertEqual(fallback.calls, [])
++
++    def test_only_one_alias_lookup(self):
++        # "a" -> "b" -> "c": only the first hop is followed.
++        b_engine = OkEngine("from-b", 3)
++        result = complete(
++            "a",
++            {"a": "b", "b": "c"},
++            {"b": b_engine, "c": OkEngine("from-c", 4)},
++            "fallback",
++            "p",
++        )
++        self.assertEqual(result["body"]["text"], "from-b")
++        self.assertEqual(result["accounting"], {"engine": "b", "tokens": 3})
++        self.assertNotIn("serving_model_id", result["body"])
++
++    def test_fallback_on_unavailable_adds_serving_identity(self):
++        primary = UnavailableEngine()
++        fallback = OkEngine("from-fallback", 11)
++        result = complete(
++            "primary",
++            {},
++            {"primary": primary, "fallback": fallback},
++            "fallback",
++            "p",
++        )
++
++        self.assertEqual(
++            result,
++            {
++                "body": {
++                    "model": "primary",
++                    "text": "from-fallback",
++                    "tokens": 11,
++                    "serving_model_id": "fallback",
++                },
++                "headers": {"x-serving-model": "fallback"},
++                "accounting": {"engine": "fallback", "tokens": 11},
++            },
++        )
++        self.assertEqual(primary.calls, ["p"])
++        self.assertEqual(fallback.calls, ["p"])
++
++    def test_fallback_after_alias_keeps_requested_model(self):
++        primary = UnavailableEngine()
++        fallback = OkEngine("from-fallback", 2)
++        result = complete(
++            "alias-name",
++            {"alias-name": "primary"},
++            {"primary": primary, "fallback": fallback},
++            "fallback",
++            "p",
++        )
++
++        self.assertEqual(result["body"]["model"], "alias-name")
++        self.assertEqual(result["body"]["serving_model_id"], "fallback")
++        self.assertEqual(result["headers"], {"x-serving-model": "fallback"})
++        self.assertEqual(result["accounting"], {"engine": "fallback", "tokens": 2})
++
++    def test_fallback_to_same_actual_engine_adds_no_serving_identity(self):
++        flaky = FlakyEngine("second-try", 6)
++        result = complete("primary", {}, {"primary": flaky}, "primary", "p")
++
++        self.assertEqual(
++            result["body"],
++            {"model": "primary", "text": "second-try", "tokens": 6},
++        )
++        self.assertEqual(result["headers"], {})
++        self.assertEqual(result["accounting"], {"engine": "primary", "tokens": 6})
++        self.assertEqual(len(flaky.calls), 2)
++
++    def test_non_unavailable_primary_error_propagates_without_fallback(self):
++        fallback = OkEngine("unused", 1)
++        with self.assertRaises(ValueError):
++            complete(
++                "primary",
++                {},
++                {"primary": ErrorEngine(ValueError("boom")), "fallback": fallback},
++                "fallback",
++                "p",
++            )
++        self.assertEqual(fallback.calls, [])
++
++    def test_fallback_unavailable_propagates(self):
++        with self.assertRaises(Unavailable):
++            complete(
++                "primary",
++                {},
++                {"primary": UnavailableEngine(), "fallback": UnavailableEngine()},
++                "fallback",
++                "p",
++            )
++
++    def test_fallback_other_error_propagates(self):
++        with self.assertRaises(RuntimeError):
++            complete(
++                "primary",
++                {},
++                {
++                    "primary": UnavailableEngine(),
++                    "fallback": ErrorEngine(RuntimeError("fallback failed")),
++                },
++                "fallback",
++                "p",
++            )
++
++    def test_fallback_preserves_text_and_tokens_exactly(self):
++        result = complete(
++            "primary",
++            {},
++            {
++                "primary": UnavailableEngine(),
++                "fallback": OkEngine("  keep\n\tall of this  ", 123456),
++            },
++            "fallback",
++            "prompt",
++        )
++        self.assertEqual(result["body"]["text"], "  keep\n\tall of this  ")
++        self.assertEqual(result["body"]["tokens"], 123456)
++        self.assertEqual(result["accounting"]["tokens"], 123456)
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,156 @@
+diff --git a/solution.py b/solution.py
+index 7f83632..b0f140a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,5 +1,24 @@
+-def refine(model,text,trust_remote_code,factory,stream=False):
+-    tokenizer=factory(model,trust_remote_code=trust_remote_code if not stream else False)
+-    tokens=tokenizer.encode(text)
+-    normalized=tokenizer.decode(tokens)
+-    return iter(normalized) if stream else normalized
++def refine(model, text, trust_remote_code, factory, stream=False):
++    # Load the tokenizer exactly once, forwarding the caller's
++    # trust_remote_code value unchanged in both modes.
++    tokenizer = factory(model, trust_remote_code=trust_remote_code)
++    tokens = tokenizer.encode(text)
++    normalized = tokenizer.decode(tokens)
++    if not stream:
++        return normalized
++
++    # Stream token by token, not character by character: a single token
++    # may decode to several Unicode characters. Decoding each token on
++    # its own keeps those characters together in one chunk.
++    try:
++        pieces = [tokenizer.decode([token]) for token in tokens]
++    except Exception:
++        pieces = []
++    if "".join(pieces) == normalized:
++        return iter(pieces)
++
++    # If per-token decoding does not reproduce the full decode (e.g. a
++    # tokenizer that normalizes across token boundaries), fall back to
++    # yielding the normalized text as a single chunk so the
++    # concatenation of streamed pieces still equals it.
++    return iter([normalized]) if normalized else iter([])
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..d271db6
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,116 @@
++import unittest
++from collections.abc import Iterator
++
++from solution import refine
++
++
++class FakeTokenizer:
++    """A tokenizer whose tokens map to multi-character strings.
++
++    ``encode`` greedily matches the longest known chunk; any other
++    character is encoded as itself. ``decode`` concatenates the
++    strings for the given token ids.
++    """
++
++    CHUNKS = {
++        "hello": 1,
++        " world": 2,
++        "abc": 3,
++        "😀": 4,
++        "def": 5,
++    }
++    BY_ID = {token_id: chunk for chunk, token_id in CHUNKS.items()}
++    # Character-level fallback ids, distinct from chunk ids.
++    _CHAR_BASE = 100
++
++    def encode(self, text):
++        tokens = []
++        i = 0
++        while i < len(text):
++            for size in range(min(len(text) - i, max(map(len, self.CHUNKS))), 0, -1):
++                chunk = text[i : i + size]
++                if chunk in self.CHUNKS:
++                    tokens.append(self.CHUNKS[chunk])
++                    i += size
++                    break
++            else:
++                tokens.append(self._CHAR_BASE + ord(text[i]))
++                i += 1
++        return tokens
++
++    def decode(self, tokens):
++        return "".join(
++            self.BY_ID[token] if token in self.BY_ID else chr(token - self._CHAR_BASE)
++            for token in tokens
++        )
++
++
++class RecordingFactory:
++    def __init__(self):
++        self.calls = []
++
++    def __call__(self, model, trust_remote_code):
++        self.calls.append((model, trust_remote_code))
++        return FakeTokenizer()
++
++
++class RefineTests(unittest.TestCase):
++    MODEL = "fake-model"
++    TEXT = "hello world😀"
++
++    def test_ordinary_forwards_true_unchanged_and_returns_normalized(self):
++        factory = RecordingFactory()
++        result = refine(self.MODEL, self.TEXT, True, factory)
++        self.assertEqual(result, self.TEXT)
++        self.assertEqual(factory.calls, [(self.MODEL, True)])
++
++    def test_ordinary_forwards_false_unchanged(self):
++        factory = RecordingFactory()
++        result = refine(self.MODEL, self.TEXT, False, factory)
++        self.assertEqual(result, self.TEXT)
++        self.assertEqual(factory.calls, [(self.MODEL, False)])
++
++    def test_stream_forwards_true_unchanged_and_loads_once(self):
++        factory = RecordingFactory()
++        chunks = list(refine(self.MODEL, self.TEXT, True, factory, stream=True))
++        self.assertEqual(factory.calls, [(self.MODEL, True)])
++        self.assertEqual("".join(chunks), self.TEXT)
++
++    def test_stream_forwards_false_unchanged_and_loads_once(self):
++        factory = RecordingFactory()
++        chunks = list(refine(self.MODEL, self.TEXT, False, factory, stream=True))
++        self.assertEqual(factory.calls, [(self.MODEL, False)])
++        self.assertEqual("".join(chunks), self.TEXT)
++
++    def test_stream_returns_iterator_of_token_chunks_not_characters(self):
++        factory = RecordingFactory()
++        result = refine(self.MODEL, self.TEXT, True, factory, stream=True)
++        self.assertIsInstance(result, Iterator)
++        chunks = list(result)
++        # Each chunk is one token's text, even when it spans several
++        # Unicode characters -- not one character per chunk.
++        self.assertEqual(chunks, ["hello", " world", "😀"])
++
++    def test_stream_concatenation_matches_ordinary_for_both_settings(self):
++        for trust in (True, False):
++            ordinary = refine(self.MODEL, self.TEXT, trust, RecordingFactory())
++            streamed = "".join(
++                refine(self.MODEL, self.TEXT, trust, RecordingFactory(), stream=True)
++            )
++            self.assertEqual(streamed, ordinary)
++
++    def test_stream_multi_character_token_stays_together(self):
++        factory = RecordingFactory()
++        chunks = list(refine(self.MODEL, "abc😀", False, factory, stream=True))
++        self.assertEqual(chunks, ["abc", "😀"])
++        self.assertEqual("".join(chunks), "abc😀")
++
++    def test_empty_text(self):
++        self.assertEqual(refine(self.MODEL, "", True, RecordingFactory()), "")
++        self.assertEqual(
++            list(refine(self.MODEL, "", False, RecordingFactory(), stream=True)), []
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()

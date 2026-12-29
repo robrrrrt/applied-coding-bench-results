@@ -1,0 +1,161 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..d1c2829 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,28 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# Both files written by generate.py must be declared as OUTPUTs.
++# Declaring only "stamp" leaves Ninja with no record that value.h
++# exists, so deleting value.h alone does not dirty the rule and the
++# header is never regenerated (compilation then fails). Declaring
++# both keeps the rule clean when nothing changed, so an unchanged
++# rebuild is still a no-op.
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/stamp" "${GEN_DIR}/value.h"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
+-add_executable(demo main.c)
++add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp" "${GEN_DIR}/value.h")
++# Listing the generated header as a source makes the demo target
++# depend on it directly, in addition to the generate_header target.
++add_executable(demo main.c "${GEN_DIR}/value.h")
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++enable_testing()
++add_test(
++  NAME incremental_rebuild
++  COMMAND "${Python3_EXECUTABLE}"
++          "${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental_rebuild.py"
++          --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
++          --work-dir "${CMAKE_CURRENT_BINARY_DIR}/incremental-test")
+diff --git a/tests/incremental_rebuild.py b/tests/incremental_rebuild.py
+new file mode 100644
+index 0000000..0d096fc
+--- /dev/null
++++ b/tests/incremental_rebuild.py
+@@ -0,0 +1,119 @@
++"""Regression test for the incremental-build bug.
++
++generate.py writes both ``generated/stamp`` and ``generated/value.h``.
++If only ``stamp`` is declared as an OUTPUT of the custom command,
++deleting ``value.h`` alone leaves the rule "clean" (the stamp is
++still present), so Ninja never reruns the generator and compilation
++fails with a missing header.
++
++This test configures a fresh build, builds it, deletes *only*
++``generated/value.h``, and requires the rebuild to succeed and
++regenerate the header. It also verifies that an unchanged rebuild
++does not invoke the generator again (the generator increments
++``generated/count`` on every run, which acts as an oracle).
++"""
++
++import argparse
++import shutil
++import subprocess
++import sys
++from pathlib import Path
++
++
++def run(cmd, *, check=True):
++    print("+", " ".join(map(str, cmd)), flush=True)
++    result = subprocess.run(
++        [str(c) for c in cmd],
++        stdout=subprocess.PIPE,
++        stderr=subprocess.STDOUT,
++        text=True,
++    )
++    print(result.stdout, flush=True)
++    if check and result.returncode != 0:
++        raise SystemExit(f"command failed ({result.returncode}): {cmd}\n{result.stdout}")
++    return result
++
++
++def read_count(build_dir: Path) -> int:
++    count_file = build_dir / "generated" / "count"
++    if not count_file.is_file():
++        raise SystemExit(f"generator count file missing: {count_file}")
++    return int(count_file.read_text().strip())
++
++
++def run_demo(build_dir: Path) -> str:
++    result = run([build_dir / "demo"])
++    return result.stdout.strip()
++
++
++def build(build_dir: Path) -> subprocess.CompletedProcess:
++    return run(["cmake", "--build", str(build_dir)])
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--source-dir", required=True, help="project source directory")
++    parser.add_argument(
++        "--work-dir",
++        help="scratch directory for the build (default: a temporary directory)",
++    )
++    args = parser.parse_args()
++
++    source_dir = Path(args.source_dir).resolve()
++    if args.work_dir:
++        work_dir = Path(args.work_dir).resolve()
++        if work_dir.exists():
++            shutil.rmtree(work_dir)
++        work_dir.mkdir(parents=True)
++        build_dir = work_dir / "build"
++        return _exercise(source_dir, build_dir)
++
++    import tempfile
++
++    with tempfile.TemporaryDirectory(prefix="incremental-rebuild-") as tmp:
++        return _exercise(source_dir, Path(tmp) / "build")
++
++
++def _exercise(source_dir: Path, build_dir: Path) -> int:
++    run(["cmake", "-G", "Ninja", "-S", str(source_dir), "-B", str(build_dir)])
++
++    # Clean build.
++    build(build_dir)
++    assert run_demo(build_dir) == "42", "clean build must print 42"
++    assert (build_dir / "generated" / "value.h").is_file()
++    assert (build_dir / "generated" / "stamp").is_file()
++    first_count = read_count(build_dir)
++    assert first_count == 1, f"expected one generator run, got {first_count}"
++
++    # Unchanged rebuild must be a no-op: no extra generator invocation.
++    build(build_dir)
++    assert read_count(build_dir) == first_count, (
++        "unchanged rebuild invoked the generator again"
++    )
++
++    # Delete only the header, leaving the stamp in place. This is the
++    # regression scenario: the rule must still be considered dirty.
++    header = build_dir / "generated" / "value.h"
++    header.unlink()
++    assert (build_dir / "generated" / "stamp").is_file(), "stamp must remain"
++
++    build(build_dir)
++    assert header.is_file(), "rebuild did not regenerate generated/value.h"
++    assert run_demo(build_dir) == "42", "rebuilt demo must print 42"
++    assert read_count(build_dir) == first_count + 1, (
++        f"expected exactly one regeneration (count {first_count} -> "
++        f"{first_count + 1}), got {read_count(build_dir)}"
++    )
++
++    # A further unchanged rebuild must again be a no-op.
++    build(build_dir)
++    assert read_count(build_dir) == first_count + 1, (
++        "rebuild after regeneration invoked the generator again"
++    )
++
++    print("incremental rebuild regression test passed")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

@@ -1,0 +1,187 @@
+diff --git a/solution.py b/solution.py
+index 6019100..b049521 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,53 @@
++"""Run a script with a bundled Python interpreter.
++
++The host application may be running under a different bundled
++interpreter whose ``PYTHONHOME`` / ``PYTHONPATH`` environment
++variables point at that interpreter's standard library and import
++path.  Passing those variables through to a child interpreter
++would make the child use the host's library instead of its own,
++so they are stripped from the environment given to the child.
++All other entries are preserved, and the caller's mapping is
++never mutated.
++"""
++
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++# Environment variables that redirect a Python interpreter away
++# from its own standard library / normal import path.
++_OVERRIDDEN_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
++
++_TIMEOUT_SECONDS = 10
++
++
++def run_child(interpreter, script, environment):
++    """Run *script* with *interpreter* and return its stdout as text.
++
++    ``interpreter`` is the absolute path of the Python interpreter
++    to start and ``script`` is the path of the script to run (it
++    may contain spaces).  ``environment`` is the environment mapping
++    for the child; ``PYTHONHOME`` and ``PYTHONPATH`` are removed
++    from a copy of it so the child uses its own standard library
++    and normal import path.  Every other entry is preserved and
++    the supplied mapping is not mutated.
++
++    Raises on failure (non-zero exit status or timeout), and the
++    subprocess is bounded by a 10-second timeout.
++    """
++    if environment is None:
++        child_env = dict(os.environ)
++    else:
++        # Copy first: never mutate the caller's mapping.
++        child_env = dict(environment)
++    for name in _OVERRIDDEN_ENV_VARS:
++        child_env.pop(name, None)
++    # Pass the interpreter and script as separate argv entries so
++    # spaces in the script path are handled correctly.
++    return subprocess.run(
++        [interpreter, script],
++        env=child_env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=_TIMEOUT_SECONDS,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..18579e1
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,121 @@
++"""Regression tests for solution.run_child."""
++
++import os
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++
++from solution import run_child
++
++INTERPRETER = sys.executable
++
++
++def write_script(directory, name, body):
++    path = os.path.join(directory, name)
++    with open(path, "w", encoding="utf-8") as handle:
++        handle.write(body)
++    return path
++
++
++class RunChildTests(unittest.TestCase):
++    def test_returns_stdout_as_text(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", 'print("hello")\n')
++            self.assertEqual(run_child(INTERPRETER, script, {}), "hello\n")
++
++    def test_raises_on_nonzero_exit(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", "import sys; sys.exit(3)\n")
++            with self.assertRaises(subprocess.CalledProcessError):
++                run_child(INTERPRETER, script, {})
++
++    def test_raises_on_child_exception(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", "raise ValueError('boom')\n")
++            with self.assertRaises(subprocess.CalledProcessError):
++                run_child(INTERPRETER, script, {})
++
++    def test_strips_pythonhome_and_pythonpath_but_preserves_other_vars(self):
++        # Bogus PYTHONHOME/PYTHONPATH would break a child that
++        # inherits them (the interpreter cannot find its stdlib);
++        # a stripped child imports stdlib normally and sees only
++        # the unrelated entries.
++        body = (
++            "import json, os, sys\n"
++            "print(json.dumps({'sorted': True}))\n"
++            "print(os.environ.get('CUSTOM_MARKER'))\n"
++            "print('PYTHONHOME' in os.environ)\n"
++            "print('PYTHONPATH' in os.environ)\n"
++            "print(sys.executable)\n"
++        )
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", body)
++            env = {
++                "PYTHONHOME": "/nonexistent/host-interpreter",
++                "PYTHONPATH": "/nonexistent/host-interpreter/lib",
++                "CUSTOM_MARKER": "keep-me",
++                "PATH": os.environ.get("PATH", ""),
++            }
++            result = run_child(INTERPRETER, script, env)
++        self.assertEqual(
++            result.splitlines(),
++            ['{"sorted": true}', "keep-me", "False", "False", INTERPRETER],
++        )
++
++    def test_does_not_mutate_supplied_environment(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", "print('ok')\n")
++            env = {
++                "PYTHONHOME": "/nonexistent",
++                "PYTHONPATH": "/nonexistent",
++                "CUSTOM_MARKER": "keep-me",
++            }
++            snapshot = dict(env)
++            run_child(INTERPRETER, script, env)
++        self.assertEqual(env, snapshot)
++
++    def test_script_path_with_spaces(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            nested = os.path.join(tmp, "dir with spaces")
++            os.makedirs(nested)
++            script = write_script(nested, "child script.py", 'print("spaced")\n')
++            self.assertEqual(run_child(INTERPRETER, script, {}), "spaced\n")
++
++    def test_timeout_is_bounded_at_ten_seconds(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", "import time; time.sleep(30)\n")
++            start = time.monotonic()
++            with self.assertRaises(subprocess.TimeoutExpired):
++                run_child(INTERPRETER, script, {})
++            elapsed = time.monotonic() - start
++            self.assertLess(elapsed, 15)
++            self.assertGreaterEqual(elapsed, 9)
++
++    def test_none_environment_still_strips_overrides(self):
++        body = (
++            "import os\n"
++            "print('PYTHONHOME' in os.environ)\n"
++            "print('PYTHONPATH' in os.environ)\n"
++        )
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "child.py", body)
++            # Ensure the parent process has the overrides set, so
++            # inheriting os.environ verbatim would leak them.
++            saved = {k: os.environ.pop(k, None) for k in ("PYTHONHOME", "PYTHONPATH")}
++            os.environ["PYTHONHOME"] = "/nonexistent"
++            os.environ["PYTHONPATH"] = "/nonexistent"
++            try:
++                result = run_child(INTERPRETER, script, None)
++            finally:
++                for key, value in saved.items():
++                    if value is None:
++                        os.environ.pop(key, None)
++                    else:
++                        os.environ[key] = value
++        self.assertEqual(result.splitlines(), ["False", "False"])
++
++
++if __name__ == "__main__":
++    unittest.main()

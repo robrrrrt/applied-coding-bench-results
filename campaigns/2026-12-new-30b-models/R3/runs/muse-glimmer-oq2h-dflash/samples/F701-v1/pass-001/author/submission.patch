@@ -1,0 +1,244 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..01ed6cd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,68 @@
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Read from a socket using Linux edge-triggered epoll.
++
++    The socket is registered with ``EPOLLIN | EPOLLET`` and switched to
++    nonblocking mode. ``read_ready`` performs a single ``poll`` and then
++    drains the socket until ``EAGAIN`` or EOF, so a single edge that covers
++    more than one receive buffer is fully consumed without waiting for a
++    second edge. ``close`` closes only the epoll object, leaves the socket
++    open, and restores the socket's original timeout.
++    """
++
++    _CHUNK_SIZE = 4096
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        self._closed = False
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        try:
++            self.poller.register(
++                sock.fileno(), select.EPOLLIN | select.EPOLLET
++            )
++        except BaseException:
++            self.poller.close()
++            sock.settimeout(self.old)
++            raise
++
++    def read_ready(self, timeout):
++        if not self.poller.poll(timeout):
++            return b""
++        chunks = []
++        while True:
++            try:
++                chunk = self.sock.recv(self._CHUNK_SIZE)
++            except BlockingIOError:
++                # EAGAIN: the socket has been drained.
++                break
++            except InterruptedError:
++                continue
++            if not chunk:
++                # EOF.
++                break
++            chunks.append(chunk)
++        return b"".join(chunks)
++
++    def close(self):
++        if self._closed:
++            return
++        self._closed = True
++        try:
++            self.poller.close()
++        finally:
++            try:
++                self.sock.settimeout(self.old)
++            except (OSError, ValueError):
++                # Socket was already closed externally; nothing to restore.
++                pass
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        self.close()
++        return False
+diff --git a/test_edge_reader.py b/test_edge_reader.py
+new file mode 100644
+index 0000000..8fdd11a
+--- /dev/null
++++ b/test_edge_reader.py
+@@ -0,0 +1,158 @@
++import select
++import socket
++import time
++import unittest
++from unittest import mock
++
++from solution import EdgeReader
++
++
++class EdgeReaderTest(unittest.TestCase):
++    def make_pair(self, timeout=5.0):
++        receiver, sender = socket.socketpair()
++        self.addCleanup(receiver.close)
++        self.addCleanup(sender.close)
++        receiver.settimeout(timeout)
++        sender.settimeout(5.0)
++        return receiver, sender
++
++    def make_reader(self, receiver):
++        reader = EdgeReader(receiver)
++        self.addCleanup(reader.close)
++        return reader
++
++    def test_single_edge_drains_multiple_receive_buffers(self):
++        # More than one 4096-byte recv() can cover: a single edge must be
++        # drained completely by one read_ready() call, without waiting for
++        # a second edge (which edge-triggering will not generate).
++        receiver, sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        payload = bytes(range(256)) * 80  # 20480 bytes, sent in one burst.
++        sender.sendall(payload)
++
++        self.assertEqual(reader.read_ready(2.0), payload)
++        # Everything was drained: a further poll times out instead of
++        # returning leftover bytes on a second edge.
++        self.assertEqual(reader.read_ready(0.2), b"")
++
++    def test_drains_until_eagain_across_chunks(self):
++        receiver, sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        chunks = [b"first-", b"second-", b"third"]
++        for chunk in chunks:
++            sender.sendall(chunk)
++
++        self.assertEqual(reader.read_ready(2.0), b"".join(chunks))
++
++    def test_no_event_returns_empty_bytes(self):
++        receiver, _sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(0.2), b"")
++        self.assertGreaterEqual(time.monotonic() - start, 0.15)
++
++    def test_zero_timeout_returns_empty_immediately(self):
++        receiver, _sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(0), b"")
++        self.assertLess(time.monotonic() - start, 0.5)
++
++    def test_eof_after_data(self):
++        receiver, sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        sender.sendall(b"hello")
++        sender.close()
++
++        self.assertEqual(reader.read_ready(2.0), b"hello")
++        # EOF is reported as empty bytes, not a hang or an exception.
++        self.assertEqual(reader.read_ready(1.0), b"")
++
++    def test_eof_without_data(self):
++        receiver, sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        sender.close()
++        self.assertEqual(reader.read_ready(1.0), b"")
++
++    def test_sequential_reads(self):
++        receiver, sender = self.make_pair()
++        reader = self.make_reader(receiver)
++
++        sender.sendall(b"one")
++        self.assertEqual(reader.read_ready(2.0), b"one")
++
++        sender.sendall(b"two")
++        self.assertEqual(reader.read_ready(2.0), b"two")
++
++    def test_registers_with_epollin_and_epollet(self):
++        receiver, _sender = self.make_pair()
++        real_epoll = select.epoll
++
++        class RecordingEpoll:
++            def __init__(self):
++                self._real = real_epoll()
++                self.registered = []
++
++            def register(self, fd, events):
++                self.registered.append((fd, events))
++                return self._real.register(fd, events)
++
++            def poll(self, timeout, maxevents=-1):
++                return self._real.poll(timeout, maxevents)
++
++            def close(self):
++                self._real.close()
++
++        with mock.patch.object(select, "epoll", RecordingEpoll):
++            reader = EdgeReader(receiver)
++            try:
++                self.assertEqual(len(reader.poller.registered), 1)
++                fd, events = reader.poller.registered[0]
++                self.assertEqual(fd, receiver.fileno())
++                self.assertEqual(
++                    events, select.EPOLLIN | select.EPOLLET
++                )
++                self.assertTrue(events & select.EPOLLET)
++            finally:
++                reader.close()
++
++    def test_close_keeps_socket_open_and_restores_timeout(self):
++        receiver, sender = self.make_pair(timeout=1.25)
++        reader = EdgeReader(receiver)
++
++        # Construction switches the socket to nonblocking mode.
++        self.assertEqual(receiver.gettimeout(), 0.0)
++
++        reader.close()
++
++        self.assertNotEqual(receiver.fileno(), -1)
++        self.assertEqual(receiver.gettimeout(), 1.25)
++        # The socket is still usable after close().
++        sender.sendall(b"still open")
++        self.assertEqual(receiver.recv(100), b"still open")
++
++    def test_close_restores_blocking_timeout(self):
++        receiver, _sender = self.make_pair()
++        receiver.settimeout(None)  # blocking, as opposed to a numeric timeout
++        reader = EdgeReader(receiver)
++        reader.close()
++        self.assertIsNone(receiver.gettimeout())
++        self.assertNotEqual(receiver.fileno(), -1)
++
++    def test_close_is_idempotent(self):
++        receiver, _sender = self.make_pair(timeout=0.75)
++        reader = EdgeReader(receiver)
++        reader.close()
++        reader.close()
++        self.assertEqual(receiver.gettimeout(), 0.75)
++        self.assertNotEqual(receiver.fileno(), -1)
++
++
++if __name__ == "__main__":
++    unittest.main()

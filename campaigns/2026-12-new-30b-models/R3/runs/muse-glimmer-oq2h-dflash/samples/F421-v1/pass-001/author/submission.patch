@@ -1,0 +1,293 @@
+diff --git a/solution.py b/solution.py
+index 9fa2ecd..77e4966 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,49 @@
+ import zlib
++
++
+ def decode_gzip(chunks):
+-    decoder=zlib.decompressobj(16+zlib.MAX_WBITS)
+-    return b''.join(decoder.decompress(c) for c in chunks)+decoder.flush()
++    """Decode one or more concatenated gzip members from byte chunks.
++
++    ``chunks`` is an iterable of bytes-like objects whose concatenation is
++    the gzip stream.  Chunk boundaries may fall anywhere, including inside
++    a header, the compressed payload, or the footer.  All members are
++    decoded in order and their uncompressed contents are concatenated.
++
++    Trailing zero bytes after the last member are treated as padding and
++    ignored.  Empty input decodes to ``b""``.
++
++    Raises:
++        ValueError: if a member is truncated, its header, compressed data,
++            CRC32, or input-size check is corrupt, or if nonzero garbage
++            follows a member (including a would-be member that is itself
++            corrupt or truncated).
++    """
++    if isinstance(chunks, (bytes, bytearray, memoryview)):
++        data = bytes(chunks)
++    else:
++        data = b"".join(chunks)
++
++    outputs = []
++    remaining = data
++    while remaining:
++        # Zero padding is only meaningful after a complete member (or in
++        # place of any member at all).  Once a non-zero byte remains, it
++        # must start another well-formed member.
++        if not any(remaining):
++            break
++
++        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
++        try:
++            decoded = decoder.decompress(remaining)
++            if not decoder.eof:
++                raise ValueError("truncated gzip member")
++            # After end-of-member, flush() contributes no further output
++            # for a gzip stream, but call it so no buffered tail is lost.
++            decoded += decoder.flush()
++        except zlib.error as exc:
++            raise ValueError(f"corrupt gzip member: {exc}") from exc
++
++        outputs.append(decoded)
++        remaining = decoder.unused_data
++
++    return b"".join(outputs)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..de6f6e7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,231 @@
++import binascii
++import gzip
++import random
++import struct
++import unittest
++import zlib
++
++from solution import decode_gzip
++
++
++def make_member(payload, *, filename=None, comment=None, extra=None,
++                header_crc=False, mtime=0):
++    """Build a gzip member with optional header features.
++
++    This exercises header parsing (FEXTRA/FNAME/FCOMMENT/FHCRC) without
++    depending on how ``gzip.compress`` happens to lay out its header.
++    """
++    flags = 0
++    if header_crc:
++        flags |= 0x02
++    if extra is not None:
++        flags |= 0x04
++    if filename is not None:
++        flags |= 0x08
++    if comment is not None:
++        flags |= 0x10
++
++    header = bytes([0x1F, 0x8B, 8, flags])
++    header += struct.pack("<I", mtime)
++    header += bytes([255, 255])  # XFL, OS
++    if extra is not None:
++        header += struct.pack("<H", len(extra)) + extra
++    if filename is not None:
++        header += filename.encode() + b"\x00"
++    if comment is not None:
++        header += comment.encode() + b"\x00"
++    if header_crc:
++        header += struct.pack("<H", binascii.crc32(header) & 0xFFFF)
++
++    compressor = zlib.compressobj(6, zlib.DEFLATED, -zlib.MAX_WBITS)
++    body = compressor.compress(payload) + compressor.flush()
++    trailer = struct.pack("<I", binascii.crc32(payload) & 0xFFFFFFFF)
++    trailer += struct.pack("<I", len(payload) & 0xFFFFFFFF)
++    return header + body + trailer
++
++
++class DecodeGzipTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(decode_gzip([]), b"")
++        self.assertEqual(decode_gzip([b"", b"", b""]), b"")
++        self.assertEqual(decode_gzip(iter(())), b"")
++
++    def test_single_member(self):
++        member = gzip.compress(b"hello ")
++        self.assertEqual(decode_gzip([member]), b"hello ")
++        self.assertEqual(decode_gzip([gzip.compress(b"")]), b"")
++
++    def test_concatenated_members_in_one_chunk(self):
++        data = gzip.compress(b"hello ") + gzip.compress(b"world")
++        self.assertEqual(decode_gzip([data]), b"hello world")
++
++    def test_concatenated_members_split_at_every_boundary(self):
++        data = gzip.compress(b"hello ") + gzip.compress(b"world")
++        for split in range(len(data) + 1):
++            with self.subTest(split=split):
++                self.assertEqual(
++                    decode_gzip([data[:split], data[split:]]),
++                    b"hello world",
++                )
++
++    def test_single_byte_chunks(self):
++        data = gzip.compress(b"hello ") + gzip.compress(b"world")
++        self.assertEqual(
++            decode_gzip([data[i:i + 1] for i in range(len(data))]),
++            b"hello world",
++        )
++
++    def test_chunks_as_generator(self):
++        data = gzip.compress(b"hello ") + gzip.compress(b"world")
++        self.assertEqual(decode_gzip(iter([data[:4], data[4:]])), b"hello world")
++
++    def test_chunks_split_inside_header_payload_and_footer(self):
++        # First bytes are the header, last eight bytes are CRC32+ISIZE.
++        member = gzip.compress(b"hello world, gzip footer split")
++        self.assertEqual(decode_gzip([member[:10], member[10:]]),
++                         b"hello world, gzip footer split")
++        self.assertEqual(decode_gzip([member[:-8], member[-8:]]),
++                         b"hello world, gzip footer split")
++        self.assertEqual(decode_gzip([member[:-1], member[-1:]]),
++                         b"hello world, gzip footer split")
++
++    def test_empty_members_between_data(self):
++        data = (gzip.compress(b"a") + gzip.compress(b"")
++                + gzip.compress(b"b") + gzip.compress(b""))
++        self.assertEqual(decode_gzip([data]), b"ab")
++
++    def test_leading_and_trailing_empty_members(self):
++        data = gzip.compress(b"") + gzip.compress(b"x") + gzip.compress(b"")
++        self.assertEqual(decode_gzip([data]), b"x")
++
++    def test_only_empty_members(self):
++        data = gzip.compress(b"") + gzip.compress(b"") + gzip.compress(b"")
++        self.assertEqual(decode_gzip([data]), b"")
++
++    def test_many_members_and_binary_payload(self):
++        rng = random.Random(42)
++        payloads = [bytes(rng.randrange(256) for _ in range(300)),
++                    b"", b"\x00\xff" * 50, b"tail"]
++        data = b"".join(gzip.compress(p) for p in payloads)
++        self.assertEqual(decode_gzip([data[:7], data[7:]]), b"".join(payloads))
++
++    def test_header_features(self):
++        for member, expected in [
++            (make_member(b"named", filename="file.txt"), b"named"),
++            (make_member(b"commented", comment="a note"), b"commented"),
++            (make_member(b"extra", extra=b"ABCD"), b"extra"),
++            (make_member(b"checked", header_crc=True), b"checked"),
++            (make_member(b"all", filename="f", comment="c", extra=b"XY",
++                         header_crc=True), b"all"),
++        ]:
++            with self.subTest(expected=expected):
++                self.assertEqual(decode_gzip([member]), expected)
++
++    def test_header_features_concatenated_and_split(self):
++        data = make_member(b"one", header_crc=True) + make_member(b"two", filename="f")
++        for split in range(len(data) + 1):
++            with self.subTest(split=split):
++                self.assertEqual(decode_gzip([data[:split], data[split:]]), b"onetwo")
++
++    def test_zero_padding_after_member(self):
++        member = gzip.compress(b"data")
++        self.assertEqual(decode_gzip([member + b"\x00" * 16]), b"data")
++        self.assertEqual(decode_gzip([member, b"\x00\x00", b"\x00"]), b"data")
++
++    def test_zero_padding_after_concatenated_members(self):
++        data = gzip.compress(b"a") + gzip.compress(b"") + gzip.compress(b"b")
++        self.assertEqual(decode_gzip([data + b"\x00" * 3]), b"ab")
++
++    def test_zero_padding_only(self):
++        self.assertEqual(decode_gzip([b"\x00" * 10]), b"")
++        self.assertEqual(decode_gzip([b"\x00", b"\x00\x00"]), b"")
++
++    def test_zero_padding_after_empty_member(self):
++        self.assertEqual(decode_gzip([gzip.compress(b"") + b"\x00" * 5]), b"")
++
++    def test_corrupt_crc_rejected(self):
++        bad = bytearray(gzip.compress(b"hello"))
++        bad[-8] ^= 0xFF  # first byte of CRC32 trailer
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad)])
++
++    def test_corrupt_isize_rejected(self):
++        bad = bytearray(gzip.compress(b"hello"))
++        bad[-1] ^= 0xFF  # last byte of ISIZE trailer
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad)])
++
++    def test_corrupt_header_crc_rejected(self):
++        member = bytearray(make_member(b"checked", header_crc=True))
++        member[10] ^= 0x01
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(member)])
++
++    def test_bad_magic_rejected(self):
++        bad = bytearray(gzip.compress(b"hello"))
++        bad[0] = 0x00
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad)])
++
++    def test_bad_compression_method_rejected(self):
++        bad = bytearray(gzip.compress(b"hello"))
++        bad[2] = 7
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad)])
++
++    def test_reserved_flag_rejected(self):
++        bad = bytearray(gzip.compress(b"hello"))
++        bad[3] |= 0x40
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad)])
++
++    def test_truncated_at_every_cut_rejected(self):
++        member = gzip.compress(b"hello world")
++        for cut in range(1, len(member)):
++            with self.subTest(cut=cut):
++                with self.assertRaises(ValueError):
++                    decode_gzip([member[:cut]])
++
++    def test_truncated_second_member_rejected(self):
++        data = gzip.compress(b"first") + gzip.compress(b"second")[:-4]
++        with self.assertRaises(ValueError):
++            decode_gzip([data])
++
++    def test_truncated_header_only_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([gzip.compress(b"x")[:5]])
++
++    def test_nonzero_trailing_garbage_rejected(self):
++        member = gzip.compress(b"hello")
++        for garbage in [b"X", b"\x00\x01", b"\xff", b"garbage",
++                        b"\x1f\x8b", b"\x1f\x8b\x08\x00"]:
++            with self.subTest(garbage=garbage):
++                with self.assertRaises(ValueError):
++                    decode_gzip([member + garbage])
++
++    def test_garbage_between_members_rejected(self):
++        data = gzip.compress(b"a") + b"!" + gzip.compress(b"b")
++        with self.assertRaises(ValueError):
++            decode_gzip([data])
++
++    def test_garbage_before_first_member_rejected(self):
++        with self.assertRaises(ValueError):
++            decode_gzip([b"junk" + gzip.compress(b"a")])
++
++    def test_corrupt_payload_rejected(self):
++        # Corrupting a compressed byte must not be silently accepted:
++        # zlib reports the error, or the trailer CRC32 catches it.
++        member = bytearray(gzip.compress(b"hello world, hello world"))
++        member[12] ^= 0xFF
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(member)])
++
++    def test_valid_member_after_corrupt_member_rejected(self):
++        bad = bytearray(gzip.compress(b"bad"))
++        bad[-8] ^= 0xFF
++        with self.assertRaises(ValueError):
++            decode_gzip([bytes(bad) + gzip.compress(b"good")])
++
++
++if __name__ == "__main__":
++    unittest.main()

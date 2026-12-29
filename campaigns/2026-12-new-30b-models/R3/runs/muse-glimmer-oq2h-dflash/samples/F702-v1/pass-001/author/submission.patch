@@ -1,0 +1,198 @@
+diff --git a/solution.py b/solution.py
+index 8687490..eb3851a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,30 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Drain a nonblocking Linux eventfd and return the sum read.
++
++    ``fd`` must be a nonblocking eventfd. Its flags are left unchanged
++    and the descriptor is left open.
++
++    In ordinary mode each read returns the entire 64-bit counter value
++    and resets it to zero, so the first read yields the accumulated
++    total and a subsequent read raises ``BlockingIOError`` (EAGAIN).
++    In ``EFD_SEMAPHORE`` mode each read decrements the counter by one
++    and returns 1, so reads must be repeated until EAGAIN to consume
++    the whole counter. Summing every value returned by successive
++    reads therefore gives the correct total in both modes.
++
++    An empty counter returns 0. Any read error other than EAGAIN
++    (including EINTR retries, which are resumed) propagates.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            # EAGAIN: the counter has been fully drained.
++            return total
++        except InterruptedError:
++            # EINTR: the read did not consume anything; retry it.
++            continue
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..128dabb
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,153 @@
++import errno
++import fcntl
++import os
++import unittest
++from unittest import mock
++
++from solution import drain_counter
++
++
++@unittest.skipUnless(hasattr(os, "eventfd"), "os.eventfd is unavailable")
++class DrainCounterTests(unittest.TestCase):
++    def make_fd(self, initial=0, semaphore=False):
++        flags = os.O_NONBLOCK | os.O_CLOEXEC
++        if semaphore:
++            flags |= os.EFD_SEMAPHORE
++        fd = os.eventfd(initial, flags)
++        self.addCleanup(os.close, fd)
++        return fd
++
++    def flags_of(self, fd):
++        return fcntl.fcntl(fd, fcntl.F_GETFL)
++
++    # Ordinary mode: a read returns the whole counter value.
++
++    def test_ordinary_empty_returns_zero(self):
++        fd = self.make_fd(0)
++        self.assertEqual(drain_counter(fd), 0)
++        # Still empty afterwards.
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_returns_counter_value_not_one(self):
++        fd = self.make_fd(0)
++        os.eventfd_write(fd, 41)
++        self.assertEqual(drain_counter(fd), 41)
++
++    def test_ordinary_initial_value(self):
++        fd = self.make_fd(12345)
++        self.assertEqual(drain_counter(fd), 12345)
++
++    def test_ordinary_accumulated_writes(self):
++        fd = self.make_fd(0)
++        os.eventfd_write(fd, 5)
++        os.eventfd_write(fd, 7)
++        self.assertEqual(drain_counter(fd), 12)
++
++    def test_ordinary_large_values(self):
++        # Values are unsigned 64-bit counters, not byte counts.
++        for value in (256, 0x0102030405060708, 2**63 - 1):
++            with self.subTest(value=value):
++                fd = self.make_fd(0)
++                os.eventfd_write(fd, value)
++                self.assertEqual(drain_counter(fd), value)
++                self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_drains_counter(self):
++        fd = self.make_fd(0)
++        os.eventfd_write(fd, 99)
++        self.assertEqual(drain_counter(fd), 99)
++        self.assertEqual(drain_counter(fd), 0)
++
++    # EFD_SEMAPHORE mode: each read decrements by one and returns 1.
++
++    def test_semaphore_empty_returns_zero(self):
++        fd = self.make_fd(0, semaphore=True)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_drains_by_repeated_reads(self):
++        fd = self.make_fd(3, semaphore=True)
++        self.assertEqual(drain_counter(fd), 3)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_writes_add_to_counter(self):
++        fd = self.make_fd(2, semaphore=True)
++        os.eventfd_write(fd, 2)
++        self.assertEqual(drain_counter(fd), 4)
++
++    def test_semaphore_larger_count(self):
++        fd = self.make_fd(0, semaphore=True)
++        os.eventfd_write(fd, 25)
++        self.assertEqual(drain_counter(fd), 25)
++        self.assertEqual(drain_counter(fd), 0)
++
++    # Descriptor handling.
++
++    def test_fd_left_open_and_usable(self):
++        for semaphore in (False, True):
++            with self.subTest(semaphore=semaphore):
++                fd = self.make_fd(7, semaphore=semaphore)
++                self.assertEqual(drain_counter(fd), 7)
++                # Still open: further writes and reads work.
++                os.eventfd_write(fd, 1)
++                self.assertEqual(drain_counter(fd), 1)
++
++    def test_flags_unchanged(self):
++        for semaphore in (False, True):
++            with self.subTest(semaphore=semaphore):
++                fd = self.make_fd(5, semaphore=semaphore)
++                before = self.flags_of(fd)
++                self.assertEqual(drain_counter(fd), 5)
++                self.assertEqual(self.flags_of(fd), before)
++                self.assertTrue(before & os.O_NONBLOCK)
++
++    # Error handling.
++
++    def test_closed_fd_error_propagates(self):
++        fd = os.eventfd(1, os.O_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(fd)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++    def test_invalid_fd_error_propagates(self):
++        with self.assertRaises(OSError) as ctx:
++            drain_counter(999999)
++        self.assertEqual(ctx.exception.errno, errno.EBADF)
++
++    def test_unexpected_read_error_propagates(self):
++        with mock.patch(
++            "os.eventfd_read",
++            side_effect=OSError(errno.EINVAL, "Invalid argument"),
++        ):
++            with self.assertRaises(OSError) as ctx:
++                drain_counter(0)
++            self.assertEqual(ctx.exception.errno, errno.EINVAL)
++
++    def test_sums_values_until_eagain(self):
++        # A generic read sequence returning several values before EAGAIN
++        # must be summed, not just the first value counted as one.
++        with mock.patch(
++            "os.eventfd_read",
++            side_effect=[
++                10,
++                20,
++                BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
++            ],
++        ) as read:
++            self.assertEqual(drain_counter(0), 30)
++            self.assertEqual(read.call_count, 3)
++
++    def test_interrupted_read_is_retried(self):
++        with mock.patch(
++            "os.eventfd_read",
++            side_effect=[
++                InterruptedError(errno.EINTR, "Interrupted system call"),
++                42,
++                BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
++            ],
++        ):
++            self.assertEqual(drain_counter(0), 42)
++
++
++if __name__ == "__main__":
++    unittest.main()

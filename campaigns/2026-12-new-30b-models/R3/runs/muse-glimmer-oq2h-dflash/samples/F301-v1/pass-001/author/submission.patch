@@ -1,0 +1,180 @@
+diff --git a/solution.py b/solution.py
+index 6019100..a05e006 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,34 @@
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++
++def run_child(interpreter, script, environment):
++    """Run *script* with *interpreter* and return its stdout as text.
++
++    The supplied *environment* is copied before use so the caller's
++    mapping is never mutated, and the ``PYTHONHOME`` and ``PYTHONPATH``
++    entries are removed from the copy.  Those variables would otherwise
++    redirect the child interpreter to a different bundled interpreter's
++    standard library / import path.  Every other entry is preserved.
++
++    The interpreter and script are passed as a list (never through a
++    shell), so paths containing spaces are handled correctly.  A
++    non-zero exit raises :class:`subprocess.CalledProcessError` and a
++    run exceeding 10 seconds raises :class:`subprocess.TimeoutExpired`.
++    """
++    if environment is None:
++        child_env = dict(os.environ)
++    else:
++        child_env = dict(environment)
++
++    child_env.pop("PYTHONHOME", None)
++    child_env.pop("PYTHONPATH", None)
++
++    return subprocess.run(
++        [interpreter, script],
++        env=child_env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0eafff5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,133 @@
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++from solution import run_child
++
++
++def write_script(directory, name, source):
++    path = os.path.join(directory, name)
++    with open(path, "w", encoding="utf-8") as handle:
++        handle.write(source)
++    return path
++
++
++class RunChildTests(unittest.TestCase):
++    def test_returns_stdout_as_text(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "hello.py", "print('hello world')\n")
++            self.assertEqual(
++                run_child(sys.executable, script, dict(os.environ)), "hello world\n"
++            )
++
++    def test_raises_on_failure(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "fail.py", "import sys; sys.exit(3)\n")
++            with self.assertRaises(subprocess.CalledProcessError) as ctx:
++                run_child(sys.executable, script, dict(os.environ))
++            self.assertEqual(ctx.exception.returncode, 3)
++
++    def test_strips_pythonhome_and_pythonpath_but_preserves_others(self):
++        source = (
++            "import os\n"
++            "print(os.environ.get('PYTHONHOME', 'MISSING'))\n"
++            "print(os.environ.get('PYTHONPATH', 'MISSING'))\n"
++            "print(os.environ.get('KEEP_ME', 'MISSING'))\n"
++        )
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "env.py", source)
++            env = {
++                "PYTHONHOME": "/nonexistent/pythonhome",
++                "PYTHONPATH": "/nonexistent/pythonpath",
++                "KEEP_ME": "preserved",
++                "PATH": os.environ.get("PATH", ""),
++            }
++            result = run_child(sys.executable, script, env)
++            self.assertEqual(result, "MISSING\nMISSING\npreserved\n")
++
++    def test_bogus_pythonhome_does_not_break_stdlib(self):
++        # With PYTHONHOME inherited, the child would look for its stdlib
++        # under the bogus prefix and fail; stripping it lets the child
++        # use the interpreter's own stdlib.
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "stdlib.py", "import json; print('ok')\n")
++            env = dict(os.environ)
++            env["PYTHONHOME"] = "/nonexistent/pythonhome"
++            self.assertEqual(run_child(sys.executable, script, env), "ok\n")
++
++    def test_pythonpath_shadowing_stdlib_is_ignored(self):
++        # A PYTHONPATH entry pointing at a directory containing a fake
++        # stdlib module must not shadow the real one in the child.
++        with tempfile.TemporaryDirectory() as tmp:
++            shadow_dir = os.path.join(tmp, "shadow")
++            os.mkdir(shadow_dir)
++            with open(os.path.join(shadow_dir, "json.py"), "w") as handle:
++                handle.write("raise RuntimeError('shadowed json')\n")
++            script = write_script(
++                tmp, "import_json.py", "import json; print(json.__file__)\n"
++            )
++            env = dict(os.environ)
++            env["PYTHONPATH"] = shadow_dir
++            result = run_child(sys.executable, script, env)
++            self.assertNotIn("shadow", result)
++            self.assertTrue(result.endswith("json/__init__.py\n") or "json" in result)
++
++    def test_does_not_mutate_supplied_environment(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            script = write_script(tmp, "noop.py", "print('ok')\n")
++            env = {
++                "PYTHONHOME": "/nonexistent/pythonhome",
++                "PYTHONPATH": "/nonexistent/pythonpath",
++                "KEEP_ME": "preserved",
++            }
++            snapshot = dict(env)
++            run_child(sys.executable, script, env)
++            self.assertEqual(env, snapshot)
++            self.assertEqual(env["PYTHONHOME"], "/nonexistent/pythonhome")
++            self.assertEqual(env["PYTHONPATH"], "/nonexistent/pythonpath")
++
++    def test_script_path_with_spaces(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            spaced_dir = os.path.join(tmp, "dir with spaces")
++            os.mkdir(spaced_dir)
++            script = write_script(spaced_dir, "my script.py", "print('spaced')\n")
++            self.assertEqual(
++                run_child(sys.executable, script, dict(os.environ)), "spaced\n"
++            )
++
++    def test_environment_passed_to_subprocess_is_filtered_copy(self):
++        fake_result = mock.Mock(stdout="mocked\n")
++        with mock.patch("subprocess.run", return_value=fake_result) as patched:
++            env = {"PYTHONHOME": "/bogus", "PYTHONPATH": "/bogus", "KEEP_ME": "yes"}
++            self.assertEqual(run_child("/abs/python", "/abs/script.py", env), "mocked\n")
++            self.assertEqual(env, {"PYTHONHOME": "/bogus", "PYTHONPATH": "/bogus", "KEEP_ME": "yes"})
++
++        _, kwargs = patched.call_args
++        self.assertEqual(patched.call_args.args, (["/abs/python", "/abs/script.py"],))
++        self.assertEqual(kwargs["env"], {"KEEP_ME": "yes"})
++        self.assertIsNot(kwargs["env"], env)
++        self.assertTrue(kwargs["check"])
++        self.assertTrue(kwargs["capture_output"])
++        self.assertTrue(kwargs["text"])
++        self.assertEqual(kwargs["timeout"], 10)
++
++    def test_timeout_is_bounded(self):
++        # Verified via the subprocess call above for the exact value;
++        # here confirm a real over-running child is killed, using a
++        # patched timeout is not possible through the public API, so
++        # rely on the mocked assertion in
++        # test_environment_passed_to_subprocess_is_filtered_copy.
++        # This test guards that the module imports subprocess timeout
++        # handling (TimeoutExpired propagates, not swallowed).
++        with mock.patch(
++            "subprocess.run", side_effect=subprocess.TimeoutExpired("cmd", 10)
++        ):
++            with self.assertRaises(subprocess.TimeoutExpired):
++                run_child(sys.executable, "script.py", {})
++
++
++if __name__ == "__main__":
++    unittest.main()

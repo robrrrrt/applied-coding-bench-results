@@ -1,0 +1,264 @@
+diff --git a/solution.py b/solution.py
+index 65f03cb..a2a04af 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,88 @@
++"""Parse ``git status --porcelain=v1 -z`` output.
++
++With ``-z``, each field is terminated by a NUL byte (``\\0``) instead of a
++newline, filenames are not quoted, and rename/copy records consist of two
++fields: first the destination (new) path, then the original (old) path.
++
++Each returned record is a dictionary with keys:
++
++* ``status`` -- the two status characters (``XY``), preserved verbatim
++* ``path`` -- the destination path, decoded as UTF-8 with ``surrogateescape``
++* ``original`` -- the original path for rename/copy records, else ``None``
++"""
++
++__all__ = ["parse_status"]
++
++
+ def parse_status(data):
+-    rows=[]
+-    for line in data.decode('utf-8',errors='surrogateescape').splitlines():
+-        if line:
+-            path=line[3:].strip('\0');old=None
+-            if ' -> ' in path:old,path=path.split(' -> ',1)
+-            rows.append({'status':line[:2],'path':path,'original':old})
++    """Parse ``git status --porcelain=v1 -z`` output.
++
++    Args:
++        data: The raw output as ``bytes``.
++
++    Returns:
++        A list of ``{"status", "path", "original"}`` dictionaries, in the
++        order the records appear. Empty input yields ``[]``.
++
++    Raises:
++        TypeError: If ``data`` is not bytes-like.
++        ValueError: If the input contains an incomplete or malformed field,
++            e.g. a field without a terminating NUL byte, a field too short
++            to hold ``XY<space>path``, a missing separator, an empty path,
++            or a rename/copy record without its original-path field.
++    """
++    if isinstance(data, (bytearray, memoryview)):
++        data = bytes(data)
++    if not isinstance(data, bytes):
++        raise TypeError(
++            f"parse_status() requires bytes, got {type(data).__name__}"
++        )
++
++    if not data:
++        return []
++
++    # Every field must be NUL-terminated; a trailing field without one is
++    # incomplete. Splitting on NUL leaves an empty final segment for the
++    # terminator of the last field -- anything else there means the last
++    # field was not terminated.
++    fields = data.split(b"\x00")
++    if fields[-1] != b"":
++        raise ValueError("incomplete field: missing NUL terminator")
++    fields.pop()  # Drop the empty segment after the final terminator.
++
++    rows = []
++    index = 0
++    while index < len(fields):
++        field = fields[index]
++        if len(field) < 3:
++            raise ValueError(f"incomplete field: {field!r} is too short")
++        if field[2:3] != b" ":
++            raise ValueError(f"malformed field, expected 'XY<space>path': {field!r}")
++
++        status = field[:2].decode("utf-8", errors="surrogateescape")
++        path_bytes = field[3:]
++        if not path_bytes:
++            raise ValueError(f"incomplete field: empty path in {field!r}")
++        path = path_bytes.decode("utf-8", errors="surrogateescape")
++
++        if "R" in status or "C" in status:
++            # Rename/copy: the next NUL-terminated field is the original
++            # path. It is a separate field, never part of ``path``.
++            if index + 1 >= len(fields):
++                raise ValueError(
++                    f"incomplete rename/copy record: missing original path for {field!r}"
++                )
++            original_bytes = fields[index + 1]
++            if not original_bytes:
++                raise ValueError(
++                    f"incomplete rename/copy record: empty original path for {field!r}"
++                )
++            original = original_bytes.decode("utf-8", errors="surrogateescape")
++            index += 2
++        else:
++            original = None
++            index += 1
++
++        rows.append({"status": status, "path": path, "original": original})
++
+     return rows
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..61df0a1
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,159 @@
++import unittest
++
++from solution import parse_status
++
++
++class ParseStatusTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(parse_status(b""), [])
++
++    def test_simple_records_preserve_two_status_characters(self):
++        data = b"M  modified.txt\x00A  added.txt\x00?? untracked.txt\x00D  deleted.txt\x00"
++        self.assertEqual(
++            parse_status(data),
++            [
++                {"status": "M ", "path": "modified.txt", "original": None},
++                {"status": "A ", "path": "added.txt", "original": None},
++                {"status": "??", "path": "untracked.txt", "original": None},
++                {"status": "D ", "path": "deleted.txt", "original": None},
++            ],
++        )
++
++    def test_worktree_status_character_is_preserved(self):
++        self.assertEqual(
++            parse_status(b" M file.txt\x00"),
++            [{"status": " M", "path": "file.txt", "original": None}],
++        )
++
++    def test_paths_with_spaces(self):
++        self.assertEqual(
++            parse_status(b"M  dir with spaces/file name.txt\x00"),
++            [
++                {
++                    "status": "M ",
++                    "path": "dir with spaces/file name.txt",
++                    "original": None,
++                }
++            ],
++        )
++
++    def test_path_with_newline_is_literal_not_a_record_separator(self):
++        self.assertEqual(
++            parse_status(b"M  first\nsecond.txt\x00M  other.txt\x00"),
++            [
++                {"status": "M ", "path": "first\nsecond.txt", "original": None},
++                {"status": "M ", "path": "other.txt", "original": None},
++            ],
++        )
++
++    def test_arrow_text_in_path_is_literal_not_a_rename(self):
++        self.assertEqual(
++            parse_status(b"M  a -> b.txt\x00"),
++            [{"status": "M ", "path": "a -> b.txt", "original": None}],
++        )
++
++    def test_rename_destination_first_original_second(self):
++        self.assertEqual(
++            parse_status(b"R  new.txt\x00old.txt\x00"),
++            [{"status": "R ", "path": "new.txt", "original": "old.txt"}],
++        )
++
++    def test_copy_destination_first_original_second(self):
++        self.assertEqual(
++            parse_status(b"C  copy.txt\x00source.txt\x00"),
++            [{"status": "C ", "path": "copy.txt", "original": "source.txt"}],
++        )
++
++    def test_rename_paths_may_contain_arrow_spaces_and_newlines(self):
++        self.assertEqual(
++            parse_status(b"R  new dir/a -> b\nfinal.txt\x00old dir/a -> b.txt\x00"),
++            [
++                {
++                    "status": "R ",
++                    "path": "new dir/a -> b\nfinal.txt",
++                    "original": "old dir/a -> b.txt",
++                }
++            ],
++        )
++
++    def test_rename_followed_by_regular_record(self):
++        data = b"R  new.txt\x00old.txt\x00M  after.txt\x00"
++        self.assertEqual(
++            parse_status(data),
++            [
++                {"status": "R ", "path": "new.txt", "original": "old.txt"},
++                {"status": "M ", "path": "after.txt", "original": None},
++            ],
++        )
++
++    def test_non_utf8_bytes_use_surrogateescape(self):
++        self.assertEqual(
++            parse_status(b"M  bad\xffname.txt\x00"),
++            [{"status": "M ", "path": "bad\udcffname.txt", "original": None}],
++        )
++
++    def test_non_utf8_bytes_in_rename_original(self):
++        self.assertEqual(
++            parse_status(b"R  new.txt\x00old\xffname.txt\x00"),
++            [
++                {
++                    "status": "R ",
++                    "path": "new.txt",
++                    "original": "old\udcffname.txt",
++                }
++            ],
++        )
++
++    def test_bytearray_input_is_accepted(self):
++        self.assertEqual(
++            parse_status(bytearray(b"M  file.txt\x00")),
++            [{"status": "M ", "path": "file.txt", "original": None}],
++        )
++
++    def test_missing_final_nul_terminator_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"M  file.txt")
++
++    def test_missing_terminator_on_second_record_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"M  first.txt\x00M  second.txt")
++
++    def test_rename_without_original_field_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"R  new.txt\x00")
++
++    def test_rename_without_any_terminator_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"R  new.txt")
++
++    def test_field_too_short_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"M\x00")
++
++    def test_empty_field_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"\x00")
++
++    def test_double_nul_produces_empty_field_and_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"M  file.txt\x00\x00")
++
++    def test_empty_path_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"M  \x00")
++
++    def test_missing_space_separator_is_malformed(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"MMfile.txt\x00")
++
++    def test_rename_with_empty_original_is_incomplete(self):
++        with self.assertRaises(ValueError):
++            parse_status(b"R  new.txt\x00\x00")
++
++    def test_str_input_is_rejected(self):
++        with self.assertRaises(TypeError):
++            parse_status("M  file.txt\x00")
++
++
++if __name__ == "__main__":
++    unittest.main()

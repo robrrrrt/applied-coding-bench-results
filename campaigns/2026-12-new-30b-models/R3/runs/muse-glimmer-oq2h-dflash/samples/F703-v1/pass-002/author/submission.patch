@@ -1,0 +1,215 @@
+diff --git a/solution.py b/solution.py
+index f5d8689..9911981 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,30 @@
++import errno
+ import os
+-def consume_expirations(fd,read=os.read):
++import struct
++
++
++def consume_expirations(fd, read=os.read):
++    """Read one timerfd notification and return the expiration count.
++
++    A timerfd read returns a single native-endian unsigned 64-bit
++    counter.  A nonblocking read with no pending expiration raises
++    EAGAIN, which is reported here as zero expirations.  An empty
++    read is likewise zero.  A nonempty record that is not exactly
++    eight bytes is malformed; other errors propagate unchanged.
++    """
+     try:
+-        data=read(fd,8)
+-        return 1 if data else 0
+-    except BlockingIOError:return 0
++        data = read(fd, 8)
++    except BlockingIOError:
++        return 0
++    except OSError as exc:
++        if exc.errno == errno.EAGAIN:
++            return 0
++        raise
++
++    if not data:
++        return 0
++    if len(data) != 8:
++        raise ValueError(
++            f"timerfd record must be exactly 8 bytes, got {len(data)}"
++        )
++    return struct.unpack("=Q", data)[0]
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0bb9d66
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,170 @@
++import ctypes
++import errno
++import os
++import struct
++import sys
++import time
++import unittest
++
++from solution import consume_expirations
++
++
++def packed(value):
++    """Encode *value* as a native-endian unsigned 64-bit counter."""
++    return struct.pack("=Q", value)
++
++
++class FakeRead:
++    """Callable stand-in for os.read that records its arguments."""
++
++    def __init__(self, result=None, error=None):
++        self.result = result
++        self.error = error
++        self.calls = []
++
++    def __call__(self, fd, count):
++        self.calls.append((fd, count))
++        if self.error is not None:
++            raise self.error
++        return self.result
++
++
++class ConsumeExpirationsTests(unittest.TestCase):
++    def test_single_expiration(self):
++        fake = FakeRead(packed(1))
++        self.assertEqual(consume_expirations(42, read=fake), 1)
++        self.assertEqual(fake.calls, [(42, 8)])
++
++    def test_coalesced_expirations_return_full_counter(self):
++        for value in (0, 2, 3, 42, 2**32, 2**64 - 1):
++            with self.subTest(value=value):
++                self.assertEqual(
++                    consume_expirations(7, read=FakeRead(packed(value))),
++                    value,
++                )
++
++    def test_counter_is_native_endian(self):
++        # Little- and big-endian encodings differ for asymmetric values;
++        # only the native one may be interpreted as that value.
++        value = 0x0102030405060708
++        self.assertEqual(
++            consume_expirations(3, read=FakeRead(packed(value))), value
++        )
++
++    def test_empty_record_means_zero(self):
++        self.assertEqual(consume_expirations(9, read=FakeRead(b"")), 0)
++
++    def test_nonblocking_eagain_means_zero(self):
++        for error in (
++            BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
++            OSError(errno.EAGAIN, "Resource temporarily unavailable"),
++        ):
++            with self.subTest(error=error):
++                self.assertEqual(
++                    consume_expirations(11, read=FakeRead(error=error)), 0
++                )
++
++    def test_short_nonempty_record_rejected(self):
++        for length in (1, 2, 7):
++            with self.subTest(length=length):
++                with self.assertRaises(ValueError):
++                    consume_expirations(
++                        13, read=FakeRead(b"\x01" * length)
++                    )
++
++    def test_long_record_rejected(self):
++        for length in (9, 16):
++            with self.subTest(length=length):
++                with self.assertRaises(ValueError):
++                    consume_expirations(
++                        13, read=FakeRead(b"\x01" * length)
++                    )
++
++    def test_other_errors_propagate(self):
++        for error in (
++            OSError(errno.EIO, "Input/output error"),
++            PermissionError(errno.EACCES, "Permission denied"),
++            OSError(errno.EBADF, "Bad file descriptor"),
++        ):
++            with self.subTest(error=error):
++                with self.assertRaises(type(error)):
++                    consume_expirations(17, read=FakeRead(error=error))
++
++    def test_non_eagain_os_error_propagates_unchanged(self):
++        error = OSError(errno.EINTR, "Interrupted system call")
++        with self.assertRaises(OSError) as caught:
++            consume_expirations(19, read=FakeRead(error=error))
++        self.assertIs(caught.exception, error)
++
++
++# --- Real timerfd (Linux only, via ctypes) ---------------------------------
++
++CLOCK_MONOTONIC = 1
++TFD_CLOEXEC = 0o2000000
++TFD_NONBLOCK = 0o4000
++
++
++class _Timespec(ctypes.Structure):
++    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
++
++
++class _ITimerspec(ctypes.Structure):
++    _fields_ = [("it_interval", _Timespec), ("it_value", _Timespec)]
++
++
++def _libc():
++    return ctypes.CDLL("libc.so.6", use_errno=True)
++
++
++def _create_timerfd(libc):
++    libc.timerfd_create.restype = ctypes.c_int
++    libc.timerfd_create.argtypes = [ctypes.c_int, ctypes.c_int]
++    fd = libc.timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK)
++    if fd < 0:
++        raise OSError(ctypes.get_errno(), "timerfd_create failed")
++    return fd
++
++
++def _set_periodic(fd, libc, period_ms):
++    libc.timerfd_settime.restype = ctypes.c_int
++    libc.timerfd_settime.argtypes = [
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.POINTER(_ITimerspec),
++        ctypes.POINTER(_ITimerspec),
++    ]
++    interval = _Timespec(period_ms // 1000, (period_ms % 1000) * 1_000_000)
++    spec = _ITimerspec(interval, interval)
++    if libc.timerfd_settime(fd, 0, ctypes.byref(spec), None) != 0:
++        raise OSError(ctypes.get_errno(), "timerfd_settime failed")
++
++
++@unittest.skipUnless(sys.platform.startswith("linux"), "Linux timerfd only")
++class RealTimerfdTests(unittest.TestCase):
++    def test_nonblocking_read_before_first_expiration_is_zero(self):
++        libc = _libc()
++        fd = _create_timerfd(libc)
++        try:
++            _set_periodic(fd, libc, 60_000)  # far in the future
++            self.assertEqual(consume_expirations(fd), 0)
++        finally:
++            os.close(fd)
++
++    def test_periodic_timerfd_reports_elapsed_expirations(self):
++        libc = _libc()
++        fd = _create_timerfd(libc)
++        try:
++            _set_periodic(fd, libc, 20)
++            time.sleep(0.35)
++            count = consume_expirations(fd)
++            # Broad bounds only: scheduling/coalescing make an exact
++            # wall-clock count unreliable, but expirations must have
++            # occurred and the counter cannot be absurdly large.
++            self.assertGreaterEqual(count, 1)
++            self.assertLessEqual(count, 100)
++        finally:
++            os.close(fd)
++
++
++if __name__ == "__main__":
++    unittest.main()
