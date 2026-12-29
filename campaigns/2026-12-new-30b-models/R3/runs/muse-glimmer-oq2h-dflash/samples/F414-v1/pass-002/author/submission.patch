@@ -1,0 +1,271 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..d378f32 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,88 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
++import threading
++
++
++def capture(command, timeout):
++    """Run *command* once, capturing stdout and stderr.
++
++    Returns a dict with ``stdout`` and ``stderr`` as bytes, the child's
++    ``returncode`` and a ``timed_out`` flag.
++
++    Both pipes are drained concurrently from the start, so a child that
++    fills either pipe buffer cannot block (and deadlock) while the other
++    pipe is being read.  On timeout the child is killed and reaped, and
++    any bytes already written to either stream are retained exactly once.
++    A child that finishes normally keeps its (possibly nonzero) exit
++    status.
++    """
++
++    p = subprocess.Popen(
++        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
++    )
++
++    stdout_chunks = []
++    stderr_chunks = []
++
++    def drain(stream, chunks):
++        # Each stream is read by exactly one thread, appending whole
++        # chunks in order, so no byte is read twice or lost.
++        try:
++            while True:
++                data = stream.read(65536)
++                if not data:
++                    break
++                chunks.append(data)
++        except (OSError, ValueError):
++            # The stream was closed underneath us; keep what we have.
++            pass
++
++    threads = [
++        threading.Thread(
++            target=drain, args=(p.stdout, stdout_chunks), daemon=True
++        ),
++        threading.Thread(
++            target=drain, args=(p.stderr, stderr_chunks), daemon=True
++        ),
++    ]
++    for thread in threads:
++        thread.start()
++
+     try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+-    except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++        try:
++            returncode = p.wait(timeout=timeout)
++            timed_out = False
++        except subprocess.TimeoutExpired:
++            p.kill()
++            returncode = p.wait()
++            timed_out = True
++    except BaseException:
++        # Don't leave the child running or a zombie if wait() fails for
++        # any other reason (e.g. a negative timeout).
++        if p.poll() is None:
++            p.kill()
++            p.wait()
++        for thread in threads:
++            thread.join()
++        for stream in (p.stdout, p.stderr):
++            if stream is not None:
++                try:
++                    stream.close()
++                except OSError:
++                    pass
++        raise
++
++    # The child has exited (or been killed and reaped), so both pipes
++    # are at EOF and the drain threads finish promptly, capturing any
++    # bytes still buffered in the pipes.
++    for thread in threads:
++        thread.join()
++    for stream in (p.stdout, p.stderr):
++        if stream is not None:
++            stream.close()
++
++    return {
++        "stdout": b"".join(stdout_chunks),
++        "stderr": b"".join(stderr_chunks),
++        "returncode": returncode,
++        "timed_out": timed_out,
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..66ea012
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,165 @@
++import os
++import signal
++import subprocess
++import sys
++import time
++import unittest
++
++from solution import capture
++
++
++def run(code, timeout=10):
++    """Run a Python snippet in a child process via capture()."""
++    return capture([sys.executable, "-c", code], timeout=timeout)
++
++
++class TestCaptureNormal(unittest.TestCase):
++    def test_success_stdout_and_stderr(self):
++        result = run(
++            "import sys; sys.stdout.write('out\\n'); "
++            "sys.stderr.write('err\\n')"
++        )
++        self.assertEqual(result["stdout"], b"out\n")
++        self.assertEqual(result["stderr"], b"err\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_empty_output(self):
++        result = run("pass")
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_nonzero_exit_preserved(self):
++        result = run(
++            "import sys; sys.stdout.write('before\\n'); "
++            "sys.stderr.write('boom\\n'); sys.exit(3)"
++        )
++        self.assertEqual(result["stdout"], b"before\n")
++        self.assertEqual(result["stderr"], b"boom\n")
++        self.assertEqual(result["returncode"], 3)
++        self.assertFalse(result["timed_out"])
++
++    def test_binary_output_preserved_exactly(self):
++        result = run(
++            "import sys; sys.stdout.buffer.write(bytes(range(256))); "
++            "sys.stderr.buffer.write(b'\\x00\\xff\\xfe')"
++        )
++        self.assertEqual(result["stdout"], bytes(range(256)))
++        self.assertEqual(result["stderr"], b"\x00\xff\xfe")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_timeout_none_waits_for_completion(self):
++        result = run("import time; time.sleep(0.1); print('done')", timeout=None)
++        self.assertEqual(result["stdout"], b"done\n")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++
++class TestCaptureLargeOutput(unittest.TestCase):
++    """Output larger than a pipe buffer must not deadlock."""
++
++    LARGE = 256 * 1024  # well above the typical 64 KiB pipe buffer
++
++    def test_large_stdout(self):
++        result = run(
++            "import sys; sys.stdout.buffer.write(b'x' * %d)" % self.LARGE
++        )
++        self.assertEqual(result["stdout"], b"x" * self.LARGE)
++        self.assertEqual(result["stderr"], b"")
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_stderr(self):
++        result = run(
++            "import sys; sys.stderr.buffer.write(b'y' * %d)" % self.LARGE
++        )
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"y" * self.LARGE)
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++    def test_large_output_on_both_streams_simultaneously(self):
++        # Writing to both streams interleaved would deadlock any
++        # implementation that reads one stream to EOF before the other,
++        # or that waits for exit before reading at all (with a finite
++        # timeout it would instead report a spurious timeout).
++        result = run(
++            "import sys\n"
++            "for _ in range(64):\n"
++            "    sys.stdout.buffer.write(b'o' * 4096)\n"
++            "    sys.stderr.buffer.write(b'e' * 4096)\n"
++            "    sys.stdout.buffer.flush()\n"
++            "    sys.stderr.buffer.flush()\n",
++            timeout=10,
++        )
++        self.assertEqual(result["stdout"], b"o" * self.LARGE)
++        self.assertEqual(result["stderr"], b"e" * self.LARGE)
++        self.assertEqual(result["returncode"], 0)
++        self.assertFalse(result["timed_out"])
++
++
++class TestCaptureTimeout(unittest.TestCase):
++    def test_timeout_kills_and_retains_partial_output(self):
++        start = time.monotonic()
++        result = run(
++            "import sys, time; "
++            "sys.stdout.write('partial-out\\n'); sys.stdout.flush(); "
++            "sys.stderr.write('partial-err\\n'); sys.stderr.flush(); "
++            "time.sleep(30)",
++            timeout=0.3,
++        )
++        elapsed = time.monotonic() - start
++
++        self.assertTrue(result["timed_out"])
++        # Exactly the bytes written before the timeout, once each.
++        self.assertEqual(result["stdout"], b"partial-out\n")
++        self.assertEqual(result["stderr"], b"partial-err\n")
++        # Killed (and reaped): a real exit status, not None.
++        self.assertIsNotNone(result["returncode"])
++        self.assertNotEqual(result["returncode"], 0)
++        if os.name == "posix":
++            self.assertEqual(result["returncode"], -signal.SIGKILL)
++        # The child was killed rather than waited out.
++        self.assertLess(elapsed, 10)
++
++    def test_timeout_retains_large_output_written_before_timeout(self):
++        large = 256 * 1024
++        result = run(
++            "import sys, time; "
++            "sys.stdout.buffer.write(b'x' * %d); sys.stdout.buffer.flush(); "
++            "sys.stderr.buffer.write(b'y' * %d); sys.stderr.buffer.flush(); "
++            "time.sleep(30)" % (large, large),
++            timeout=0.5,
++        )
++        self.assertTrue(result["timed_out"])
++        self.assertEqual(result["stdout"], b"x" * large)
++        self.assertEqual(result["stderr"], b"y" * large)
++        self.assertIsNotNone(result["returncode"])
++
++    def test_timeout_with_no_output(self):
++        result = run("import time; time.sleep(30)", timeout=0.2)
++        self.assertTrue(result["timed_out"])
++        self.assertEqual(result["stdout"], b"")
++        self.assertEqual(result["stderr"], b"")
++        self.assertIsNotNone(result["returncode"])
++
++    def test_child_reaped_after_timeout(self):
++        # A second capture must work cleanly afterwards; a leftover
++        # zombie/running child from the first call would be observable
++        # as a hang or a stray process, and the first call already
++        # returned a reaped exit status.
++        result = run("import time; time.sleep(30)", timeout=0.2)
++        self.assertTrue(result["timed_out"])
++        self.assertIsNotNone(result["returncode"])
++
++        follow_up = run("print('alive')")
++        self.assertEqual(follow_up["stdout"], b"alive\n")
++        self.assertEqual(follow_up["returncode"], 0)
++        self.assertFalse(follow_up["timed_out"])
++
++
++if __name__ == "__main__":
++    unittest.main()

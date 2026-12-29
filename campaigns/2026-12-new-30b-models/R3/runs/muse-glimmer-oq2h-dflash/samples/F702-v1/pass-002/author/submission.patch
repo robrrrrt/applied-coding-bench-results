@@ -1,0 +1,178 @@
+diff --git a/solution.py b/solution.py
+index 8687490..a433023 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,26 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Drain a nonblocking eventfd and return the sum of values read.
++
++    In ordinary mode each read returns the whole counter and resets it
++    to zero, so the loop normally performs one successful read and then
++    sees EAGAIN. In EFD_SEMAPHORE mode each read decrements the counter
++    by one and returns 1, so the loop must keep reading until EAGAIN;
++    the sum of the returned 1 values is the drained counter.
++
++    The descriptor is left open and its flags are not modified. An
++    empty counter returns 0. An interrupted read is retried; any other
++    read error propagates.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            # EAGAIN: the counter is drained.
++            return total
++        except InterruptedError:
++            # EINTR: the read did not consume anything; retry it.
++            continue
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..9b5a57d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,137 @@
++import errno
++import fcntl
++import os
++import unittest
++from unittest.mock import patch
++
++from solution import drain_counter
++
++
++def make_nonblocking_eventfd(initval=0, flags=0):
++    fd = os.eventfd(initval, flags)
++    status_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
++    fcntl.fcntl(fd, fcntl.F_SETFL, status_flags | os.O_NONBLOCK)
++    return fd
++
++
++class DrainCounterTests(unittest.TestCase):
++    def setUp(self):
++        self._fds = []
++
++    def tearDown(self):
++        for fd in self._fds:
++            try:
++                os.close(fd)
++            except OSError:
++                pass
++
++    def eventfd(self, initval=0, flags=0):
++        fd = make_nonblocking_eventfd(initval, flags)
++        self._fds.append(fd)
++        return fd
++
++    def test_ordinary_empty_returns_zero(self):
++        fd = self.eventfd()
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_single_write_returns_value_not_count(self):
++        fd = self.eventfd()
++        os.eventfd_write(fd, 42)
++        self.assertEqual(drain_counter(fd), 42)
++        # A second drain sees the now-empty counter.
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_writes_coalesce_into_one_counter_value(self):
++        fd = self.eventfd()
++        os.eventfd_write(fd, 5)
++        os.eventfd_write(fd, 7)
++        os.eventfd_write(fd, 3)
++        self.assertEqual(drain_counter(fd), 15)
++
++    def test_ordinary_initial_value_is_drained(self):
++        fd = self.eventfd(initval=9)
++        self.assertEqual(drain_counter(fd), 9)
++
++    def test_ordinary_unsigned_64_bit_values_above_signed_max(self):
++        fd = self.eventfd()
++        value = 2**63 + 12345
++        os.eventfd_write(fd, value)
++        self.assertEqual(drain_counter(fd), value)
++
++    def test_ordinary_max_writeable_value(self):
++        fd = self.eventfd()
++        # UINT64_MAX itself is rejected by the kernel as a write value.
++        value = 2**64 - 2
++        os.eventfd_write(fd, value)
++        self.assertEqual(drain_counter(fd), value)
++
++    def test_semaphore_empty_returns_zero(self):
++        fd = self.eventfd(flags=os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_initial_value_is_drained_one_at_a_time(self):
++        fd = self.eventfd(initval=4, flags=os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 4)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_writes_add_to_counter(self):
++        fd = self.eventfd(initval=3, flags=os.EFD_SEMAPHORE)
++        os.eventfd_write(fd, 2)
++        self.assertEqual(drain_counter(fd), 5)
++
++    def test_semaphore_large_counter(self):
++        fd = self.eventfd(initval=1000, flags=os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 1000)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_fd_left_open_and_flags_unchanged(self):
++        fd = self.eventfd()
++        flags_before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertTrue(flags_before & os.O_NONBLOCK)
++        os.eventfd_write(fd, 11)
++        self.assertEqual(drain_counter(fd), 11)
++        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), flags_before)
++        # The descriptor is still usable.
++        os.eventfd_write(fd, 2)
++        self.assertEqual(drain_counter(fd), 2)
++
++    def test_semaphore_fd_left_open_and_flags_unchanged(self):
++        fd = self.eventfd(initval=2, flags=os.EFD_SEMAPHORE)
++        flags_before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertEqual(drain_counter(fd), 2)
++        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), flags_before)
++        os.eventfd_write(fd, 1)
++        self.assertEqual(drain_counter(fd), 1)
++
++    def test_unexpected_error_propagates_for_closed_fd(self):
++        fd = os.eventfd(1, 0)
++        os.close(fd)
++        with self.assertRaises(OSError) as caught:
++            drain_counter(fd)
++        self.assertEqual(caught.exception.errno, errno.EBADF)
++
++    def test_other_os_error_is_not_swallowed(self):
++        with patch.object(
++            os,
++            "eventfd_read",
++            side_effect=OSError(errno.EBADF, "Bad file descriptor"),
++        ):
++            with self.assertRaises(OSError) as caught:
++                drain_counter(0)
++            self.assertEqual(caught.exception.errno, errno.EBADF)
++
++    def test_interrupted_read_is_retried(self):
++        with patch.object(
++            os,
++            "eventfd_read",
++            side_effect=[
++                InterruptedError(errno.EINTR, "Interrupted system call"),
++                6,
++                BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
++            ],
++        ):
++            self.assertEqual(drain_counter(0), 6)
++
++
++if __name__ == "__main__":
++    unittest.main()

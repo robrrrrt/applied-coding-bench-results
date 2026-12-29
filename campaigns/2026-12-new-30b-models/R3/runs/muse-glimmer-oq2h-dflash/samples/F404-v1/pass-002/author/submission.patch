@@ -1,0 +1,231 @@
+diff --git a/solution.c b/solution.c
+index 92685c6..02af1f5 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,54 @@
+ #include <stdint.h>
++
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
++    /* Compute floor(ticks * numer / denom) exactly, without floating point.
++     *
++     * ticks * numer can need up to 96 bits (64 + 32), so it does not fit
++     * in a uint64_t.  Split ticks into two 32-bit halves.  Each partial
++     * product, (32 bits) * (32 bits), fits in a uint64_t.  Reassemble
++     * the product as three 32-bit limbs (base 2^32) and divide by denom
++     * limb by limb from most significant to least.
++     *
++     * At each step the running remainder is < denom, so
++     *     cur = remainder * 2^32 + limb < denom * 2^32
++     * fits in a uint64_t, the quotient digit is < 2^32, and the
++     * accumulated quotient never exceeds the final result, which the
++     * caller guarantees fits in a uint64_t.  No intermediate overflows.
++     *
++     * Precondition (per the API contract): numer and denom are positive,
++     * and the exact result fits in a uint64_t.
++     */
++    uint32_t hi = (uint32_t)(ticks >> 32);
++    uint32_t lo = (uint32_t)ticks;
++
++    uint64_t p_hi = (uint64_t)hi * numer; /* ticks_hi * numer, < 2^64 */
++    uint64_t p_lo = (uint64_t)lo * numer; /* ticks_lo * numer, < 2^64 */
++
++    /* Product limbs in base 2^32, most significant first:
++     *   ticks * numer = p_hi * 2^32 + p_lo
++     *                = limb2 * 2^64 + limb1 * 2^32 + limb0. */
++    uint32_t limb2 = (uint32_t)(p_hi >> 32);
++    uint32_t limb1 = (uint32_t)p_hi;
++    uint32_t limb0_hi = (uint32_t)(p_lo >> 32);
++    uint32_t limb0 = (uint32_t)p_lo;
++
++    /* Carry the overlap between p_hi's low limb and p_lo's high limb. */
++    uint64_t mid = (uint64_t)limb1 + limb0_hi; /* < 2^33 */
++    limb1 = (uint32_t)mid;
++    limb2 += (uint32_t)(mid >> 32);
++
++    uint32_t limbs[3];
++    limbs[0] = limb2;
++    limbs[1] = limb1;
++    limbs[2] = limb0;
++
++    uint64_t result = 0;
++    uint64_t rem = 0; /* always < denom after each step */
++    for (int i = 0; i < 3; i++) {
++        uint64_t cur = (rem << 32) | limbs[i];
++        uint64_t digit = cur / denom;
++        rem = cur % denom;
++        result = (result << 32) + digit;
++    }
++    return result;
+ }
+diff --git a/tests/ticks_to_ns_test.c b/tests/ticks_to_ns_test.c
+new file mode 100644
+index 0000000..484fbe4
+--- /dev/null
++++ b/tests/ticks_to_ns_test.c
+@@ -0,0 +1,165 @@
++/* Regression tests for ticks_to_ns().
++ *
++ * Build and run (from the repository root):
++ *   cc -std=gnu11 -Wall -Wextra -Werror -fsanitize=address,undefined \
++ *      -g solution.c tests/ticks_to_ns_test.c -o /tmp/ticks_to_ns_test
++ *   /tmp/ticks_to_ns_test
++ *
++ * The oracle below uses __int128 (test-only; solution.c itself uses
++ * only portable 64-bit arithmetic).  Cases include products that
++ * overflow a naive `ticks * numer` uint64_t intermediate while the
++ * final result still fits in a uint64_t.
++ */
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++static unsigned long failures;
++static unsigned long checks;
++
++static uint64_t oracle(uint64_t ticks, uint32_t numer, uint32_t denom) {
++#if defined(__SIZEOF_INT128__)
++    return (uint64_t)(((__int128)ticks * numer) / denom);
++#else
++    /* No wide integer available: fall back to the value the tests
++     * below pin explicitly for the non-random cases only. */
++    (void)ticks;
++    (void)numer;
++    (void)denom;
++    return 0;
++#endif
++}
++
++static void check(uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t expected) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    checks++;
++    if (got != expected) {
++        failures++;
++        printf("FAIL ticks=%llu numer=%u denom=%u: got %llu, want %llu\n",
++               (unsigned long long)ticks, numer, denom,
++               (unsigned long long)got, (unsigned long long)expected);
++    }
++}
++
++static void check_oracle(uint64_t ticks, uint32_t numer, uint32_t denom) {
++    check(ticks, numer, denom, oracle(ticks, numer, denom));
++}
++
++/* Deterministic pseudo-random generator (SplitMix64). */
++static uint64_t rng_state = 0x9E3779B97F4A7C15ULL;
++
++static uint64_t next_rand(void) {
++    uint64_t z = (rng_state += 0x9E3779B97F4A7C15ULL);
++    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++    return z ^ (z >> 31);
++}
++
++int main(void) {
++    /* Zero / identity / unit timebase behaviour. */
++    check(0, 1, 1, 0);
++    check(0, UINT32_MAX, 1, 0);
++    check(0, 1, UINT32_MAX, 0);
++    check(12345, 1, 1, 12345);
++    check(UINT64_MAX, 1, 1, UINT64_MAX);
++
++    /* Floor behaviour on small values. */
++    check(1, 1, 3, 0);
++    check(2, 1, 3, 0);
++    check(3, 1, 3, 1);
++    check(5, 2, 3, 3); /* 10 / 3 */
++    check(7, 3, 2, 10);
++    check(10, 1, 4, 2);
++    check(1, UINT32_MAX, UINT32_MAX, 1);
++    check(1, 2, UINT32_MAX, 0);
++    check(UINT32_MAX, 1, 2, 2147483647ULL);
++
++    /* 32-bit limb boundaries. */
++    check(0xFFFFFFFFULL, 1, 1, 0xFFFFFFFFULL);
++    check(0x100000000ULL, 1, 1, 0x100000000ULL);
++    check(0x100000000ULL, 2, 1, 0x200000000ULL);
++    check_oracle(0xFFFFFFFFULL, UINT32_MAX, UINT32_MAX);
++    check_oracle(0x100000000ULL, UINT32_MAX, UINT32_MAX);
++    check_oracle(0x100000001ULL, UINT32_MAX, 1);
++
++    /* Products that overflow a uint64_t intermediate, result fits. */
++    check(UINT64_MAX, 2, 2, UINT64_MAX); /* naive ticks*2 overflows */
++    check(UINT64_MAX, 3, 3, UINT64_MAX);
++    check(UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT64_MAX);
++    check(UINT64_MAX, 1, 2, UINT64_MAX / 2);
++    check(UINT64_MAX, 1, UINT32_MAX, oracle(UINT64_MAX, 1, UINT32_MAX));
++    check(1ULL << 63, UINT32_MAX, UINT32_MAX, 1ULL << 63);
++    check(1ULL << 63, 2, 2, 1ULL << 63);
++    check_oracle(UINT64_MAX - 1, UINT32_MAX, 1 << 16);
++    check_oracle(UINT64_MAX, UINT32_MAX, 1U << 31);
++    check_oracle(0x123456789ABCDEF0ULL, 0xDEADBEEFU, 0x12345678U);
++    check_oracle(0xFFFFFFFFFFFFFFFFULL, 0x80000000U, 0x80000000U);
++    check_oracle(0x8000000000000000ULL, 0xFFFFFFFFU, 0xFFFFFFFEU);
++    check_oracle(0x7FFFFFFFFFFFFFFFULL, 0xFFFFFFFFU, 0xFFFFFFFFU);
++    /* Maximum ticks with a shrinking ratio: result fits by construction. */
++    check_oracle(UINT64_MAX, 1, UINT32_MAX);
++    check_oracle(UINT64_MAX, 2, UINT32_MAX);
++    check_oracle(UINT64_MAX, UINT32_MAX, UINT32_MAX);
++
++#if defined(__SIZEOF_INT128__)
++    /* Exhaustive small values against the oracle. */
++    for (uint64_t ticks = 0; ticks <= 256; ticks++) {
++        for (uint32_t numer = 1; numer <= 64; numer++) {
++            for (uint32_t denom = 1; denom <= 64; denom++) {
++                check_oracle(ticks, numer, denom);
++            }
++        }
++    }
++
++    /* Pseudo-random cases: full-range ticks, full-range numer/denom,
++     * with ticks clamped so the exact result fits in a uint64_t. */
++    for (int i = 0; i < 200000; i++) {
++        uint32_t numer = (uint32_t)next_rand() + 1;
++        uint32_t denom = (uint32_t)next_rand() + 1;
++        /* Largest ticks whose result fits: UINT64_MAX * denom / numer. */
++        uint64_t max_ticks =
++            (uint64_t)(((__int128)UINT64_MAX * denom) / numer);
++        uint64_t ticks = next_rand();
++        if (ticks > max_ticks) {
++            ticks = max_ticks;
++        }
++        check_oracle(ticks, numer, denom);
++    }
++
++    /* Pseudo-random cases biased to limb-carry territory: ticks and
++     * factors near 2^32 boundaries. */
++    static const uint64_t tick_choices[] = {
++        0xFFFFFFFFULL, 0x100000000ULL, 0x1FFFFFFFFULL,
++        0xFFFFFFFFFFFFFFFFULL, 0x8000000000000000ULL,
++        0x7FFFFFFFFFFFFFFFULL, 0x0000FFFFFFFFFFFFULL,
++        0x0001000000000000ULL,
++    };
++    static const uint32_t factor_choices[] = {
++        1, 2, 3, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFEU, UINT32_MAX,
++    };
++    for (size_t a = 0; a < sizeof(tick_choices) / sizeof(tick_choices[0]); a++) {
++        for (size_t b = 0; b < sizeof(factor_choices) / sizeof(factor_choices[0]); b++) {
++            for (size_t c = 0; c < sizeof(factor_choices) / sizeof(factor_choices[0]); c++) {
++                uint64_t ticks = tick_choices[a];
++                uint32_t numer = factor_choices[b];
++                uint32_t denom = factor_choices[c];
++                if (((__int128)ticks * numer) / denom > UINT64_MAX) {
++                    continue; /* result must fit per the API contract */
++                }
++                check_oracle(ticks, numer, denom);
++            }
++        }
++    }
++#endif
++
++    if (failures != 0) {
++        printf("%lu of %lu checks FAILED\n", failures, checks);
++        return EXIT_FAILURE;
++    }
++    printf("All %lu checks passed\n", checks);
++    return EXIT_SUCCESS;
++}

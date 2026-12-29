@@ -1,0 +1,163 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..3f6c6eb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3,11 +3,20 @@ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/stamp" "${GEN_DIR}/value.h"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
+-add_executable(demo main.c)
++add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp" "${GEN_DIR}/value.h")
++add_executable(demo main.c "${GEN_DIR}/value.h")
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++include(CTest)
++if(BUILD_TESTING)
++  add_test(
++    NAME incremental_rebuild
++    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/incremental_rebuild.py"
++            --source-dir "${CMAKE_CURRENT_SOURCE_DIR}")
++  set_tests_properties(incremental_rebuild PROPERTIES TIMEOUT 300)
++endif()
+diff --git a/tests/incremental_rebuild.py b/tests/incremental_rebuild.py
+new file mode 100644
+index 0000000..322ed35
+--- /dev/null
++++ b/tests/incremental_rebuild.py
+@@ -0,0 +1,129 @@
++#!/usr/bin/env python3
++"""Regression test for the CMake/Ninja incremental rebuild of generated files.
++
++The generator writes both ``generated/stamp`` and ``generated/value.h``.
++Deleting only one of them must cause the next build to regenerate it,
++while an unchanged build must not invoke the generator again.
++
++The generator records how many times it ran in ``generated/count``,
++which lets the test distinguish a genuine no-op from a rebuild that
++happens to produce the same header contents.
++"""
++
++import argparse
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++
++def run(command, *, cwd=None):
++    """Run *command* and fail with its captured output on error."""
++    result = subprocess.run(
++        command,
++        cwd=cwd,
++        text=True,
++        capture_output=True,
++    )
++    if result.returncode != 0:
++        raise AssertionError(
++            f"command failed ({result.returncode}): {' '.join(map(str, command))}\n"
++            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
++        )
++    return result
++
++
++def read_count(build_dir):
++    count_file = Path(build_dir) / "generated" / "count"
++    assert count_file.is_file(), f"expected generator count file at {count_file}"
++    return int(count_file.read_text(encoding="utf-8").strip())
++
++
++def run_demo(build_dir):
++    demo = Path(build_dir) / "demo"
++    assert demo.is_file(), f"expected demo executable at {demo}"
++    result = run([str(demo)])
++    assert result.stdout.strip() == "42", (
++        f"expected demo to print 42, got {result.stdout!r}"
++    )
++
++
++def build(build_dir):
++    run(["cmake", "--build", str(build_dir)])
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument(
++        "--source-dir",
++        type=Path,
++        default=Path(__file__).resolve().parent.parent,
++        help="path to the CMake source tree (default: parent of tests/)",
++    )
++    args = parser.parse_args()
++    source_dir = args.source_dir.resolve()
++    assert (source_dir / "CMakeLists.txt").is_file(), (
++        f"no CMakeLists.txt found in {source_dir}"
++    )
++    assert shutil.which("cmake"), "cmake not found on PATH"
++    if not shutil.which("ninja"):
++        print("ninja not found on PATH; skipping Ninja regression test", file=sys.stderr)
++        return 0
++
++    with tempfile.TemporaryDirectory(prefix="incremental-rebuild-") as tmp:
++        build_dir = Path(tmp) / "build"
++        generated_dir = build_dir / "generated"
++
++        # Clean configure + build.
++        run(["cmake", "-S", str(source_dir), "-B", str(build_dir), "-G", "Ninja"])
++        build(build_dir)
++        run_demo(build_dir)
++        assert read_count(build_dir) == 1, "clean build should run generator once"
++
++        # Unchanged build: must be a no-op (generator must not run again).
++        build(build_dir)
++        assert read_count(build_dir) == 1, (
++            "unchanged build re-ran the generator; expected a no-op"
++        )
++        run_demo(build_dir)
++
++        # Delete only the header: the next build must regenerate it.
++        (generated_dir / "value.h").unlink()
++        assert not (generated_dir / "value.h").exists()
++        build(build_dir)
++        run_demo(build_dir)
++        assert read_count(build_dir) == 2, (
++            "deleting only generated/value.h did not trigger regeneration"
++        )
++
++        # Unchanged build after regeneration: still a no-op.
++        build(build_dir)
++        assert read_count(build_dir) == 2, (
++            "unchanged build after regeneration re-ran the generator"
++        )
++        run_demo(build_dir)
++
++        # Delete only the stamp: the next build must regenerate both outputs.
++        (generated_dir / "stamp").unlink()
++        build(build_dir)
++        run_demo(build_dir)
++        assert read_count(build_dir) == 3, (
++            "deleting only generated/stamp did not trigger regeneration"
++        )
++
++        # Delete both outputs: regeneration still works and is then a no-op.
++        (generated_dir / "value.h").unlink()
++        (generated_dir / "stamp").unlink()
++        build(build_dir)
++        run_demo(build_dir)
++        assert read_count(build_dir) == 4
++        build(build_dir)
++        assert read_count(build_dir) == 4, (
++            "unchanged build after full regeneration re-ran the generator"
++        )
++        run_demo(build_dir)
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,189 @@
+diff --git a/solution.py b/solution.py
+index fecdb36..bf8951a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,39 @@
+-def transcription(path,backend):
+-    result=backend(path)
+-    return {'text':result['text'],'duration':result['total_time']}
++import os
++import wave
++
++
++def transcription(path, backend):
++    result = backend(path)
++    text = result["text"]
++
++    if isinstance(path, (str, os.PathLike)):
++        wav_path = os.fspath(path)
++    else:
++        wav_path = path
++
++    with wave.open(wav_path, "rb") as wav:
++        framerate = wav.getframerate()
++        if framerate <= 0:
++            raise ValueError("WAV sample rate must be positive")
++
++        frame_size = wav.getnchannels() * wav.getsampwidth()
++        if frame_size <= 0:
++            raise ValueError("WAV must have at least one channel and a sample width")
++
++        # Count the bytes actually present in the data chunk rather than
++        # trusting the chunk header's declared size: a truncated file may
++        # declare more frames than it contains, and a trailing partial
++        # frame does not count as a whole frame. Reading in chunks keeps
++        # memory use bounded for long files.
++        data_bytes = 0
++        while True:
++            chunk = wav.readframes(8192)
++            if not chunk:
++                break
++            data_bytes += len(chunk)
++
++        # One frame is one sample per channel, so multichannel data does
++        # not add duration.
++        duration = (data_bytes // frame_size) / framerate
++
++    return {"text": text, "duration": duration}
+diff --git a/test_transcription.py b/test_transcription.py
+new file mode 100644
+index 0000000..99e3ffa
+--- /dev/null
++++ b/test_transcription.py
+@@ -0,0 +1,136 @@
++import pathlib
++import struct
++import tempfile
++import unittest
++import wave
++
++from solution import transcription
++
++
++def write_wav(path, framerate, nchannels, sampwidth, nframes):
++    with wave.open(str(path), "wb") as wav:
++        wav.setnchannels(nchannels)
++        wav.setsampwidth(sampwidth)
++        wav.setframerate(framerate)
++        wav.setnframes(nframes)
++        wav.writeframes(b"\x00" * (nframes * nchannels * sampwidth))
++
++
++def write_raw_wav(path, framerate, nchannels, sampwidth, data, declared_data_size=None):
++    """Write a PCM WAV by hand, allowing declared_data_size to differ
++    from the bytes actually present (for truncated / partial frames)."""
++    frame_size = nchannels * sampwidth
++    if declared_data_size is None:
++        declared_data_size = len(data)
++    fmt_payload = struct.pack(
++        "<HHIIHH",
++        1,  # PCM
++        nchannels,
++        framerate,
++        framerate * frame_size,  # byte rate
++        frame_size,  # block align
++        sampwidth * 8,
++    )
++    riff_size = 4 + (8 + len(fmt_payload)) + (8 + declared_data_size)
++    with open(path, "wb") as f:
++        f.write(b"RIFF" + struct.pack("<I", riff_size) + b"WAVE")
++        f.write(b"fmt " + struct.pack("<I", len(fmt_payload)) + fmt_payload)
++        f.write(b"data" + struct.pack("<I", declared_data_size) + data)
++
++
++def fake_backend(text, calls=None, total_time=999.9):
++    def backend(path):
++        if calls is not None:
++            calls.append(path)
++        return {"text": text, "total_time": total_time}
++
++    return backend
++
++
++class TranscriptionDurationTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.dir = pathlib.Path(self._tmp.name)
++
++    def path(self, name="audio.wav"):
++        return self.dir / name
++
++    def test_duration_is_audio_length_not_backend_total_time(self):
++        path = self.path()
++        write_wav(path, framerate=8000, nchannels=1, sampwidth=2, nframes=8000)
++        calls = []
++        result = transcription(str(path), fake_backend("hello", calls, total_time=42.0))
++        self.assertEqual(result, {"text": "hello", "duration": 1.0})
++        self.assertEqual(calls, [str(path)])
++
++    def test_multichannel_samples_do_not_add_duration(self):
++        cases = [
++            # framerate, nchannels, sampwidth, nframes, expected seconds
++            (44100, 2, 2, 44100, 1.0),
++            (8000, 4, 1, 16000, 2.0),
++            (22050, 3, 4, 11025, 0.5),
++            (16000, 2, 3, 8000, 0.5),
++        ]
++        for framerate, nchannels, sampwidth, nframes, expected in cases:
++            with self.subTest(framerate=framerate, nchannels=nchannels,
++                              sampwidth=sampwidth, nframes=nframes):
++                path = self.path()
++                write_wav(path, framerate, nchannels, sampwidth, nframes)
++                result = transcription(str(path), fake_backend("x", total_time=123.0))
++                self.assertEqual(result["duration"], expected)
++
++    def test_arbitrary_sample_rate_and_frame_count(self):
++        path = self.path()
++        write_wav(path, framerate=11025, nchannels=1, sampwidth=1, nframes=4410)
++        result = transcription(str(path), fake_backend("x"))
++        self.assertEqual(result["duration"], 0.4)
++
++    def test_empty_text_is_preserved(self):
++        path = self.path()
++        write_wav(path, framerate=8000, nchannels=1, sampwidth=2, nframes=4000)
++        result = transcription(str(path), fake_backend(""))
++        self.assertEqual(result, {"text": "", "duration": 0.5})
++
++    def test_text_is_preserved_exactly(self):
++        path = self.path()
++        write_wav(path, framerate=8000, nchannels=1, sampwidth=2, nframes=8000)
++        text = "  leading and trailing  \nsecond line\t"
++        result = transcription(str(path), fake_backend(text))
++        self.assertEqual(result["text"], text)
++        self.assertEqual(result["duration"], 1.0)
++
++    def test_zero_frame_wav_has_zero_duration(self):
++        path = self.path()
++        write_wav(path, framerate=44100, nchannels=2, sampwidth=2, nframes=0)
++        result = transcription(str(path), fake_backend("silent"))
++        self.assertEqual(result, {"text": "silent", "duration": 0.0})
++
++    def test_path_objects_are_accepted(self):
++        path = self.path()
++        write_wav(path, framerate=8000, nchannels=1, sampwidth=2, nframes=8000)
++        calls = []
++        result = transcription(path, fake_backend("via Path", calls))
++        self.assertEqual(result, {"text": "via Path", "duration": 1.0})
++        self.assertEqual(calls, [path])
++
++    def test_partial_trailing_frame_is_not_counted(self):
++        # 2 complete stereo frames (4 bytes each) plus 1 stray byte.
++        path = self.path()
++        write_raw_wav(path, framerate=1000, nchannels=2, sampwidth=2,
++                      data=b"\x00" * 9)
++        result = transcription(str(path), fake_backend("x"))
++        self.assertEqual(result["duration"], 0.002)
++
++    def test_truncated_data_chunk_counts_actual_bytes_present(self):
++        # Header declares 10 frames worth of data, but only 4 frames are
++        # actually present in the file.
++        path = self.path()
++        write_raw_wav(path, framerate=1000, nchannels=1, sampwidth=2,
++                      data=b"\x00" * 8, declared_data_size=20)
++        result = transcription(str(path), fake_backend("x"))
++        self.assertEqual(result["duration"], 0.004)
++
++
++if __name__ == "__main__":
++    unittest.main()

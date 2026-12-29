@@ -1,0 +1,192 @@
+diff --git a/solution.py b/solution.py
+index 6556a99..9ef4f83 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,11 +1,46 @@
+ import json
+ from pathlib import Path
++
++
++def _load(path):
++    p = Path(path)
++    if not p.exists():
++        return {"models": {}}
++    text = p.read_text()
++    if not text.strip():
++        return {"models": {}}
++    data = json.loads(text)
++    if not isinstance(data, dict):
++        return {"models": {}}
++    if not isinstance(data.get("models"), dict):
++        data["models"] = {}
++    return data
++
++
+ def save_patch(path, model, patch):
+-    p=Path(path); data=json.loads(p.read_text()) if p.exists() else {'models':{}}
+-    saved=data['models'].setdefault(model,{})
+-    for key,value in patch.items():
+-        if value is not None: saved[key]=value
++    p = Path(path)
++    data = _load(path)
++    saved = data["models"].setdefault(model, {})
++    if not isinstance(saved, dict):
++        saved = data["models"][model] = {}
++    for key, value in patch.items():
++        if value is None:
++            # Explicit null clears the saved override so the default applies.
++            # Falsy values (False, 0, "") are valid and must be kept.
++            saved.pop(key, None)
++        else:
++            saved[key] = value
++    if p.parent and str(p.parent) not in ("", "."):
++        p.parent.mkdir(parents=True, exist_ok=True)
+     p.write_text(json.dumps(data))
++
++
+ def effective(path, model, defaults):
+-    data=json.loads(Path(path).read_text())
+-    return dict(defaults,**data['models'].get(model,{}))
++    result = dict(defaults)
++    data = _load(path)
++    overrides = data.get("models", {}).get(model, {})
++    if isinstance(overrides, dict):
++        for key, value in overrides.items():
++            if value is not None:
++                result[key] = value
++    return result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..8c8f0e3
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,129 @@
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import effective, save_patch
++
++
++class SavePatchTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.path = Path(self._tmp.name) / "settings.json"
++        self.defaults = {"alias": "default-alias", "type": "default-type", "enabled": True}
++
++    def read_file(self):
++        return json.loads(self.path.read_text())
++
++    def test_save_patch_creates_file_and_sets_values(self):
++        save_patch(self.path, "m1", {"alias": "custom", "type": "custom-type"})
++        self.assertEqual(self.read_file(), {"models": {"m1": {"alias": "custom", "type": "custom-type"}}})
++
++    def test_absent_fields_preserve_existing_values(self):
++        save_patch(self.path, "m1", {"alias": "custom", "type": "custom-type"})
++        save_patch(self.path, "m1", {"alias": "renamed"})
++        self.assertEqual(self.read_file()["models"]["m1"], {"alias": "renamed", "type": "custom-type"})
++
++    def test_explicit_null_removes_saved_override(self):
++        save_patch(self.path, "m1", {"alias": "custom", "type": "custom-type"})
++        save_patch(self.path, "m1", {"alias": None})
++        self.assertEqual(self.read_file()["models"]["m1"], {"type": "custom-type"})
++        self.assertEqual(effective(self.path, "m1", self.defaults)["alias"], "default-alias")
++        self.assertEqual(effective(self.path, "m1", self.defaults)["type"], "custom-type")
++
++    def test_explicit_null_for_absent_key_is_noop(self):
++        save_patch(self.path, "m1", {"alias": "custom"})
++        save_patch(self.path, "m1", {"type": None})
++        self.assertEqual(self.read_file()["models"]["m1"], {"alias": "custom"})
++
++    def test_falsy_values_are_saved(self):
++        save_patch(self.path, "m1", {"enabled": False, "count": 0, "alias": "", "ratio": 0.0})
++        self.assertEqual(
++            self.read_file()["models"]["m1"],
++            {"enabled": False, "count": 0, "alias": "", "ratio": 0.0},
++        )
++        result = effective(self.path, "m1", self.defaults)
++        self.assertIs(result["enabled"], False)
++        self.assertEqual(result["count"], 0)
++        self.assertEqual(result["alias"], "")
++
++    def test_clearing_all_fields_restores_defaults(self):
++        save_patch(self.path, "m1", {"alias": "custom", "type": "custom-type", "enabled": False})
++        save_patch(self.path, "m1", {"alias": None, "type": None, "enabled": None})
++        self.assertEqual(self.read_file()["models"]["m1"], {})
++        self.assertEqual(effective(self.path, "m1", self.defaults), self.defaults)
++
++    def test_mixed_patch_applies_values_and_clears(self):
++        save_patch(self.path, "m1", {"alias": "old", "type": "old-type", "enabled": True})
++        save_patch(self.path, "m1", {"alias": None, "type": "new-type", "enabled": False})
++        self.assertEqual(
++            self.read_file()["models"]["m1"], {"type": "new-type", "enabled": False}
++        )
++
++    def test_other_models_and_fields_preserved(self):
++        save_patch(self.path, "m1", {"alias": "one", "type": "t1"})
++        save_patch(self.path, "m2", {"alias": "two"})
++        save_patch(self.path, "m1", {"alias": None})
++        data = self.read_file()
++        self.assertEqual(data["models"]["m1"], {"type": "t1"})
++        self.assertEqual(data["models"]["m2"], {"alias": "two"})
++
++    def test_clear_then_reset(self):
++        save_patch(self.path, "m1", {"alias": "custom"})
++        save_patch(self.path, "m1", {"alias": None})
++        save_patch(self.path, "m1", {"alias": "again"})
++        self.assertEqual(self.read_file()["models"]["m1"], {"alias": "again"})
++
++    def test_null_not_persisted(self):
++        save_patch(self.path, "m1", {"alias": "custom"})
++        save_patch(self.path, "m1", {"alias": None})
++        self.assertNotIn(None, self.read_file()["models"]["m1"].values())
++
++    def test_string_path_accepted(self):
++        save_patch(str(self.path), "m1", {"alias": "custom"})
++        self.assertEqual(effective(str(self.path), "m1", self.defaults)["alias"], "custom")
++
++
++class EffectiveTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.path = Path(self._tmp.name) / "settings.json"
++        self.defaults = {"alias": "default-alias", "type": "default-type", "enabled": True}
++
++    def test_effective_merges_saved_over_defaults(self):
++        save_patch(self.path, "m1", {"alias": "custom"})
++        self.assertEqual(
++            effective(self.path, "m1", self.defaults),
++            {"alias": "custom", "type": "default-type", "enabled": True},
++        )
++
++    def test_effective_unknown_model_returns_defaults_copy(self):
++        save_patch(self.path, "m1", {"alias": "custom"})
++        result = effective(self.path, "unknown", self.defaults)
++        self.assertEqual(result, self.defaults)
++        self.assertIsNot(result, self.defaults)
++
++    def test_effective_missing_file_returns_defaults_copy(self):
++        self.assertEqual(effective(self.path, "m1", self.defaults), self.defaults)
++
++    def test_effective_does_not_mutate_defaults(self):
++        defaults = {"alias": "default-alias", "type": "default-type"}
++        save_patch(self.path, "m1", {"alias": "custom"})
++        result = effective(self.path, "m1", defaults)
++        result["alias"] = "mutated"
++        result["extra"] = "x"
++        self.assertEqual(defaults, {"alias": "default-alias", "type": "default-type"})
++        self.assertEqual(effective(self.path, "m1", defaults)["alias"], "custom")
++
++    def test_effective_skips_nulls_in_file(self):
++        self.path.write_text(json.dumps({"models": {"m1": {"alias": None, "type": "kept"}}}))
++        self.assertEqual(
++            effective(self.path, "m1", self.defaults),
++            {"alias": "default-alias", "type": "kept", "enabled": True},
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
