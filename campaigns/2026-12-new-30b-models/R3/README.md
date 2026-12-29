@@ -5,7 +5,7 @@ Results so far for the [new 30B models campaign](../campaign.json), on [runtime 
 | Build | Sampling | Pass 1 | Pass 2 |
 |---|---|---|---|
 | Cascade 3 30B-A3B oQ5e (Metal) | 1.0 / 0.95 / top-k off (NVIDIA model card) | 70 of 76 passed | 68 of 76 passed |
-| Muse Glimmer 1.5 30B oQ2h (trellis v2, CUDA-built), text only, with drafter | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | 74 of 76 passed | running (16 of 17 passed so far) |
+| Muse Glimmer 1.5 30B oQ2h (trellis v2, CUDA-built), text only, with drafter | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | 74 of 76 passed | running (15 of 16 passed so far) |
 | Muse Glimmer 1.5 30B oQ5e (Metal), text only, with drafter | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | 75 of 76 passed | not started |
 | Muse Glimmer 1.5 30B oQ3.5e (Metal), text only, with drafter | 1.0 / 0.95 / top-k 64 (`generation_config.json`) | not started | not started |
 
