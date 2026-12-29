@@ -1,0 +1,285 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..badf2d1 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,79 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    """Read from ``sock`` until the peer closes its writing side.
++
++    Returns all bytes received, including bytes that were already
++    buffered when kqueue first reports ``EV_EOF``.  The socket is not
++    owned by this function: it is left open and its original
++    timeout/blocking mode is restored on return or error.
++
++    Raises :class:`TimeoutError` if EOF has not arrived by the deadline.
++    """
++    old_timeout = sock.gettimeout()
+     try:
++        sock.setblocking(False)
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            queue.control(
++                [
++                    select.kevent(
++                        sock.fileno(),
++                        filter=select.KQ_FILTER_READ,
++                        flags=select.KQ_EV_ADD,
++                    )
++                ],
++                0,
++            )
++            deadline = None if timeout is None else time.monotonic() + timeout
++            chunks = []
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                if deadline is not None:
++                    remain = deadline - time.monotonic()
++                    if remain <= 0:
++                        raise TimeoutError("timed out waiting for EOF")
++                else:
++                    remain = None
++
++                events = queue.control(None, 1, remain)
++                if not events:
++                    # kqueue waited the full remaining time without an
++                    # event (only possible with a finite deadline).
++                    raise TimeoutError("timed out waiting for EOF")
++
++                eof_seen = False
++                for event in events:
++                    if event.flags & select.KQ_EV_ERROR:
++                        errno = getattr(event, "data", 0) or 0
++                        if errno:
++                            raise OSError(errno, "kqueue error")
++                        raise OSError("kqueue error")
++                    if event.flags & select.KQ_EV_EOF:
++                        eof_seen = True
++
++                # Drain everything currently available.  EV_EOF may be
++                # reported while unread data is still buffered, so an
++                # EOF flag alone must never cause buffered bytes to be
++                # discarded: keep reading until recv() reports EOF
++                # (b"") or would block.
++                while True:
++                    try:
++                        data = sock.recv(65536)
++                    except BlockingIOError:
++                        break
++                    except InterruptedError:
++                        continue
++                    if not data:
++                        return b"".join(chunks)
++                    chunks.append(data)
++
++                if eof_seen:
++                    # No more bytes are currently readable and EOF means
++                    # no more bytes will arrive, so the buffer has been
++                    # fully drained.
++                    return b"".join(chunks)
++                # Otherwise wait again for more data / EOF.
++    finally:
++        sock.settimeout(old_timeout)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0b11bb9
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,180 @@
++import select
++import socket
++import threading
++import time
++import unittest
++
++from solution import read_to_eof
++
++
++def _socketpair():
++    reader, peer = socket.socketpair()
++    # Generous buffers keep small pre-written payloads from blocking
++    # the sender before read_to_eof() starts.
++    for sock in (reader, peer):
++        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
++        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
++    return reader, peer
++
++
++def _send_then_shutdown(peer, payload, delay=0.0):
++    def run():
++        try:
++            if delay:
++                time.sleep(delay)
++            if payload:
++                peer.sendall(payload)
++            peer.shutdown(socket.SHUT_WR)
++        except OSError:
++            pass
++
++    thread = threading.Thread(target=run, daemon=True)
++    thread.start()
++    return thread
++
++
++@unittest.skipUnless(hasattr(select, "kqueue"), "kqueue is not available")
++class ReadToEofTests(unittest.TestCase):
++    def test_eof_with_buffered_data_returns_all_bytes(self):
++        # Regression test: data is already buffered and the peer has
++        # already half-closed before read_to_eof() runs, so the first
++        # kqueue event carries EV_EOF together with unread bytes.
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        payload = b"buffered before EOF" * 100
++        peer.sendall(payload)
++        peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(reader, timeout=2), payload)
++
++    def test_empty_stream_returns_empty_bytes(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(reader, timeout=2), b"")
++
++    def test_data_arriving_in_chunks_before_eof(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        def sender():
++            try:
++                peer.sendall(b"first-")
++                time.sleep(0.1)
++                peer.sendall(b"second-")
++                time.sleep(0.1)
++                peer.sendall(b"third")
++                peer.shutdown(socket.SHUT_WR)
++            except OSError:
++                pass
++
++        thread = threading.Thread(target=sender, daemon=True)
++        thread.start()
++
++        self.assertEqual(
++            read_to_eof(reader, timeout=2), b"first-second-third"
++        )
++        thread.join(timeout=2)
++
++    def test_large_payload_larger_than_one_recv(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        payload = bytes(range(256)) * 1000  # 256 KiB, many recv() calls
++        thread = _send_then_shutdown(peer, payload)
++
++        self.assertEqual(read_to_eof(reader, timeout=5), payload)
++        thread.join(timeout=2)
++
++    def test_timeout_raises_and_restores_blocking_mode(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        # Peer never shuts down its writing side.
++        reader.settimeout(3.5)
++
++        started = time.monotonic()
++        with self.assertRaises(TimeoutError):
++            read_to_eof(reader, timeout=0.3)
++        self.assertGreaterEqual(time.monotonic() - started, 0.25)
++
++        # Original timeout restored and the socket is still open/usable.
++        self.assertEqual(reader.gettimeout(), 3.5)
++        self.assertNotEqual(reader.fileno(), -1)
++        peer.sendall(b"after timeout")
++        peer.shutdown(socket.SHUT_WR)
++        self.assertEqual(read_to_eof(reader, timeout=2), b"after timeout")
++
++    def test_timeout_with_default_blocking_mode(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        reader.settimeout(None)  # blocking mode
++        with self.assertRaises(TimeoutError):
++            read_to_eof(reader, timeout=0.2)
++        self.assertIsNone(reader.gettimeout())
++        self.assertNotEqual(reader.fileno(), -1)
++
++    def test_success_restores_original_numeric_timeout(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        reader.settimeout(7.5)
++        peer.sendall(b"payload")
++        peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(reader, timeout=2), b"payload")
++        self.assertEqual(reader.gettimeout(), 7.5)
++        self.assertNotEqual(reader.fileno(), -1)
++
++    def test_success_restores_original_nonblocking_mode(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        reader.settimeout(0)  # nonblocking
++        peer.sendall(b"payload")
++        peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(reader, timeout=2), b"payload")
++        self.assertEqual(reader.gettimeout(), 0)
++
++    def test_success_restores_blocking_mode(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        reader.settimeout(None)
++        peer.sendall(b"payload")
++        peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(reader, timeout=2), b"payload")
++        self.assertIsNone(reader.gettimeout())
++
++    def test_caller_socket_remains_open_and_writable_after_eof(self):
++        reader, peer = _socketpair()
++        self.addCleanup(reader.close)
++        self.addCleanup(peer.close)
++
++        peer.sendall(b"request")
++        peer.shutdown(socket.SHUT_WR)  # peer may still receive
++        self.assertEqual(read_to_eof(reader, timeout=2), b"request")
++
++        # The caller's socket was not closed by read_to_eof().
++        reader.settimeout(2)
++        reader.sendall(b"response")
++        self.assertEqual(peer.recv(1024), b"response")
++
++
++if __name__ == "__main__":
++    unittest.main()

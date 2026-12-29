@@ -1,0 +1,240 @@
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..a101e10
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,13 @@
++CC ?= cc
++CFLAGS ?= -std=c11 -Wall -Wextra -Wpedantic -O2
++
++test: test_ticks_to_ns
++	./test_ticks_to_ns
++
++test_ticks_to_ns: solution.c tests/test_ticks_to_ns.c
++	$(CC) $(CFLAGS) -o $@ solution.c tests/test_ticks_to_ns.c
++
++clean:
++	rm -f test_ticks_to_ns
++
++.PHONY: test clean
+diff --git a/solution.c b/solution.c
+index 92685c6..2de21c8 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,49 @@
+ #include <stdint.h>
++
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
++    /*
++     * Compute floor(ticks * numer / denom) exactly, without floating point
++     * and without a wider-than-64-bit integer type.
++     *
++     * ticks is 64 bits and numer is 32 bits, so the exact product is up to
++     * 96 bits wide and does not fit in a uint64_t in general.  Split the
++     * product into 32-bit limbs and divide limb by limb, most significant
++     * first, carrying a remainder that is always < denom (hence < 2^32).
++     * Each step forms (remainder << 32) | next_limb, which fits in a
++     * uint64_t because remainder < denom <= 2^32 - 1, and each quotient
++     * limb is then < 2^32.
++     */
++
++    /* ticks * numer = p_hi * 2^32 + p_lo, with both halves fitting in
++     * uint64_t because each is a product of two 32-bit values. */
++    uint64_t p_lo = (uint64_t)(uint32_t)ticks * numer;
++    uint64_t p_hi = (uint64_t)(ticks >> 32) * numer;
++
++    /* Decompose p_hi and p_lo into 32-bit limbs.  The product equals
++     *   (hi_hi + mid_hi) * 2^64 + mid_lo * 2^32 + lo_lo,
++     * where mid = hi_lo + lo_hi (at most 2^33 - 2). */
++    uint32_t hi_hi = (uint32_t)(p_hi >> 32);
++    uint32_t hi_lo = (uint32_t)p_hi;
++    uint32_t lo_hi = (uint32_t)(p_lo >> 32);
++    uint32_t lo_lo = (uint32_t)p_lo;
++
++    uint64_t mid = (uint64_t)hi_lo + lo_hi;
++    uint32_t limbs[3] = {
++        hi_hi + (uint32_t)(mid >> 32),
++        (uint32_t)mid,
++        lo_lo,
++    };
++
++    uint32_t quot[3];
++    uint64_t rem = 0;
++    for (int i = 0; i < 3; i++) {
++        uint64_t cur = (rem << 32) | limbs[i];
++        quot[i] = (uint32_t)(cur / denom);
++        rem = cur % denom;
++    }
++
++    /* quot[0] is the coefficient of 2^64.  The contract guarantees the
++     * exact result fits in a uint64_t, so quot[0] is zero in every
++     * supported call and the result is the low two quotient limbs. */
++    return ((uint64_t)quot[1] << 32) | quot[2];
+ }
+diff --git a/tests/test_ticks_to_ns.c b/tests/test_ticks_to_ns.c
+new file mode 100644
+index 0000000..f2b5c2a
+--- /dev/null
++++ b/tests/test_ticks_to_ns.c
+@@ -0,0 +1,160 @@
++/* Regression tests for ticks_to_ns().
++ *
++ * Build and run from the repository root:
++ *     make test
++ * or directly:
++ *     cc -std=c11 -Wall -Wextra -Wpedantic -O2 \
++ *         -o test_ticks_to_ns solution.c tests/test_ticks_to_ns.c
++ *     ./test_ticks_to_ns
++ *
++ * The explicit cases include ones where ticks * numer overflows a
++ * uint64_t but floor(ticks * numer / denom) still fits, which the old
++ * implementation (ticks * numer / denom evaluated in uint64_t) got
++ * wrong.  Where __int128 is available, deterministic pseudo-random and
++ * exhaustive small cases are additionally checked against it as an
++ * independent oracle; the library implementation itself uses no such
++ * type.
++ */
++
++#include <stdint.h>
++#include <stdio.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++static int checks;
++static int failures;
++
++static void check(uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t expected) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    checks++;
++    if (got != expected) {
++        failures++;
++        fprintf(stderr,
++                "FAIL: ticks_to_ns(%llu, %lu, %lu) = %llu, expected %llu\n",
++                (unsigned long long)ticks, (unsigned long)numer,
++                (unsigned long)denom, (unsigned long long)got,
++                (unsigned long long)expected);
++    }
++}
++
++static void explicit_cases(void) {
++    /* Basic behaviour, including floor truncation. */
++    check(0, 1, 1, 0);
++    check(0, UINT32_MAX, 1, 0);
++    check(1, 1, 1, 1);
++    check(10, 3, 2, 15);
++    check(10, 1, 3, 3);
++    check(100, 1, 3, 33);
++    check(999, 125, 1000, 124);
++    check(12345, 1000, 1000, 12345); /* unit timebase */
++    check(5, 7, 2, 17);
++    check(3, UINT32_MAX, 2, 6442450942ULL);
++
++    /* 32-bit boundaries. */
++    check(4294967295ULL, 4294967295U, 4294967295U, 4294967295ULL);
++    check(4294967295ULL, 4294967295U, 1, 18446744065119617025ULL);
++    check(4294967296ULL, 2, 1, 8589934592ULL);
++    check(2, UINT32_MAX, 1, 8589934590ULL);
++
++    /* Product overflows uint64_t, result does not. */
++    check(UINT64_MAX, 1, 1, UINT64_MAX);
++    check(UINT64_MAX, 3, 3, UINT64_MAX);
++    check(UINT64_MAX, 2, 2, UINT64_MAX);
++    check(UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT64_MAX);
++    check(UINT64_MAX, 1, 2, 9223372036854775807ULL);
++    check(UINT64_MAX, 1, 3, 6148914691236517205ULL);
++    check(UINT64_MAX, 2, 3, 12297829382473034410ULL);
++    check(UINT64_MAX, 12345, 54321, 4192210297857999939ULL);
++    check(18446744069414584321ULL, UINT32_MAX, UINT32_MAX,
++          18446744069414584321ULL);
++    check(1ULL << 63, 2, 2, 1ULL << 63);
++    check(1ULL << 32, UINT32_MAX, 1, 18446744069414584320ULL);
++    check((1ULL << 32) + 1, UINT32_MAX, 1, UINT64_MAX);
++    check(1ULL << 33, UINT32_MAX, 2, 18446744069414584320ULL);
++
++    /* Ratio slightly above 1 with a large tick count: result fits
++     * (barely), intermediate product is far beyond uint64_t. */
++    check((1ULL << 63) + 12345, UINT32_MAX, UINT32_MAX - 1,
++          9223372039002271802ULL);
++    check(1ULL << 63, UINT32_MAX, UINT32_MAX - 1,
++          9223372039002259457ULL);
++
++    /* Mixed magnitudes. */
++    check(123456789012345ULL, 987654321U, 123456789U,
++          987654321098760ULL);
++}
++
++#if defined(__SIZEOF_INT128__)
++#if defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wpedantic"
++#endif
++
++static uint64_t oracle(uint64_t ticks, uint32_t numer, uint32_t denom) {
++    return (uint64_t)(((unsigned __int128)ticks * numer) / denom);
++}
++
++static void check_against_oracle(uint64_t ticks, uint32_t numer,
++                                 uint32_t denom) {
++    /* Only exercise the contract: the exact result must fit uint64_t. */
++    unsigned __int128 product = (unsigned __int128)ticks * numer;
++    if (product / denom > (unsigned __int128)UINT64_MAX) {
++        return;
++    }
++    check(ticks, numer, denom, oracle(ticks, numer, denom));
++}
++
++static void oracle_cases(void) {
++    /* Exhaustive small values. */
++    for (uint64_t ticks = 0; ticks <= 200; ticks++) {
++        for (uint32_t numer = 1; numer <= 20; numer++) {
++            for (uint32_t denom = 1; denom <= 20; denom++) {
++                check_against_oracle(ticks, numer, denom);
++            }
++        }
++    }
++
++    /* Deterministic pseudo-random values (splitmix64).  Half of the
++     * draws use numer <= denom so the result always fits and many
++     * draws have an overflowing intermediate product; the other half
++     * draws numer and denom independently and keeps only fitting
++     * results. */
++    uint64_t state = 0x9E3779B97F4A7C15ULL;
++    for (int i = 0; i < 200000; i++) {
++        uint64_t z;
++        state += 0x9E3779B97F4A7C15ULL;
++        z = state;
++        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++        z = z ^ (z >> 31);
++        uint64_t ticks = z;
++        uint32_t numer = (uint32_t)(z >> 32) | 1;
++        uint32_t denom = (uint32_t)z | 1;
++        if (i % 2 == 0 && numer > denom) {
++            uint32_t tmp = numer;
++            numer = denom;
++            denom = tmp;
++        }
++        check_against_oracle(ticks, numer, denom);
++    }
++}
++
++#if defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
++#endif /* __SIZEOF_INT128__ */
++
++int main(void) {
++    explicit_cases();
++#if defined(__SIZEOF_INT128__)
++    oracle_cases();
++#endif
++
++    if (failures != 0) {
++        fprintf(stderr, "%d of %d checks failed\n", failures, checks);
++        return 1;
++    }
++    printf("all %d ticks_to_ns checks passed\n", checks);
++    return 0;
++}

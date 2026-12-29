@@ -1,0 +1,231 @@
+diff --git a/solution.py b/solution.py
+index cc8e9da..734d07b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,10 +1,51 @@
+ import json
++import os
+ from pathlib import Path
+-def configured_path(value, home): return value
++
++
++def configured_path(value, home):
++    """Expand only ``~`` and ``~/...`` against *home*.
++
++    Ordinary remote IDs (e.g. ``org/model``), absolute paths, ``~user/...``
++    forms, other values and ``None`` are returned unchanged. The process
++    user's real home is never consulted.
++    """
++    if value is None or home is None:
++        return value
++
++    if isinstance(value, os.PathLike):
++        text = os.fspath(value)
++        if not isinstance(text, str):
++            return value
++    elif isinstance(value, str):
++        text = value
++    else:
++        return value
++
++    if text == "~":
++        return str(Path(home))
++    if text.startswith("~/"):
++        return str(Path(home) / text[2:])
++    return value
++
++
+ def find_draft(candidates, home):
++    """Return the first candidate (expanded via *home*) whose
++    ``config.json`` contains ``{"draft": true}``, or ``None``.
++
++    Missing or invalid config files are skipped.
++    """
++    if candidates is None:
++        return None
+     for candidate in candidates:
+-        p=Path(candidate)
++        expanded = configured_path(candidate, home)
++        if expanded is None:
++            continue
++        p = Path(expanded)
+         try:
+-            if json.loads((p/'config.json').read_text()).get('draft') is True: return str(p)
+-        except (OSError,ValueError): pass
++            data = json.loads((p / "config.json").read_text())
++        except (OSError, ValueError):
++            continue
++        if isinstance(data, dict) and data.get("draft") is True:
++            return str(p)
+     return None
+diff --git a/test_solution.py b/test_solution.py
+index 9e3963e..40c9b61 100644
+--- a/test_solution.py
++++ b/test_solution.py
+@@ -1,9 +1,165 @@
++import json
++import tempfile
+ import unittest
++from pathlib import Path
++
+ import solution
+ 
+-class Smoke(unittest.TestCase):
++
++class ConfiguredPathTests(unittest.TestCase):
++    HOME = "/fake/home"
++
+     def test_existing_behavior(self):
+         self.assertEqual(solution.configured_path('org/model', '/tmp/home'), 'org/model')
+ 
++    def test_bare_tilde_expands_to_supplied_home(self):
++        self.assertEqual(solution.configured_path('~', self.HOME), self.HOME)
++
++    def test_tilde_slash_expands_against_supplied_home(self):
++        self.assertEqual(
++            solution.configured_path('~/models/draft', self.HOME),
++            '/fake/home/models/draft',
++        )
++
++    def test_tilde_slash_alone_expands_to_home(self):
++        self.assertEqual(solution.configured_path('~/', self.HOME), self.HOME)
++
++    def test_remote_ids_unchanged(self):
++        for value in ('org/model', 'org/model:tag', 'model', 'models/draft'):
++            self.assertEqual(solution.configured_path(value, self.HOME), value)
++
++    def test_absolute_paths_unchanged(self):
++        self.assertEqual(
++            solution.configured_path('/abs/models/draft', self.HOME),
++            '/abs/models/draft',
++        )
++
++    def test_none_unchanged(self):
++        self.assertIsNone(solution.configured_path(None, self.HOME))
++
++    def test_tilde_for_other_user_unchanged(self):
++        # Only bare ~ and ~/... expand; ~user/... must not be resolved
++        # against the real home or the supplied home.
++        self.assertEqual(solution.configured_path('~other/model', self.HOME), '~other/model')
++        self.assertEqual(solution.configured_path('~other', self.HOME), '~other')
++
++    def test_tilde_not_at_start_or_without_slash_unchanged(self):
++        for value in ('~model', '~~', './~/model', 'foo/~', '', 'relative/path'):
++            self.assertEqual(solution.configured_path(value, self.HOME), value)
++
++    def test_home_as_path_and_trailing_slash(self):
++        self.assertEqual(
++            solution.configured_path('~/models/draft', Path('/fake/home/')),
++            '/fake/home/models/draft',
++        )
++        self.assertEqual(
++            solution.configured_path('~', Path('/fake/home')),
++            '/fake/home',
++        )
++
++    def test_does_not_consult_real_home(self):
++        # A supplied home distinct from any real one must be used verbatim.
++        self.assertEqual(
++            solution.configured_path('~/x', '/some/other/home'),
++            '/some/other/home/x',
++        )
++        self.assertEqual(
++            solution.configured_path('~', '/some/other/home'),
++            '/some/other/home',
++        )
++
++
++class FindDraftTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name)
++        self.home = self.root / 'home'
++
++    def _make(self, relative, config_text=None):
++        """Create a candidate dir under the fake home; optionally write config.json."""
++        path = self.home / relative
++        path.mkdir(parents=True, exist_ok=True)
++        if config_text is not None:
++            (path / 'config.json').write_text(config_text)
++        return path
++
++    def _draft(self, relative):
++        return self._make(relative, json.dumps({'draft': True}))
++
++    def test_finds_tilde_candidate_and_returns_expanded_string(self):
++        self._draft('models/draft')
++        result = solution.find_draft(['~/models/draft'], str(self.home))
++        self.assertEqual(result, str(self.home / 'models' / 'draft'))
++        self.assertIsInstance(result, str)
++
++    def test_finds_absolute_candidate(self):
++        target = self._draft('models/draft')
++        self.assertEqual(solution.find_draft([str(target)], str(self.home)), str(target))
++
++    def test_first_match_wins(self):
++        first = self._draft('first')
++        self._draft('second')
++        self.assertEqual(
++            solution.find_draft(['~/second', '~/first'], str(self.home)),
++            str(self.home / 'second'),
++        )
++        self.assertEqual(
++            solution.find_draft(['~/first', '~/second'], str(self.home)),
++            str(first),
++        )
++
++    def test_skips_missing_and_invalid_configs(self):
++        self._make('missing')  # no config.json
++        self._make('broken', '{not json')
++        self._make('not-draft', json.dumps({'draft': False}))
++        self._make('no-flag', json.dumps({'name': 'x'}))
++        self._make('truthy-not-true', json.dumps({'draft': 1}))
++        self._make('string-flag', json.dumps({'draft': 'true'}))
++        self._make('non-dict', json.dumps(['draft']))
++        target = self._draft('good')
++        candidates = [
++            '~/missing', '~/broken', '~/not-draft', '~/no-flag',
++            '~/truthy-not-true', '~/string-flag', '~/non-dict',
++            '~/absent', '~/good',
++        ]
++        self.assertEqual(solution.find_draft(candidates, str(self.home)), str(target))
++
++    def test_returns_none_when_nothing_matches(self):
++        self._make('missing')
++        self._make('broken', 'nope')
++        self.assertIsNone(solution.find_draft(['~/missing', '~/broken', '~/absent'], str(self.home)))
++        self.assertIsNone(solution.find_draft([], str(self.home)))
++
++    def test_skips_none_and_remote_candidates(self):
++        target = self._draft('models/draft')
++        self.assertEqual(
++            solution.find_draft([None, 'org/model', '~/models/draft'], str(self.home)),
++            str(target),
++        )
++
++    def test_bare_tilde_candidate(self):
++        # A draft directly in the home directory itself.
++        (self.home).mkdir(parents=True, exist_ok=True)
++        (self.home / 'config.json').write_text(json.dumps({'draft': True}))
++        self.assertEqual(solution.find_draft(['~'], str(self.home)), str(self.home))
++
++    def test_path_candidates_are_expanded(self):
++        target = self._draft('models/draft')
++        self.assertEqual(
++            solution.find_draft([Path('~/models/draft')], str(self.home)),
++            str(target),
++        )
++
++    def test_does_not_use_real_home(self):
++        # Unique path under the fake home only; real home should not match.
++        unique = 'acb-unique-draft-xyz'
++        self._draft(unique)
++        self.assertEqual(
++            solution.find_draft([f'~/{unique}'], str(self.home)),
++            str(self.home / unique),
++        )
++
++
+ if __name__ == "__main__":
+     unittest.main()

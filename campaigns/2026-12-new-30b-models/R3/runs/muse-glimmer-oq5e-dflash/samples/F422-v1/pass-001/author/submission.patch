@@ -1,0 +1,178 @@
+diff --git a/solution.py b/solution.py
+index 2d50ae6..fd363ab 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,2 +1,17 @@
+-def save_parent(connection,id,name):
+-    connection.execute('INSERT OR REPLACE INTO parent(id,name) VALUES(?,?)',(id,name))
++def save_parent(connection, id, name):
++    """Create a parent or update its name, preserving its identity and children.
++
++    Uses an upsert (INSERT ... ON CONFLICT ... DO UPDATE) rather than
++    INSERT OR REPLACE: REPLACE deletes the conflicting row first, which
++    fires the child table's ON DELETE CASCADE and loses child records.
++    Updating the existing row in place keeps its id and child rows.
++
++    The caller owns the transaction: this helper neither commits nor
++    rolls back. Returns None.
++    """
++    connection.execute(
++        "INSERT INTO parent(id, name) VALUES(?, ?) "
++        "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
++        (id, name),
++    )
++    return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7738b23
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,148 @@
++import sqlite3
++import unittest
++
++from solution import save_parent
++
++
++SCHEMA = """
++CREATE TABLE parent (
++    id INTEGER PRIMARY KEY,
++    name TEXT
++);
++CREATE TABLE child (
++    id INTEGER PRIMARY KEY,
++    parent_id REFERENCES parent(id) ON DELETE CASCADE,
++    value TEXT
++);
++"""
++
++
++def make_connection():
++    connection = sqlite3.connect(":memory:")
++    connection.execute("PRAGMA foreign_keys = ON")
++    connection.executescript(SCHEMA)
++    connection.commit()
++    return connection
++
++
++def add_child(connection, child_id, parent_id, value):
++    connection.execute(
++        "INSERT INTO child(id, parent_id, value) VALUES (?, ?, ?)",
++        (child_id, parent_id, value),
++    )
++
++
++def parents(connection):
++    return connection.execute(
++        "SELECT id, name FROM parent ORDER BY id"
++    ).fetchall()
++
++
++def children(connection, parent_id=None):
++    if parent_id is None:
++        return connection.execute(
++            "SELECT id, parent_id, value FROM child ORDER BY id"
++        ).fetchall()
++    return connection.execute(
++        "SELECT id, parent_id, value FROM child WHERE parent_id = ? ORDER BY id",
++        (parent_id,),
++    ).fetchall()
++
++
++class SaveParentTests(unittest.TestCase):
++    def setUp(self):
++        self.connection = make_connection()
++
++    def tearDown(self):
++        self.connection.close()
++
++    def test_creates_new_parent(self):
++        save_parent(self.connection, 1, "Alice")
++        self.connection.commit()
++
++        self.assertEqual(parents(self.connection), [(1, "Alice")])
++
++    def test_returns_none(self):
++        self.assertIsNone(save_parent(self.connection, 1, "Alice"))
++        self.assertIsNone(save_parent(self.connection, 1, "Alicia"))
++
++    def test_updates_name_of_existing_parent(self):
++        save_parent(self.connection, 1, "Alice")
++        save_parent(self.connection, 1, "Alicia")
++        self.connection.commit()
++
++        # Still exactly one row, with the same id and the new name.
++        self.assertEqual(parents(self.connection), [(1, "Alicia")])
++
++    def test_rename_preserves_child_rows(self):
++        """Regression: INSERT OR REPLACE deleted the parent row first,
++        cascading to its children. Renaming must keep them."""
++        save_parent(self.connection, 1, "Alice")
++        add_child(self.connection, 10, 1, "first")
++        add_child(self.connection, 11, 1, "second")
++        self.connection.commit()
++
++        save_parent(self.connection, 1, "Alicia")
++        self.connection.commit()
++
++        self.assertEqual(parents(self.connection), [(1, "Alicia")])
++        self.assertEqual(
++            children(self.connection, 1),
++            [(10, 1, "first"), (11, 1, "second")],
++        )
++
++    def test_rename_preserves_children_of_other_parents_unchanged(self):
++        save_parent(self.connection, 1, "Alice")
++        save_parent(self.connection, 2, "Bob")
++        add_child(self.connection, 10, 1, "alice-child")
++        add_child(self.connection, 20, 2, "bob-child")
++        self.connection.commit()
++
++        save_parent(self.connection, 1, "Alicia")
++        self.connection.commit()
++
++        self.assertEqual(parents(self.connection), [(1, "Alicia"), (2, "Bob")])
++        self.assertEqual(children(self.connection), [(10, 1, "alice-child"), (20, 2, "bob-child")])
++
++    def test_repeated_updates_keep_single_parent_and_children(self):
++        save_parent(self.connection, 7, "one")
++        add_child(self.connection, 70, 7, "kept")
++        self.connection.commit()
++
++        for name in ("two", "three", "four"):
++            save_parent(self.connection, 7, name)
++
++        self.assertEqual(parents(self.connection), [(7, "four")])
++        self.assertEqual(children(self.connection, 7), [(70, 7, "kept")])
++
++    def test_create_after_update_does_not_clobber_existing_parent(self):
++        save_parent(self.connection, 1, "Alice")
++        save_parent(self.connection, 2, "Bob")
++        self.connection.commit()
++
++        self.assertEqual(parents(self.connection), [(1, "Alice"), (2, "Bob")])
++
++    def test_does_not_commit_create(self):
++        # The caller owns the transaction: rolling back after save_parent
++        # must undo the insert if the helper did not commit itself.
++        save_parent(self.connection, 1, "Alice")
++        self.assertTrue(self.connection.in_transaction)
++        self.connection.rollback()
++
++        self.assertEqual(parents(self.connection), [])
++
++    def test_does_not_commit_update(self):
++        save_parent(self.connection, 1, "Alice")
++        add_child(self.connection, 10, 1, "child")
++        self.connection.commit()
++
++        save_parent(self.connection, 1, "Alicia")
++        self.assertTrue(self.connection.in_transaction)
++        self.connection.rollback()
++
++        self.assertEqual(parents(self.connection), [(1, "Alice")])
++        self.assertEqual(children(self.connection, 1), [(10, 1, "child")])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -14,6 +14,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
@@ -43,6 +44,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -66,6 +68,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 1/2 passes pass; Fail, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Stopped: output loop |
@@ -89,6 +92,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 1/2 passes pass; Pass, Agent error |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Timeout |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Pass, Stopped: output loop |
@@ -118,6 +122,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -147,6 +152,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Fail |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, No answer | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Abstained, Abstained | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
@@ -176,6 +182,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -205,6 +212,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Timeout, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Stopped: output loop | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -228,6 +236,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
@@ -257,6 +266,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 0/2 passes pass; Fail, Fail |
@@ -280,6 +290,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -309,6 +320,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | 2/2 passes pass; Pass, Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -332,6 +344,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
@@ -361,6 +374,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
@@ -384,6 +398,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | 2/2 passes pass; Pass, Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -407,6 +422,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 0/2 passes pass; Fail, Fail |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass |
@@ -436,6 +452,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Fail | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -465,6 +482,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | 2/2 passes pass; Pass, Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -488,6 +506,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
@@ -517,6 +536,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
@@ -540,6 +560,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -569,6 +590,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Timeout | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -592,6 +614,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Fail, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -615,6 +638,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | 2/2 passes pass; Pass, Pass | Pass |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -644,6 +668,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|---|---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | 2/2 passes pass; Pass, Pass | Unavailable |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Pass | Pass | Pass | Unavailable |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
@@ -667,6 +692,7 @@ Each row is one model, with its series label when the samples carry one and its 
 |---|---|
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | Unavailable |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Unavailable |
+| Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Unavailable |
 | Flint, oQ2h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Flint, oQ3.5h (v2-trellis CUDA-built), 256/256 resident · R2 | Unavailable |
 | Flint, oQ6e (affine CUDA-built), 192/256 resident · R2 · offload-deadline | Unavailable |
@@ -692,6 +718,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 - [Measurements](campaigns/2026-12-new-30b-models/R3/runs/cascade3-oq5e/fixture-results.json)
 - [Measurements](campaigns/2026-12-new-30b-models/R3/runs/muse-glimmer-oq2h-dflash/fixture-results.json)
+- [Measurements](campaigns/2026-12-new-30b-models/R3/runs/muse-glimmer-oq5e-dflash/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq2h-cuda-6181/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq35h-cuda-6181/fixture-results.json)
 - [Measurements](campaigns/2026-12-oqh-builds/R2/runs/flint-oq6e-cuda/fixture-results.json)

@@ -1,0 +1,193 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..ba1f625 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,29 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# The generator writes both files, so both must be declared as outputs.
++# Declaring only "stamp" makes Ninja consider the command up to date when
++# "value.h" is deleted, leaving the compile with a missing header.
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/value.h" "${GEN_DIR}/stamp"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS "${GEN_DIR}/value.h" "${GEN_DIR}/stamp")
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++include(CTest)
++if(BUILD_TESTING)
++  add_test(
++    NAME demo_output
++    COMMAND "${Python3_EXECUTABLE}"
++            "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_demo_output.py"
++            "$<TARGET_FILE:demo>")
++  add_test(
++    NAME incremental_rebuild
++    COMMAND "${Python3_EXECUTABLE}"
++            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.py"
++            "${CMAKE_CURRENT_SOURCE_DIR}")
++endif()
+diff --git a/tests/check_demo_output.py b/tests/check_demo_output.py
+new file mode 100644
+index 0000000..81bf69a
+--- /dev/null
++++ b/tests/check_demo_output.py
+@@ -0,0 +1,26 @@
++"""Smoke test: the demo executable must print the generated value."""
++
++import subprocess
++import sys
++from pathlib import Path
++
++
++def main() -> int:
++    if len(sys.argv) != 2:
++        print(f"usage: {sys.argv[0]} <path-to-demo>", file=sys.stderr)
++        return 2
++
++    result = subprocess.run(
++        [str(Path(sys.argv[1]))],
++        check=True,
++        capture_output=True,
++        text=True,
++    )
++    if result.stdout.strip() != "42":
++        print(f"expected demo to print 42, got: {result.stdout!r}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_incremental_rebuild.py b/tests/test_incremental_rebuild.py
+new file mode 100644
+index 0000000..00f1853
+--- /dev/null
++++ b/tests/test_incremental_rebuild.py
+@@ -0,0 +1,119 @@
++"""Regression test for the CMake/Ninja incremental-rebuild graph.
++
++The generator writes both ``generated/value.h`` and ``generated/stamp``.
++If only ``stamp`` is declared as a custom-command output, deleting
++``value.h`` alone does not make Ninja rerun the generator and the next
++build fails with a missing header.  Conversely, the fix must not make
++the generator run on every build.
++
++This test performs a clean configure/build in a temporary directory,
++then:
++
++1. deletes only ``generated/value.h`` and rebuilds -- the header must
++   be regenerated (generator invocation count increases by exactly one)
++   and the demo must still print 42;
++2. rebuilds with no changes -- the generator must not run again;
++3. deletes only ``generated/stamp`` and rebuilds -- the stamp must be
++   regenerated and the demo must still print 42;
++4. rebuilds with no changes again -- the generator must not run again.
++
++The generator increments ``generated/count`` on every invocation, which
++is used to observe whether it ran.
++"""
++
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++
++def run(cmd, *, cwd=None):
++    print("+", " ".join(str(part) for part in cmd))
++    return subprocess.run(
++        [str(part) for part in cmd],
++        cwd=cwd,
++        check=True,
++        capture_output=True,
++        text=True,
++    )
++
++
++def generation_count(build_dir: Path) -> int:
++    return int((build_dir / "generated" / "count").read_text().strip())
++
++
++def check_demo(build_dir: Path) -> None:
++    result = run([build_dir / "demo"])
++    if result.stdout.strip() != "42":
++        raise AssertionError(f"expected demo to print 42, got: {result.stdout!r}")
++
++
++def main() -> int:
++    if len(sys.argv) > 2:
++        print(f"usage: {sys.argv[0]} [source-dir]", file=sys.stderr)
++        return 2
++    source_dir = (
++        Path(sys.argv[1]).resolve()
++        if len(sys.argv) == 2
++        else Path(__file__).resolve().parents[1]
++    )
++
++    with tempfile.TemporaryDirectory(prefix="generated-header-test-") as tmp:
++        build_dir = Path(tmp) / "build"
++        generated_dir = build_dir / "generated"
++
++        run(["cmake", "-S", source_dir, "-B", build_dir, "-G", "Ninja"])
++        run(["cmake", "--build", build_dir])
++        check_demo(build_dir)
++        if generation_count(build_dir) != 1:
++            raise AssertionError("clean build should invoke the generator once")
++        if not (generated_dir / "value.h").is_file():
++            raise AssertionError("clean build did not produce generated/value.h")
++        if not (generated_dir / "stamp").is_file():
++            raise AssertionError("clean build did not produce generated/stamp")
++
++        # Deleting only the header must regenerate it.
++        (generated_dir / "value.h").unlink()
++        run(["cmake", "--build", build_dir])
++        check_demo(build_dir)
++        if not (generated_dir / "value.h").is_file():
++            raise AssertionError("rebuild after deleting value.h did not regenerate it")
++        if generation_count(build_dir) != 2:
++            raise AssertionError(
++                "rebuild after deleting value.h should invoke the generator "
++                f"exactly once more (count={generation_count(build_dir)})"
++            )
++
++        # An unchanged build must be a no-op for the generator.
++        run(["cmake", "--build", build_dir])
++        if generation_count(build_dir) != 2:
++            raise AssertionError(
++                "unchanged rebuild invoked the generator again "
++                f"(count={generation_count(build_dir)})"
++            )
++
++        # Deleting only the stamp must regenerate it too.
++        (generated_dir / "stamp").unlink()
++        run(["cmake", "--build", build_dir])
++        check_demo(build_dir)
++        if not (generated_dir / "stamp").is_file():
++            raise AssertionError("rebuild after deleting stamp did not regenerate it")
++        if generation_count(build_dir) != 3:
++            raise AssertionError(
++                "rebuild after deleting stamp should invoke the generator "
++                f"exactly once more (count={generation_count(build_dir)})"
++            )
++
++        # And again, an unchanged build must not rerun the generator.
++        run(["cmake", "--build", build_dir])
++        if generation_count(build_dir) != 3:
++            raise AssertionError(
++                "final unchanged rebuild invoked the generator again "
++                f"(count={generation_count(build_dir)})"
++            )
++
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

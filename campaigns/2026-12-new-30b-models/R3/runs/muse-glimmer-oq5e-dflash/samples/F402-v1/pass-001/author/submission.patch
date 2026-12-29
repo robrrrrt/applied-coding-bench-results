@@ -1,0 +1,187 @@
+diff --git a/solution.py b/solution.py
+index 16501bd..a18d0d1 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,49 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    root = Path(destination).resolve()
++    (root / "bin").mkdir(parents=True, exist_ok=True)
++    (root / "lib").mkdir(parents=True, exist_ok=True)
++    source = Path(__file__).resolve().parent
++
++    lib = root / "lib" / "libanswer.dylib"
++    # Use a relative install name (@rpath) instead of the absolute build-time
++    # path. An absolute install name is baked into the executable's
++    # LC_LOAD_DYLIB command and breaks as soon as the bundle is moved.
++    # @rpath is resolved at runtime through the LC_RPATH entries below.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            "-dynamiclib",
++            str(source / "answer.c"),
++            "-install_name",
++            "@rpath/libanswer.dylib",
++            "-o",
++            str(lib),
++        ],
++        check=True,
++    )
++
++    # Point @rpath at <bundle>/lib relative to the executable itself
++    # (bin/../lib), so lookup stays inside the bundle wherever it is
++    # relocated, regardless of the working directory or spaces in the path.
++    # No DYLD_* environment variables or system-library copies are needed.
++    # Link via -L/-lanswer so the recorded dependency is the dylib's
++    # @rpath install name, not the absolute build-time file path.
++    subprocess.run(
++        [
++            "xcrun",
++            "clang",
++            str(source / "main.c"),
++            "-L",
++            str(root / "lib"),
++            "-lanswer",
++            "-Wl,-rpath,@executable_path/../lib",
++            "-o",
++            str(root / "bin" / "demo"),
++        ],
++        check=True,
++    )
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..fe8db64
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,122 @@
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import build
++
++# The build uses xcrun/clang and dyld load commands, so these tests only
++# run on macOS.
++skip_unless_macos = unittest.skipUnless(sys.platform == "darwin", "requires macOS")
++
++
++def run_demo(executable, cwd=None):
++    """Run *executable* with no DYLD_* variables in its environment."""
++    env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD_")}
++    return subprocess.run(
++        [str(executable)],
++        capture_output=True,
++        text=True,
++        cwd=cwd,
++        env=env,
++    )
++
++
++@skip_unless_macos
++class BuildTests(unittest.TestCase):
++    def test_build_produces_working_executable(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            destination = Path(tmp) / "bundle"
++            build(destination)
++            self.assertTrue((destination / "bin" / "demo").is_file())
++            self.assertTrue((destination / "lib" / "libanswer.dylib").is_file())
++
++            result = run_demo(destination / "bin" / "demo")
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout, "42\n")
++
++    def test_relocated_bundle_works_after_original_is_removed(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            original = Path(tmp) / "original bundle"
++            build(original)
++            self.assertEqual(
++                run_demo(original / "bin" / "demo").stdout, "42\n"
++            )
++
++            # Relocate the whole bundle to a different path containing
++            # spaces, then remove the original location.
++            relocated = Path(tmp) / "some other place" / "moved bundle"
++            relocated.parent.mkdir(parents=True)
++            shutil.move(str(original), str(relocated))
++            self.assertFalse(original.exists())
++
++            # Run from an unrelated working directory, with no DYLD_*
++            # variables set.
++            result = run_demo(
++                relocated / "bin" / "demo", cwd=Path(tmp)
++            )
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout, "42\n")
++
++    def test_build_into_path_with_spaces(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            destination = Path(tmp) / "path with spaces" / "bundle"
++            build(destination)
++            result = run_demo(destination / "bin" / "demo", cwd="/")
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout, "42\n")
++
++    def test_dependency_is_not_an_absolute_build_time_path(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            destination = Path(tmp) / "bundle"
++            build(destination)
++
++            load_output = subprocess.run(
++                ["otool", "-L", str(destination / "bin" / "demo")],
++                capture_output=True,
++                text=True,
++                check=True,
++            ).stdout
++            # The recorded dependency must be resolvable after relocation,
++            # i.e. via @rpath (or @executable_path), not the absolute path
++            # used at build time. Skip otool's header line, which names
++            # the executable being inspected.
++            dependencies = "\n".join(load_output.splitlines()[1:])
++            self.assertIn("@rpath/libanswer.dylib", dependencies)
++            self.assertNotIn(str(destination.resolve()), dependencies)
++            self.assertNotIn(str(destination), dependencies)
++
++            load_commands = subprocess.run(
++                ["otool", "-l", str(destination / "bin" / "demo")],
++                capture_output=True,
++                text=True,
++                check=True,
++            ).stdout
++            self.assertIn("LC_RPATH", load_commands)
++            self.assertIn("@executable_path/../lib", load_commands)
++
++            dylib_output = subprocess.run(
++                ["otool", "-D", str(destination / "lib" / "libanswer.dylib")],
++                capture_output=True,
++                text=True,
++                check=True,
++            ).stdout
++            install_name = "\n".join(dylib_output.splitlines()[1:])
++            self.assertIn("@rpath/libanswer.dylib", install_name)
++            self.assertNotIn(str(destination.resolve()), install_name)
++
++    def test_rebuild_into_same_destination(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            destination = Path(tmp) / "bundle"
++            build(destination)
++            build(destination)  # must not fail on existing directories
++            result = run_demo(destination / "bin" / "demo")
++            self.assertEqual(result.returncode, 0, result.stderr)
++            self.assertEqual(result.stdout, "42\n")
++
++
++if __name__ == "__main__":
++    unittest.main()

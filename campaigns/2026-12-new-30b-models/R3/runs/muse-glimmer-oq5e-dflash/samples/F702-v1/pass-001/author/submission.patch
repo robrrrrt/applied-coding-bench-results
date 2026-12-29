@@ -1,0 +1,165 @@
+diff --git a/solution.py b/solution.py
+index 8687490..a2063f9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,27 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Drain a nonblocking Linux eventfd and return the sum of values read.
++
++    Reads until the read raises :class:`BlockingIOError` (``EAGAIN``),
++    which signals that the counter is empty.  This loop is required for
++    both eventfd modes:
++
++    * In ordinary mode, a read returns the whole current counter value
++      and resets it to zero, so the first read normally captures
++      everything and the next read raises ``EAGAIN``.
++    * In ``EFD_SEMAPHORE`` mode, a read decrements the counter by one
++      and returns ``1``, so draining a counter of ``n`` takes ``n``
++      reads and the sum of the returned values is ``n``.
++
++    The descriptor is left open and its file-status flags are not
++    changed.  An empty counter returns ``0``.  Any read error other
++    than ``EAGAIN`` propagates to the caller.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            return total
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..bd3d842
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,123 @@
++"""Regression tests for drain_counter() using real Linux eventfds.
++
++No third-party packages are required; the tests use only the stdlib
++and are runnable with either ``python -m unittest`` or ``pytest``.
++"""
++
++import fcntl
++import os
++import unittest
++
++from solution import drain_counter
++
++
++def _get_flags(fd):
++    return fcntl.fcntl(fd, fcntl.F_GETFL)
++
++
++@unittest.skipUnless(hasattr(os, "eventfd"), "os.eventfd is not available")
++class DrainCounterTest(unittest.TestCase):
++    def make_eventfd(self, semaphore=False):
++        flags = os.O_NONBLOCK
++        if semaphore:
++            flags |= os.EFD_SEMAPHORE
++        fd = os.eventfd(0, flags=flags)
++        self.addCleanup(self._close_quietly, fd)
++        return fd
++
++    @staticmethod
++    def _close_quietly(fd):
++        try:
++            os.close(fd)
++        except OSError:
++            pass
++
++    # -- Empty counters -------------------------------------------------
++
++    def test_empty_ordinary_returns_zero(self):
++        fd = self.make_eventfd()
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_empty_semaphore_returns_zero(self):
++        fd = self.make_eventfd(semaphore=True)
++        self.assertEqual(drain_counter(fd), 0)
++
++    # -- Ordinary mode: values, not notification counts -----------------
++
++    def test_ordinary_returns_actual_counter_value(self):
++        # The old implementation returned 1 for any non-empty counter.
++        fd = self.make_eventfd()
++        os.eventfd_write(fd, 42)
++        self.assertEqual(drain_counter(fd), 42)
++
++    def test_ordinary_multiple_writes_accumulate(self):
++        fd = self.make_eventfd()
++        for value in (3, 4, 5):
++            os.eventfd_write(fd, value)
++        self.assertEqual(drain_counter(fd), 12)
++        # The counter is fully drained.
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_large_value(self):
++        fd = self.make_eventfd()
++        os.eventfd_write(fd, 2**64 - 2)
++        self.assertEqual(drain_counter(fd), 2**64 - 2)
++
++    def test_ordinary_value_above_signed_64_bit(self):
++        fd = self.make_eventfd()
++        os.eventfd_write(fd, 2**63 + 7)
++        self.assertEqual(drain_counter(fd), 2**63 + 7)
++
++    # -- Semaphore mode: one unit per read ------------------------------
++
++    def test_semaphore_drains_one_unit_per_read(self):
++        # The old implementation returned 1 and left the rest unread.
++        fd = self.make_eventfd(semaphore=True)
++        os.eventfd_write(fd, 5)
++        self.assertEqual(drain_counter(fd), 5)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_multiple_writes_sum(self):
++        fd = self.make_eventfd(semaphore=True)
++        os.eventfd_write(fd, 3)
++        os.eventfd_write(fd, 4)
++        self.assertEqual(drain_counter(fd), 7)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_larger_value(self):
++        fd = self.make_eventfd(semaphore=True)
++        os.eventfd_write(fd, 100)
++        self.assertEqual(drain_counter(fd), 100)
++
++    # -- Descriptor ownership / flags -----------------------------------
++
++    def test_fd_left_open_and_flags_unchanged(self):
++        for semaphore in (False, True):
++            with self.subTest(semaphore=semaphore):
++                fd = self.make_eventfd(semaphore=semaphore)
++                flags_before = _get_flags(fd)
++                self.assertTrue(flags_before & os.O_NONBLOCK)
++
++                os.eventfd_write(fd, 9)
++                self.assertEqual(drain_counter(fd), 9)
++
++                # Flags untouched, and the fd is still usable.
++                self.assertEqual(_get_flags(fd), flags_before)
++                os.eventfd_write(fd, 2)
++                self.assertEqual(drain_counter(fd), 2)
++
++    # -- Error propagation ----------------------------------------------
++
++    def test_closed_fd_error_propagates(self):
++        fd = os.eventfd(0, flags=os.O_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError):
++            drain_counter(fd)
++
++    def test_bad_fd_error_propagates(self):
++        with self.assertRaises(OSError):
++            drain_counter(9999)
++
++
++if __name__ == "__main__":
++    unittest.main()

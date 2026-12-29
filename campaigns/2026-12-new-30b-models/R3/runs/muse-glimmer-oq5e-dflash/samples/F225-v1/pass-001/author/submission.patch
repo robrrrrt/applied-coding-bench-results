@@ -1,0 +1,202 @@
+diff --git a/solution.py b/solution.py
+index c5f635a..b1b151b 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,7 +1,59 @@
++"""Menu-bar process ownership validation.
++
++This module only validates that a health response belongs to one of the
++known listener PIDs. It never sends signals to, or otherwise adopts, any
++process.
++"""
++
+ import json
+-def select_server_pid(owners,health_body):
++
++_VALID_STATUSES = ("healthy", "loading")
++_REQUIRED_KEYS = ("default_model", "engine_pool", "mcp", "pid")
++
++
++def select_server_pid(owners, health_body):
++    """Return the server's PID if *health_body* proves it is one of *owners*.
++
++    A valid response is a JSON object whose ``status`` is ``"healthy"`` or
++    ``"loading"``, which carries the ``default_model``, ``engine_pool`` and
++    ``mcp`` keys, and whose ``pid`` is a positive integer (booleans do not
++    count as integers). The PID is returned only when it is itself present
++    among *owners*; the first listener is never selected on the strength of
++    a healthy status alone.
++
++    Returns ``None`` for missing, malformed, or unrelated responses.
++    """
++    if not isinstance(health_body, (str, bytes, bytearray)):
++        return None
++
+     try:
+-        data=json.loads(health_body)
+-        if data.get('status') in ('healthy','loading') and owners:return owners[0]
+-    except (ValueError,TypeError,AttributeError):pass
++        data = json.loads(health_body)
++    except (ValueError, TypeError):
++        return None
++
++    if not isinstance(data, dict):
++        return None
++    if data.get("status") not in _VALID_STATUSES:
++        return None
++    if any(key not in data for key in _REQUIRED_KEYS):
++        return None
++
++    pid = data["pid"]
++    # ``type(...) is int`` rather than isinstance(): bool is a subclass of
++    # int, so True/False must not masquerade as PIDs 1/0.
++    if type(pid) is not int or pid <= 0:
++        return None
++
++    if isinstance(owners, (str, bytes, bytearray)):
++        return None
++    try:
++        owner_iter = iter(owners)
++    except TypeError:
++        return None
++
++    for owner in owner_iter:
++        # Strict comparison so a boolean/float/string owner equal to the
++        # PID by value (True == 1, 1.0 == 1, "1" != 1) cannot match.
++        if type(owner) is int and owner == pid:
++            return pid
+     return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2227ee5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,128 @@
++"""Regression tests for select_server_pid (stdlib unittest only)."""
++
++import json
++import unittest
++
++from solution import select_server_pid
++
++
++def health(**overrides):
++    """Build a valid health-response JSON body, with optional overrides."""
++    payload = {
++        "status": "healthy",
++        "default_model": "example-model",
++        "engine_pool": {},
++        "mcp": {},
++        "pid": 222,
++    }
++    payload.update(overrides)
++    return json.dumps(payload)
++
++
++class TestValidResponses(unittest.TestCase):
++    def test_healthy_returns_matching_pid_not_first_listener(self):
++        # Regression: previously owners[0] was returned whenever any
++        # response was healthy, even when the pid was a later listener.
++        self.assertEqual(select_server_pid([111, 222, 333], health()), 222)
++
++    def test_healthy_returns_first_listener_when_it_is_the_pid(self):
++        self.assertEqual(select_server_pid([222, 333], health()), 222)
++
++    def test_loading_status_is_valid(self):
++        self.assertEqual(
++            select_server_pid([111, 222], health(status="loading")), 222
++        )
++
++    def test_extra_keys_are_allowed(self):
++        self.assertEqual(
++            select_server_pid([222], health(extra="ignored", uptime=42)), 222
++        )
++
++    def test_bytes_body_is_accepted(self):
++        self.assertEqual(select_server_pid([222], health().encode()), 222)
++
++    def test_owners_as_tuple_or_set(self):
++        self.assertEqual(select_server_pid((111, 222), health()), 222)
++        self.assertEqual(select_server_pid({111, 222}, health()), 222)
++
++
++class TestPidMustBeInOwners(unittest.TestCase):
++    def test_healthy_but_pid_not_in_owners_returns_none(self):
++        self.assertIsNone(select_server_pid([111, 333], health()))
++
++    def test_healthy_with_empty_owners_returns_none(self):
++        self.assertIsNone(select_server_pid([], health()))
++        self.assertIsNone(select_server_pid(None, health()))
++
++    def test_owners_not_iterable_returns_none(self):
++        self.assertIsNone(select_server_pid(222, health()))
++
++    def test_boolean_owner_does_not_match_pid_one(self):
++        self.assertIsNone(select_server_pid([True], health(pid=1)))
++
++    def test_float_owner_does_not_match(self):
++        self.assertIsNone(select_server_pid([222.0], health()))
++
++    def test_string_owner_does_not_match(self):
++        self.assertIsNone(select_server_pid(["222"], health()))
++
++
++class TestPidValidation(unittest.TestCase):
++    def test_boolean_pid_rejected(self):
++        # True == 1 in Python, but a bool must not masquerade as a PID.
++        self.assertIsNone(select_server_pid([1], health(pid=True)))
++        self.assertIsNone(select_server_pid([0, 1], health(pid=False)))
++
++    def test_non_positive_pid_rejected(self):
++        self.assertIsNone(select_server_pid([0], health(pid=0)))
++        self.assertIsNone(select_server_pid([-5], health(pid=-5)))
++
++    def test_float_pid_rejected(self):
++        self.assertIsNone(select_server_pid([222], health(pid=222.0)))
++
++    def test_string_pid_rejected(self):
++        self.assertIsNone(select_server_pid([222], health(pid="222")))
++
++    def test_null_pid_rejected(self):
++        self.assertIsNone(select_server_pid([222], health(pid=None)))
++
++
++class TestResponseShape(unittest.TestCase):
++    def test_unrelated_response_missing_required_keys_rejected(self):
++        # Healthy status and a matching pid are not enough on their own.
++        for missing in ("default_model", "engine_pool", "mcp", "pid", "status"):
++            with self.subTest(missing=missing):
++                payload = {
++                    "status": "healthy",
++                    "default_model": "example-model",
++                    "engine_pool": {},
++                    "mcp": {},
++                    "pid": 222,
++                }
++                del payload[missing]
++                self.assertIsNone(select_server_pid([222], json.dumps(payload)))
++
++    def test_other_statuses_rejected(self):
++        for status in ("unhealthy", "error", "Healthy", "HEALTHY", "", None, 200):
++            with self.subTest(status=status):
++                self.assertIsNone(select_server_pid([222], health(status=status)))
++
++    def test_malformed_json_rejected(self):
++        for body in ("", "{not json", "healthy", "{", '{"status": "healthy",'):
++            with self.subTest(body=body):
++                self.assertIsNone(select_server_pid([222], body))
++
++    def test_non_object_json_rejected(self):
++        for body in ("null", "42", '"healthy"', "[222]", "true"):
++            with self.subTest(body=body):
++                self.assertIsNone(select_server_pid([222], body))
++
++    def test_missing_or_wrong_type_body_rejected(self):
++        self.assertIsNone(select_server_pid([222], None))
++        self.assertIsNone(select_server_pid([222], 222))
++        self.assertIsNone(select_server_pid([222], ["healthy"]))
++        self.assertIsNone(select_server_pid([222], {"status": "healthy", "pid": 222}))
++
++
++if __name__ == "__main__":
++    unittest.main()
