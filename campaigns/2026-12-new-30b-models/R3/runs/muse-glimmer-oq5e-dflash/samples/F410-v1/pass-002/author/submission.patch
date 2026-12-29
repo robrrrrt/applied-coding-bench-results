@@ -1,0 +1,254 @@
+diff --git a/solution.py b/solution.py
+index 7dd83c8..fe56629 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,47 @@
++"""Path -> file-identity index maintained from recorded rename events.
++
++Events fed to :meth:`RenameIndex.feed` are tuples::
++
++    (kind, cookie, path, identity)
++
++where ``kind`` is ``"from"`` (a file left ``path``) or ``"to"`` (a file
++arrived at ``path``).  A ``"from"`` and its matching ``"to"`` share a
++``cookie``; pairs may interleave with other cookies and may span multiple
++``feed`` calls, so departures are retained keyed by cookie until the
++matching arrival, a later ``flush``, or the end of the index's life --
++never merely until the next event.
++"""
++
++
+ class RenameIndex:
+-    def __init__(self,initial):self.files=dict(initial);self.pending=None
+-    def feed(self,events):
+-        for kind,cookie,path,identity in events:
+-            if kind=='from':self.pending=self.files.pop(path,None)
+-            else:
+-                self.files[path]=self.pending if self.pending is not None else identity
+-                self.pending=None
+-    def flush(self):self.pending=None
++    def __init__(self, initial):
++        # Copy so later updates to the index (or to the caller's mapping)
++        # never leak into each other.
++        self.files = dict(initial)
++        # cookie -> identity for departures awaiting a matching "to".
++        self.pending = {}
++
++    def feed(self, events):
++        for kind, cookie, path, identity in events:
++            if kind == 'from':
++                # Remove the path immediately. Retain the identity of the
++                # file that was there, keyed by cookie; if the path was
++                # not tracked, fall back to the identity supplied with
++                # the event so a matching "to" can still be recognised.
++                if path in self.files:
++                    self.pending[cookie] = self.files.pop(path)
++                else:
++                    self.pending[cookie] = identity
++            else:  # 'to'
++                if cookie in self.pending:
++                    # Matched departure: move the retained identity.
++                    self.files[path] = self.pending.pop(cookie)
++                else:
++                    # Unmatched arrival (e.g. moved in from outside the
++                    # watched tree): use the identity supplied with it.
++                    self.files[path] = identity
++
++    def flush(self):
++        # Forget all unmatched departures. Paths already removed by
++        # their "from" events stay removed.
++        self.pending.clear()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a2af80b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,188 @@
++import unittest
++
++from solution import RenameIndex
++
++# Supplied identity on a *matched* "to" must be ignored in favour of the
++# identity retained by its "from"; using a distinct placeholder makes
++# that precedence observable (and catches adjacency / last-pending bugs).
++IGNORED = "ignored-supplied"
++
++
++class RenameIndexTest(unittest.TestCase):
++    def test_simple_adjacent_rename(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 1, "/c", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/b": "id-b", "/c": "id-a"})
++
++    def test_from_removes_path_immediately(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([("from", 1, "/a", "id-a")])
++        # Departure is visible before any matching "to" arrives.
++        self.assertEqual(index.files, {})
++
++    def test_interleaved_cookies_match_by_cookie_not_adjacency(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("from", 2, "/b", "id-b"),
++            # Arrivals in reverse order; each must take its own cookie's
++            # identity, not the most recent departure's.
++            ("to", 2, "/y", IGNORED),
++            ("to", 1, "/x", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/x": "id-a", "/y": "id-b"})
++
++    def test_interleaved_cookies_in_order(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("from", 2, "/b", "id-b"),
++            ("to", 1, "/x", IGNORED),
++            ("to", 2, "/y", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/x": "id-a", "/y": "id-b"})
++
++    def test_pair_spans_feed_calls(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([("from", 1, "/a", "id-a")])
++        self.assertEqual(index.files, {})
++        index.feed([("to", 1, "/moved", IGNORED)])
++        self.assertEqual(index.files, {"/moved": "id-a"})
++
++    def test_interleaved_pairs_spanning_multiple_feeds(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b", "/c": "id-c"})
++        index.feed([("from", 1, "/a", "id-a")])
++        index.feed([
++            ("from", 2, "/b", "id-b"),
++            ("to", 1, "/a2", IGNORED),
++        ])
++        index.feed([("to", 2, "/b2", IGNORED)])
++        self.assertEqual(
++            index.files,
++            {"/c": "id-c", "/a2": "id-a", "/b2": "id-b"},
++        )
++
++    def test_unmatched_to_uses_supplied_identity(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([("to", 99, "/new", "id-new")])
++        self.assertEqual(index.files, {"/a": "id-a", "/new": "id-new"})
++
++    def test_unmatched_to_between_interleaved_pair(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 42, "/incoming", "id-incoming"),
++            ("to", 1, "/dest", IGNORED),
++        ])
++        self.assertEqual(
++            index.files,
++            {"/incoming": "id-incoming", "/dest": "id-a"},
++        )
++
++    def test_flush_forgets_unmatched_departures(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([("from", 1, "/a", "id-a")])
++        index.flush()
++        # The departure stays removed, and a late "to" with the old
++        # cookie is unmatched: it uses its own supplied identity.
++        self.assertEqual(index.files, {"/b": "id-b"})
++        index.feed([("to", 1, "/late", "id-supplied")])
++        self.assertEqual(index.files, {"/b": "id-b", "/late": "id-supplied"})
++
++    def test_flush_forgets_all_pending_departures(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("from", 2, "/b", "id-b"),
++        ])
++        index.flush()
++        self.assertEqual(index.files, {})
++        # Both cookies are forgotten, so both late arrivals are unmatched.
++        index.feed([
++            ("to", 1, "/x", "id-supplied-1"),
++            ("to", 2, "/y", "id-supplied-2"),
++        ])
++        self.assertEqual(
++            index.files,
++            {"/x": "id-supplied-1", "/y": "id-supplied-2"},
++        )
++
++    def test_flush_without_pending_is_noop(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.flush()
++        self.assertEqual(index.files, {"/a": "id-a"})
++
++    def test_initial_input_not_mutated(self):
++        initial = {"/a": "id-a", "/b": "id-b"}
++        snapshot = dict(initial)
++        index = RenameIndex(initial)
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 1, "/c", IGNORED),
++            ("to", 2, "/d", "id-d"),
++        ])
++        index.flush()
++        self.assertEqual(initial, snapshot)
++        # Mutating the index must not leak back into the caller's dict.
++        self.assertIsNot(index.files, initial)
++
++    def test_falsy_identity_is_retained(self):
++        # Identity 0 must not be mistaken for "no pending departure",
++        # and the matched "to" must use it rather than its supplied value.
++        index = RenameIndex({"/a": 0})
++        index.feed([
++            ("from", 1, "/a", 0),
++            ("to", 1, "/b", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/b": 0})
++
++    def test_cookie_reusable_after_pair_completes(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 1, "/b", IGNORED),
++            ("from", 1, "/b", "id-a"),
++            ("to", 1, "/c", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/c": "id-a"})
++
++    def test_second_to_with_same_cookie_is_unmatched(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 1, "/b", IGNORED),
++            ("to", 1, "/c", "id-other"),
++        ])
++        self.assertEqual(index.files, {"/b": "id-a", "/c": "id-other"})
++
++    def test_to_overwrites_destination_path(self):
++        index = RenameIndex({"/a": "id-a", "/b": "id-b"})
++        index.feed([
++            ("from", 1, "/a", "id-a"),
++            ("to", 1, "/b", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/b": "id-a"})
++
++    def test_feed_accepts_generator_and_empty_feed_is_noop(self):
++        index = RenameIndex({"/a": "id-a"})
++        index.feed(iter([]))
++        self.assertEqual(index.files, {"/a": "id-a"})
++        index.feed(iter([("from", 1, "/a", "id-a"), ("to", 1, "/b", IGNORED)]))
++        self.assertEqual(index.files, {"/b": "id-a"})
++
++    def test_from_unknown_path_then_matching_to(self):
++        # A departure for a path that was not tracked still retains the
++        # identity supplied with the "from" for its matching "to".
++        index = RenameIndex({})
++        index.feed([
++            ("from", 3, "/untracked", "id-x"),
++            ("to", 3, "/dest", IGNORED),
++        ])
++        self.assertEqual(index.files, {"/dest": "id-x"})
++
++
++if __name__ == "__main__":
++    unittest.main()

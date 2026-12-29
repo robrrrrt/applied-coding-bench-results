@@ -1,0 +1,315 @@
+diff --git a/Solution.swift b/Solution.swift
+index 8741628..a438c4f 100644
+--- a/Solution.swift
++++ b/Solution.swift
+@@ -1,7 +1,95 @@
+ import AppKit
+ import Carbon
++
++/// Decides whether the menu-bar app should actually terminate.
++///
++/// An explicit in-app quit always terminates. Otherwise termination is
++/// allowed only for a genuine system-initiated quit: a core
++/// `kAEQuitApplication` (`'aevt'`/`'quit'`) Apple event carrying a
++/// documented system quit reason in its `kAEQuitReason` (`'why?'`)
++/// entry, whether that entry was supplied as a parameter or as an
++/// attribute.
++///
++/// The documented reasons are the four values listed for
++/// `kAEQuitReason` in `AERegistry.h`:
++///
++/// - `kAEQuitAll` (`'quia'`) — quit all applications
++/// - `kAEShutDown` (`'shut'`) — system shutdown
++/// - `kAERestart` (`'rest'`) — system restart
++/// - `kAEReallyLogOut` (`'rlgo'`) — real logout
++///
++/// In particular, plain `kAELogOut` (`'logo'`) is *not* a documented
++/// quit reason and does not terminate the app, and neither do ordinary
++/// Dock / AppleScript quits, which carry no `kAEQuitReason` at all.
+ enum QuitPolicy {
+     static func shouldTerminate(explicit: Bool, event: NSAppleEventDescriptor?) -> Bool {
+-        return explicit
++        if explicit {
++            return true
++        }
++
++        guard let event,
++              event.eventClass == AEEventClass(kCoreEventClass),
++              event.eventID == AEEventID(kAEQuitApplication)
++        else {
++            return false
++        }
++
++        let keyword = AEKeyword(kAEQuitReason)
++        let candidates: [NSAppleEventDescriptor?] = [
++            event.paramDescriptor(forKeyword: keyword),
++            event.attributeDescriptor(forKeyword: keyword),
++        ]
++        return candidates.compactMap { $0.flatMap(quitReasonCode(from:)) }
++            .contains { systemQuitReasons.contains($0) }
++    }
++
++    private static let systemQuitReasons: Set<OSType> = [
++        OSType(kAEQuitAll),
++        OSType(kAEShutDown),
++        OSType(kAERestart),
++        OSType(kAEReallyLogOut),
++    ]
++
++    /// Extracts the four-character reason code from a `kAEQuitReason`
++    /// descriptor, whatever numeric encoding it uses.
++    ///
++    /// Real senders encode the reason as an enumerated value, but the
++    /// same code may also arrive as a `typeType` or integer descriptor.
++    /// Text, boolean, list and record descriptors carry no reason code
++    /// and yield `nil`.
++    private static func quitReasonCode(from descriptor: NSAppleEventDescriptor) -> OSType? {
++        switch descriptor.descriptorType {
++        case typeEnumerated:
++            return descriptor.enumCodeValue
++        case typeType:
++            return descriptor.typeCodeValue
++        case typeSInt32:
++            return OSType(bitPattern: descriptor.int32Value)
++        case typeSInt64:
++            // No int64 accessor exists; decode the eight big-endian
++            // bytes and keep the low four, as the code is an OSType.
++            let data = descriptor.data
++            guard data.count == 8 else { return nil }
++            var value: UInt64 = 0
++            for byte in data {
++                value = (value << 8) | UInt64(byte)
++            }
++            return OSType(truncatingIfNeeded: value)
++        default:
++            // Any other descriptor can still carry the code as a raw
++            // four-byte big-endian payload, but containers and text do
++            // not: a four-character string is UTF-16 data, not an
++            // OSType, and must not be mistaken for a reason.
++            if descriptor.isRecordDescriptor || descriptor.descriptorType == typeAEList {
++                return nil
++            }
++            let data = descriptor.data
++            guard data.count == 4 else { return nil }
++            var value: UInt32 = 0
++            for byte in data {
++                value = (value << 8) | UInt32(byte)
++            }
++            return OSType(value)
++        }
+     }
+ }
+diff --git a/Tests/QuitPolicyTests.swift b/Tests/QuitPolicyTests.swift
+new file mode 100644
+index 0000000..c62b302
+--- /dev/null
++++ b/Tests/QuitPolicyTests.swift
+@@ -0,0 +1,208 @@
++import AppKit
++import Carbon
++import XCTest
++
++/// Regression tests for `QuitPolicy.shouldTerminate(explicit:event:)`.
++///
++/// These construct real `NSAppleEventDescriptor` values with the macOS
++/// SDK, exactly as a system-initiated quit would arrive — no Dock or
++/// logout automation is involved.
++final class QuitPolicyTests: XCTestCase {
++    // MARK: - Helpers
++
++    private func makeEvent(
++        eventClass: AEEventClass = AEEventClass(kCoreEventClass),
++        eventID: AEEventID = AEEventID(kAEQuitApplication)
++    ) -> NSAppleEventDescriptor {
++        NSAppleEventDescriptor(
++            eventClass: eventClass,
++            eventID: eventID,
++            targetDescriptor: nil,
++            returnID: AEReturnID(-1),
++            transactionID: AETransactionID(0)
++        )
++    }
++
++    /// A core quit event carrying `reason` as a parameter, encoded the
++    /// way system senders encode it: as an enumerated value.
++    private func quitEventWithParamReason(_ reason: OSType) -> NSAppleEventDescriptor {
++        let event = makeEvent()
++        event.setParam(
++            NSAppleEventDescriptor(enumCode: reason),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        return event
++    }
++
++    /// A core quit event carrying `reason` as an attribute.
++    private func quitEventWithAttributeReason(_ reason: OSType) -> NSAppleEventDescriptor {
++        let event = makeEvent()
++        event.setAttribute(
++            NSAppleEventDescriptor(enumCode: reason),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        return event
++    }
++
++    private let documentedReasons: [OSType] = [
++        OSType(kAEQuitAll),
++        OSType(kAEShutDown),
++        OSType(kAERestart),
++        OSType(kAEReallyLogOut),
++    ]
++
++    // MARK: - Explicit quits
++
++    func testExplicitQuitAlwaysTerminates() {
++        XCTAssertTrue(QuitPolicy.shouldTerminate(explicit: true, event: nil))
++        XCTAssertTrue(QuitPolicy.shouldTerminate(explicit: true, event: makeEvent()))
++        XCTAssertTrue(QuitPolicy.shouldTerminate(explicit: true, event: quitEventWithParamReason(OSType(kAELogOut))))
++    }
++
++    // MARK: - System quits: documented reasons
++
++    func testDocumentedReasonsAsParameterTerminate() {
++        for reason in documentedReasons {
++            XCTAssertTrue(
++                QuitPolicy.shouldTerminate(explicit: false, event: quitEventWithParamReason(reason)),
++                "parameter reason \(reason) should terminate"
++            )
++        }
++    }
++
++    func testDocumentedReasonsAsAttributeTerminate() {
++        for reason in documentedReasons {
++            XCTAssertTrue(
++                QuitPolicy.shouldTerminate(explicit: false, event: quitEventWithAttributeReason(reason)),
++                "attribute reason \(reason) should terminate"
++            )
++        }
++    }
++
++    func testDocumentedReasonsInOtherNumericEncodingsTerminate() {
++        // The reason is an OSType; it may arrive as an integer or a
++        // type-code descriptor instead of an enumerated one.
++        for reason in documentedReasons {
++            let asInt32 = makeEvent()
++            asInt32.setParam(
++                NSAppleEventDescriptor(int32: Int32(bitPattern: UInt32(reason))),
++                forKeyword: AEKeyword(kAEQuitReason)
++            )
++            XCTAssertTrue(
++                QuitPolicy.shouldTerminate(explicit: false, event: asInt32),
++                "int32 reason \(reason) should terminate"
++            )
++
++            let asTypeCode = makeEvent()
++            asTypeCode.setAttribute(
++                NSAppleEventDescriptor(typeCode: reason),
++                forKeyword: AEKeyword(kAEQuitReason)
++            )
++            XCTAssertTrue(
++                QuitPolicy.shouldTerminate(explicit: false, event: asTypeCode),
++                "typeCode reason \(reason) should terminate"
++            )
++        }
++    }
++
++    func testValidAttributeTerminatesEvenWhenParameterIsUnknown() {
++        let event = makeEvent()
++        event.setParam(
++            NSAppleEventDescriptor(enumCode: OSType(0x78787878)), // 'xxxx'
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        event.setAttribute(
++            NSAppleEventDescriptor(enumCode: OSType(kAEShutDown)),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        XCTAssertTrue(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    // MARK: - Ordinary quits and missing events
++
++    func testMissingEventDoesNotTerminate() {
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: nil))
++    }
++
++    func testQuitWithoutReasonDoesNotTerminate() {
++        // Ordinary Dock / AppleScript quits carry no kAEQuitReason.
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: makeEvent()))
++    }
++
++    func testQuitWithUnrelatedParameterDoesNotTerminate() {
++        let event = makeEvent()
++        event.setParam(
++            NSAppleEventDescriptor(enumCode: OSType(kAEShutDown)),
++            forKeyword: AEKeyword(kAEQuitPreserveState)
++        )
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    // MARK: - Unknown reasons
++
++    func testUndocumentedReasonsDoNotTerminate() {
++        let undocumented: [OSType] = [
++            OSType(kAELogOut),               // 'logo' — plain logout, not a real logout
++            OSType(kAESleep),                // 'slep'
++            OSType(kAEShowShutdownDialog),   // 'rsdn'
++            OSType(kAEShowRestartDialog),    // 'rrst'
++            OSType(0x78787878),              // 'xxxx'
++            OSType(0),
++        ]
++        for reason in undocumented {
++            XCTAssertFalse(
++                QuitPolicy.shouldTerminate(explicit: false, event: quitEventWithParamReason(reason)),
++                "parameter reason \(reason) should not terminate"
++            )
++            XCTAssertFalse(
++                QuitPolicy.shouldTerminate(explicit: false, event: quitEventWithAttributeReason(reason)),
++                "attribute reason \(reason) should not terminate"
++            )
++        }
++    }
++
++    func testIntegerReasonOutsideDocumentedSetDoesNotTerminate() {
++        let event = makeEvent()
++        event.setParam(NSAppleEventDescriptor(int32: 42), forKeyword: AEKeyword(kAEQuitReason))
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    func testStringReasonDoesNotTerminate() {
++        // A four-character string is text, not an OSType reason code.
++        let event = makeEvent()
++        event.setParam(NSAppleEventDescriptor(string: "shut"), forKeyword: AEKeyword(kAEQuitReason))
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    // MARK: - Wrong event class / ID
++
++    func testDocumentedReasonWithWrongEventIDDoesNotTerminate() {
++        let event = makeEvent(eventID: AEEventID(kAEOpenApplication))
++        event.setParam(
++            NSAppleEventDescriptor(enumCode: OSType(kAEShutDown)),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    func testDocumentedReasonWithWrongEventClassDoesNotTerminate() {
++        let event = makeEvent(eventClass: AEEventClass(0x78787878)) // 'xxxx'
++        event.setParam(
++            NSAppleEventDescriptor(enumCode: OSType(kAEShutDown)),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++
++    func testDocumentedReasonWithWrongClassAndIDDoesNotTerminate() {
++        let event = makeEvent(
++            eventClass: AEEventClass(0x78787878),
++            eventID: AEEventID(kAEOpenApplication)
++        )
++        event.setAttribute(
++            NSAppleEventDescriptor(enumCode: OSType(kAEReallyLogOut)),
++            forKeyword: AEKeyword(kAEQuitReason)
++        )
++        XCTAssertFalse(QuitPolicy.shouldTerminate(explicit: false, event: event))
++    }
++}

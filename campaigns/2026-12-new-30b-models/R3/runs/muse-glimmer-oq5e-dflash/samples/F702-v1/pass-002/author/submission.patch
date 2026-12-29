@@ -1,0 +1,181 @@
+diff --git a/solution.py b/solution.py
+index 8687490..24ae10a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,23 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Drain a nonblocking Linux eventfd and return the sum of values read.
++
++    In ordinary mode each successful read returns the accumulated counter
++    and resets it to zero, so the next read raises ``BlockingIOError``.
++    In ``EFD_SEMAPHORE`` mode each successful read returns 1 and
++    decrements the counter by 1, so reads must be repeated until
++    ``BlockingIOError`` to drain the whole counter. Summing every value
++    read therefore yields the counter's total in both modes.
++
++    The descriptor is left open and its flags are not modified. An empty
++    counter returns 0. Errors other than ``BlockingIOError`` (EAGAIN)
++    propagate to the caller.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            return total
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..1c898f0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,143 @@
++import fcntl
++import os
++import unittest
++
++from solution import drain_counter
++
++# Linux-only eventfd support is required for these integration tests.
++requires_eventfd = unittest.skipUnless(
++    hasattr(os, "eventfd") and hasattr(os, "eventfd_read"),
++    "os.eventfd is not available",
++)
++
++
++@requires_eventfd
++class DrainCounterTests(unittest.TestCase):
++    def make_eventfd(self, initial=0, flags=os.EFD_NONBLOCK):
++        fd = os.eventfd(initial, flags)
++        self.addCleanup(os.close, fd)
++        return fd
++
++    # -- ordinary mode -------------------------------------------------
++
++    def test_empty_ordinary_counter_returns_zero(self):
++        fd = self.make_eventfd(0)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_ordinary_returns_counter_value_not_notification_count(self):
++        # Regression: the old implementation returned 1 for any
++        # successful read, regardless of the counter value.
++        fd = self.make_eventfd(0)
++        os.eventfd_write(fd, 42)
++        self.assertEqual(drain_counter(fd), 42)
++
++    def test_ordinary_accumulates_multiple_writes(self):
++        fd = self.make_eventfd(0)
++        os.eventfd_write(fd, 5)
++        os.eventfd_write(fd, 7)
++        self.assertEqual(drain_counter(fd), 12)
++
++    def test_ordinary_uses_initial_value(self):
++        fd = self.make_eventfd(99)
++        self.assertEqual(drain_counter(fd), 99)
++
++    def test_ordinary_large_unsigned_64_bit_value(self):
++        # Values above 2**32 (and with distinct bytes) must be returned
++        # as unsigned 64-bit integers, not truncated or byte-swapped.
++        fd = self.make_eventfd(0)
++        os.eventfd_write(fd, 0x0102030405060708)
++        self.assertEqual(drain_counter(fd), 0x0102030405060708)
++
++    def test_ordinary_maximum_writable_uint64_value(self):
++        # The kernel reserves 0xffffffffffffffff and rejects writes of
++        # that value (EINVAL); the largest value that can be stored
++        # via a write is 2**64 - 2.
++        fd = self.make_eventfd(0)
++        os.eventfd_write(fd, (1 << 64) - 2)
++        self.assertEqual(drain_counter(fd), (1 << 64) - 2)
++
++    def test_ordinary_drain_resets_counter(self):
++        fd = self.make_eventfd(0)
++        os.eventfd_write(fd, 10)
++        self.assertEqual(drain_counter(fd), 10)
++        self.assertEqual(drain_counter(fd), 0)
++
++    # -- semaphore mode ------------------------------------------------
++
++    def test_empty_semaphore_counter_returns_zero(self):
++        fd = self.make_eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_drains_every_unit(self):
++        # Regression: a single read only decrements a semaphore counter
++        # by one and always returns 1, so draining requires looping
++        # until EAGAIN.
++        fd = self.make_eventfd(3, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        self.assertEqual(drain_counter(fd), 3)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_accumulates_writes(self):
++        fd = self.make_eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        os.eventfd_write(fd, 4)
++        os.eventfd_write(fd, 2)
++        self.assertEqual(drain_counter(fd), 6)
++
++    def test_semaphore_large_counter(self):
++        fd = self.make_eventfd(0, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        os.eventfd_write(fd, 100)
++        self.assertEqual(drain_counter(fd), 100)
++        self.assertEqual(drain_counter(fd), 0)
++
++    def test_semaphore_write_of_large_value_is_summed(self):
++        # In semaphore mode, a write adds to the counter and each read
++        # returns 1; the drained total is the number of units.
++        fd = self.make_eventfd(1, os.EFD_NONBLOCK | os.EFD_SEMAPHORE)
++        os.eventfd_write(fd, 41)
++        self.assertEqual(drain_counter(fd), 42)
++
++    # -- descriptor handling -------------------------------------------
++
++    def test_leaves_descriptor_open_and_usable(self):
++        for flags in (os.EFD_NONBLOCK, os.EFD_NONBLOCK | os.EFD_SEMAPHORE):
++            with self.subTest(flags=flags):
++                fd = self.make_eventfd(5, flags)
++                self.assertEqual(drain_counter(fd), 5)
++                # Still open: writing and draining again must work.
++                os.eventfd_write(fd, 2)
++                self.assertEqual(drain_counter(fd), 2)
++
++    def test_does_not_change_descriptor_flags(self):
++        for flags in (
++            os.EFD_NONBLOCK,
++            os.EFD_NONBLOCK | os.EFD_CLOEXEC,
++            os.EFD_NONBLOCK | os.EFD_SEMAPHORE,
++        ):
++            with self.subTest(flags=flags):
++                fd = self.make_eventfd(3, flags)
++                before = fcntl.fcntl(fd, fcntl.F_GETFL)
++                self.assertEqual(drain_counter(fd), 3)
++                self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), before)
++
++    def test_empty_drain_does_not_change_flags(self):
++        fd = self.make_eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
++        before = fcntl.fcntl(fd, fcntl.F_GETFL)
++        self.assertEqual(drain_counter(fd), 0)
++        self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL), before)
++
++    # -- error handling -------------------------------------------------
++
++    def test_closed_descriptor_error_propagates(self):
++        fd = os.eventfd(0, os.EFD_NONBLOCK)
++        os.close(fd)
++        with self.assertRaises(OSError):
++            drain_counter(fd)
++
++    def test_invalid_descriptor_error_propagates(self):
++        # Python validates negative descriptors itself (ValueError);
++        # either way, the error must not be swallowed as "empty".
++        with self.assertRaises(ValueError):
++            drain_counter(-1)
++
++
++if __name__ == "__main__":
++    unittest.main()

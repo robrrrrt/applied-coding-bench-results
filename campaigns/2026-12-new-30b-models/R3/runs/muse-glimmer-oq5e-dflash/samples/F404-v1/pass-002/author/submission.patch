@@ -1,0 +1,250 @@
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..a8010e9
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,13 @@
++CC ?= cc
++CFLAGS ?= -std=c99 -Wall -Wextra -Wpedantic -O2
++
++test: test_ticks_to_ns
++	./test_ticks_to_ns
++
++test_ticks_to_ns: solution.c test_ticks_to_ns.c
++	$(CC) $(CFLAGS) solution.c test_ticks_to_ns.c -o $@
++
++clean:
++	rm -f test_ticks_to_ns
++
++.PHONY: test clean
+diff --git a/solution.c b/solution.c
+index 92685c6..51f7a29 100644
+--- a/solution.c
++++ b/solution.c
+@@ -1,4 +1,50 @@
+ #include <stdint.h>
++
++/*
++ * Return floor(ticks * numer / denom) as a uint64_t.
++ *
++ * Preconditions (per the interface contract): numer and denom are
++ * positive 32-bit integers, and the exact result fits in a uint64_t.
++ * The intermediate product ticks * numer does not necessarily fit in
++ * a uint64_t, so it must not be formed directly, and no floating
++ * point is used (which would lose precision for large values).
++ *
++ * Instead, ticks is split into 32-bit halves. Each half times the
++ * 32-bit numerator fits in a uint64_t, giving the product as three
++ * 32-bit limbs (the product is < 2^96). The product is then divided
++ * by denom with ordinary base-2^32 long division: the running
++ * remainder is always < denom, so (rem << 32) | limb always fits in
++ * a uint64_t and each quotient limb fits in a uint32_t.
++ *
++ * The top quotient limb is zero whenever the result fits in a
++ * uint64_t, as guaranteed by the contract, so the result is the
++ * low two quotient limbs.
++ */
+ uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom) {
+-    return ticks * numer / denom;
++    uint32_t t_lo = (uint32_t)ticks;
++    uint32_t t_hi = (uint32_t)(ticks >> 32);
++
++    uint64_t p_lo = (uint64_t)t_lo * numer;
++    uint64_t p_hi = (uint64_t)t_hi * numer;
++
++    /* Product limbs, least significant first. p_hi is shifted by
++     * 32 bits relative to p_lo, so its low half joins p_lo's high
++     * half in limb 1, and its high half is limb 2 (plus any carry
++     * from limb 1). */
++    uint32_t limbs[3];
++    uint64_t limb1_sum = (uint64_t)(uint32_t)(p_lo >> 32) +
++                         (uint64_t)(uint32_t)p_hi;
++    limbs[0] = (uint32_t)p_lo;
++    limbs[1] = (uint32_t)limb1_sum;
++    limbs[2] = (uint32_t)(p_hi >> 32) + (uint32_t)(limb1_sum >> 32);
++
++    uint32_t quot[3];
++    uint64_t rem = 0;
++    for (int i = 2; i >= 0; i--) {
++        uint64_t cur = (rem << 32) | (uint64_t)limbs[i];
++        quot[i] = (uint32_t)(cur / denom);
++        rem = cur % denom;
++    }
++
++    return ((uint64_t)quot[1] << 32) | (uint64_t)quot[0];
+ }
+diff --git a/test_ticks_to_ns.c b/test_ticks_to_ns.c
+new file mode 100644
+index 0000000..5f6f23e
+--- /dev/null
++++ b/test_ticks_to_ns.c
+@@ -0,0 +1,169 @@
++/*
++ * Regression tests for ticks_to_ns().
++ *
++ * Build and run (solution.c is the library's single translation unit):
++ *     cc -std=c99 -Wall -Wextra -Wpedantic -O2 \
++ *         solution.c test_ticks_to_ns.c -o test_ticks_to_ns
++ *     ./test_ticks_to_ns
++ * or simply: make test
++ *
++ * The hand-picked cases include inputs whose intermediate product
++ * ticks * numer overflows uint64_t while the exact result still
++ * fits -- the bug the limb-division implementation fixes -- plus
++ * floor/rounding, unit-timebase, and 32-bit limb-boundary cases.
++ * The randomized section cross-checks against a __int128 oracle
++ * where the compiler provides one; that oracle is test-only and
++ * is not used by solution.c.
++ */
++#include <stdint.h>
++#include <stdio.h>
++
++uint64_t ticks_to_ns(uint64_t ticks, uint32_t numer, uint32_t denom);
++
++static int checks;
++static int failures;
++
++static void check(uint64_t ticks, uint32_t numer, uint32_t denom,
++                  uint64_t expected) {
++    uint64_t got = ticks_to_ns(ticks, numer, denom);
++    checks++;
++    if (got != expected) {
++        failures++;
++        fprintf(stderr,
++                "FAIL: ticks_to_ns(%llu, %lu, %lu) = %llu, expected %llu\n",
++                (unsigned long long)ticks, (unsigned long)numer,
++                (unsigned long)denom, (unsigned long long)got,
++                (unsigned long long)expected);
++    }
++}
++
++struct test_case {
++    uint64_t ticks;
++    uint32_t numer;
++    uint32_t denom;
++    uint64_t expected;
++};
++
++static const struct test_case hand_cases[] = {
++    /* Zero and unit timebase. */
++    {0ULL, 123U, 7U, 0ULL},
++    {1ULL, 1U, 1U, 1ULL},
++    {42ULL, 1U, 1U, 42ULL},
++    {42ULL, 7U, 7U, 42ULL},
++    {42ULL, 4294967295U, 4294967295U, 42ULL},
++
++    /* Floor behaviour. */
++    {10ULL, 3U, 2U, 15ULL},
++    {5ULL, 1U, 2U, 2ULL},
++    {3ULL, 1U, 2U, 1ULL},
++    {1ULL, 1U, 2U, 0ULL},
++    {123456789ULL, 1000U, 7U, 17636684142ULL},
++
++    /* Full-range ticks, small numer/denom. */
++    {18446744073709551615ULL, 1U, 1U, 18446744073709551615ULL},
++    {18446744073709551615ULL, 1U, 2U, 9223372036854775807ULL},
++    {18446744073709551615ULL, 1U, 4294967295U, 4294967297ULL},
++
++    /* Intermediate product overflows uint64_t, result fits. */
++    {18446744073709551615ULL, 2U, 2U, 18446744073709551615ULL},
++    {18446744073709551615ULL, 3U, 3U, 18446744073709551615ULL},
++    {9223372036854775808ULL, 3U, 3U, 9223372036854775808ULL},
++    {9223372036854775808ULL, 2U, 2U, 9223372036854775808ULL},
++    {18446744073709551615ULL, 4294967295U, 4294967295U,
++     18446744073709551615ULL},
++    {18446744073709551615ULL, 1000000007U, 1000000007U,
++     18446744073709551615ULL},
++    {9223372036854775809ULL, 4294967295U, 4294967295U,
++     9223372036854775809ULL},
++    {1000000000000ULL, 2147483647U, 2147483646U, 1000000000465ULL},
++    {9999999999999999999ULL, 123456789U, 987654321U, 1249999988609375000ULL},
++
++    /* 32-bit limb boundaries: products just under / at 2^64. */
++    {4294967295ULL, 4294967295U, 1U, 18446744065119617025ULL},
++    {4294967296ULL, 4294967295U, 1U, 18446744069414584320ULL},
++    {4294967296ULL, 4294967295U, 4294967295U, 4294967296ULL},
++    {4294967297ULL, 4294967295U, 1U, 18446744073709551615ULL},
++};
++
++#ifdef __SIZEOF_INT128__
++#if defined(__GNUC__)
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wpedantic"
++#endif
++/* Deterministic xorshift64* generator, so failures reproduce. */
++static uint64_t rng_state = 0x243F6A8885A308D3ULL;
++
++static uint64_t next_u64(void) {
++    uint64_t x = rng_state;
++    x ^= x >> 12;
++    x ^= x << 25;
++    x ^= x >> 27;
++    rng_state = x;
++    return x * 0x2545F4914F6CDD1DULL;
++}
++
++static void randomized_checks(void) {
++    int i;
++    for (i = 0; i < 200000; i++) {
++        uint64_t ticks;
++        uint32_t numer;
++        uint32_t denom;
++        __int128 exact;
++
++        switch (i % 4) {
++        case 0: /* Fully uniform. */
++            ticks = next_u64();
++            numer = (uint32_t)next_u64();
++            denom = (uint32_t)next_u64();
++            break;
++        case 1: /* Near-equal numer/denom: product overflows but the
++                   quotient usually still fits. */
++            ticks = next_u64();
++            numer = (uint32_t)next_u64();
++            denom = numer ? numer : 1U;
++            break;
++        case 2: /* Small ticks, arbitrary ratio. */
++            ticks = next_u64() & 0xFFFFFULL;
++            numer = (uint32_t)next_u64();
++            denom = (uint32_t)next_u64();
++            break;
++        default: /* Ticks near UINT64_MAX, numer/denom near each other. */
++            ticks = UINT64_MAX - (next_u64() & 0xFFFFFFULL);
++            numer = (uint32_t)next_u64();
++            denom = numer ? numer : 1U;
++            break;
++        }
++        if (numer == 0 || denom == 0) {
++            continue;
++        }
++        exact = (__int128)ticks * numer / denom;
++        if (exact > (__int128)UINT64_MAX) {
++            continue; /* Outside the guaranteed-result-fits contract. */
++        }
++        check(ticks, numer, denom, (uint64_t)exact);
++    }
++}
++#if defined(__GNUC__)
++#pragma GCC diagnostic pop
++#endif
++#else
++static void randomized_checks(void) {
++    /* No __int128 oracle available; hand-picked cases still run. */
++}
++#endif
++
++int main(void) {
++    size_t i;
++    for (i = 0; i < sizeof(hand_cases) / sizeof(hand_cases[0]); i++) {
++        check(hand_cases[i].ticks, hand_cases[i].numer,
++              hand_cases[i].denom, hand_cases[i].expected);
++    }
++    randomized_checks();
++
++    if (failures != 0) {
++        fprintf(stderr, "%d of %d checks failed\n", failures, checks);
++        return 1;
++    }
++    printf("all %d checks passed\n", checks);
++    return 0;
++}

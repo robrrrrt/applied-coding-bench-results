@@ -1,0 +1,207 @@
+diff --git a/solution.py b/solution.py
+index 6019100..6a10920 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,21 @@
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++
++def run_child(interpreter, script, environment):
++    # Copy so the caller's mapping is never mutated. When no mapping is
++    # supplied, start from a copy of the current process environment.
++    child_env = dict(os.environ if environment is None else environment)
++    # The host app's PYTHONHOME / PYTHONPATH may point at a different
++    # bundled interpreter. Drop them so the child uses its own standard
++    # library and normal import path; preserve every other entry.
++    child_env.pop("PYTHONHOME", None)
++    child_env.pop("PYTHONPATH", None)
++    return subprocess.run(
++        [interpreter, script],
++        env=child_env,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..b1be542
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,173 @@
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from types import MappingProxyType
++from unittest import mock
++
++from solution import run_child
++
++
++def write_script(directory, name, code):
++    path = Path(directory) / name
++    path.write_text(code, encoding="utf-8")
++    return str(path)
++
++
++class RunChildTests(unittest.TestCase):
++    def setUp(self):
++        self.interpreter = sys.executable
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.dir = Path(self._tmp.name)
++
++    def test_returns_stdout_as_text(self):
++        script = write_script(self.dir, "hello.py", "print('hello')\n")
++        self.assertEqual(run_child(self.interpreter, script, {}), "hello\n")
++
++    def test_script_path_with_spaces(self):
++        subdir = self.dir / "dir with spaces"
++        subdir.mkdir()
++        script = write_script(subdir, "my script.py", "print('spaced ok')\n")
++        self.assertEqual(
++            run_child(self.interpreter, script, {}), "spaced ok\n"
++        )
++
++    def test_raises_on_failure(self):
++        script = write_script(self.dir, "fail.py", "raise SystemExit(3)\n")
++        with self.assertRaises(subprocess.CalledProcessError) as ctx:
++            run_child(self.interpreter, script, {})
++        self.assertEqual(ctx.exception.returncode, 3)
++
++    def test_removes_pythonhome_and_pythonpath_preserves_others(self):
++        script = write_script(
++            self.dir,
++            "env.py",
++            "import os\n"
++            "print('PYTHONHOME' in os.environ)\n"
++            "print('PYTHONPATH' in os.environ)\n"
++            "print(os.environ.get('KEEP_ME'))\n"
++            "print(os.environ.get('OTHER'))\n",
++        )
++        env = {
++            "PYTHONHOME": "/bogus/python-home",
++            "PYTHONPATH": "/bogus/python-path",
++            "KEEP_ME": "keep-value",
++            "OTHER": "other-value",
++        }
++        self.assertEqual(
++            run_child(self.interpreter, script, env),
++            "False\nFalse\nkeep-value\nother-value\n",
++        )
++
++    def test_does_not_mutate_supplied_mapping(self):
++        script = write_script(self.dir, "noop.py", "print('ok')\n")
++        env = {
++            "PYTHONHOME": "/bogus/python-home",
++            "PYTHONPATH": "/bogus/python-path",
++            "KEEP_ME": "keep-value",
++        }
++        snapshot = dict(env)
++        run_child(self.interpreter, script, env)
++        self.assertEqual(env, snapshot)
++
++    def test_accepts_read_only_mapping(self):
++        # A MappingProxyType cannot be mutated; run_child must copy it
++        # instead of popping keys from the caller's mapping.
++        script = write_script(self.dir, "noop.py", "print('ok')\n")
++        env = MappingProxyType(
++            {"PYTHONHOME": "/bogus", "PYTHONPATH": "/bogus", "X": "1"}
++        )
++        self.assertEqual(run_child(self.interpreter, script, env), "ok\n")
++
++    def test_pythonhome_does_not_hijack_stdlib(self):
++        # With a bogus PYTHONHOME leaked into the child, the interpreter
++        # would fail to locate its standard library.
++        script = write_script(
++            self.dir,
++            "stdlib.py",
++            "import json, sys\n"
++            "print(json.dumps({'ok': True}))\n"
++            "print(sys.prefix)\n",
++        )
++        env = {"PYTHONHOME": str(self.dir / "no-such-python-home")}
++        output = run_child(self.interpreter, script, env)
++        self.assertIn('{"ok": true}', output)
++        self.assertNotIn("no-such-python-home", output)
++
++    def test_pythonpath_does_not_shadow_stdlib(self):
++        # A PYTHONPATH entry containing a poisoned json.py would shadow
++        # the real standard library if it leaked into the child.
++        evil_dir = self.dir / "evil"
++        evil_dir.mkdir()
++        (evil_dir / "json.py").write_text(
++            "raise RuntimeError('poisoned json')\n", encoding="utf-8"
++        )
++        script = write_script(
++            self.dir,
++            "stdlib.py",
++            "import json, os, sys\n"
++            "print(json.dumps({'ok': True}))\n"
++            "print('PYTHONPATH' in os.environ)\n"
++            "print(str(evil_dir) in sys.path)\n".replace(
++                "evil_dir", repr(str(evil_dir))
++            ),
++        )
++        env = {"PYTHONPATH": str(evil_dir)}
++        self.assertEqual(
++            run_child(self.interpreter, script, env),
++            '{"ok": true}\nFalse\nFalse\n',
++        )
++
++    def test_normal_import_path_preserved(self):
++        # Sibling imports via the script's directory must still work
++        # (i.e. the fix must not switch to isolated mode).
++        write_script(self.dir, "helper.py", "VALUE = 'from-helper'\n")
++        script = write_script(
++            self.dir, "main.py", "import helper\nprint(helper.VALUE)\n"
++        )
++        self.assertEqual(
++            run_child(self.interpreter, script, {"PYTHONPATH": "/bogus"}),
++            "from-helper\n",
++        )
++
++    def test_subprocess_invocation_contract(self):
++        # Verify the exact subprocess call without waiting out a timeout:
++        # list argv (safe for paths with spaces), 10s timeout, filtered
++        # env copy, check/capture/text.
++        completed = subprocess.CompletedProcess(
++            args=["fake", "script"], returncode=0, stdout="fake-out", stderr=""
++        )
++        env = {"PYTHONHOME": "/bogus", "PYTHONPATH": "/bogus", "KEEP": "1"}
++        with mock.patch.object(subprocess, "run", return_value=completed) as run:
++            result = run_child("/abs/python", "some script.py", env)
++        self.assertEqual(result, "fake-out")
++        run.assert_called_once()
++        args, kwargs = run.call_args
++        self.assertEqual(args[0], ["/abs/python", "some script.py"])
++        self.assertEqual(kwargs["timeout"], 10)
++        self.assertTrue(kwargs["check"])
++        self.assertTrue(kwargs["capture_output"])
++        self.assertTrue(kwargs["text"])
++        self.assertEqual(kwargs["env"], {"KEEP": "1"})
++        # The supplied mapping must be untouched.
++        self.assertEqual(
++            env, {"PYTHONHOME": "/bogus", "PYTHONPATH": "/bogus", "KEEP": "1"}
++        )
++
++    def test_timeout_expired_propagates(self):
++        with mock.patch.object(
++            subprocess,
++            "run",
++            side_effect=subprocess.TimeoutExpired(
++                cmd=["python", "script.py"], timeout=10
++            ),
++        ):
++            with self.assertRaises(subprocess.TimeoutExpired):
++                run_child(self.interpreter, "script.py", {})
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,226 @@
+diff --git a/solution.go b/solution.go
+index bcc4630..4b15a5f 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,30 @@
+ package reader
++
+ import "io"
++
++// ReadAll reads r until an error or EOF and returns the data read.
++// A Read call may return n > 0 together with an error; those bytes are
++// preserved before the error is handled. io.EOF (with or without bytes)
++// finishes successfully, while any other error returns the partial
++// data read so far together with that error. Short reads and
++// occasional (0, nil) reads are handled by continuing to read.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	for {
++		n, err := r.Read(buf)
++		// Preserve any bytes returned alongside an error before
++		// acting on the error.
++		if n > 0 {
++			out = append(out, buf[:n]...)
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++		// n == 0 && err == nil: make no progress this call, but
++		// keep reading; a later call may return data.
++	}
+ }
+diff --git a/solution_test.go b/solution_test.go
+new file mode 100644
+index 0000000..9a7980d
+--- /dev/null
++++ b/solution_test.go
+@@ -0,0 +1,175 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"strings"
++	"testing"
++)
++
++// readStep is one scripted Read result: up to len(b) bytes, then err
++// on the call that delivers the last of those bytes (or immediately
++// for an empty b).
++type readStep struct {
++	b   []byte
++	err error
++}
++
++// scriptedReader replays steps exactly, respecting len(p) so short
++// buffers split a step across calls without losing its error.
++type scriptedReader struct {
++	steps []readStep
++	idx   int
++	off   int
++}
++
++func (s *scriptedReader) Read(p []byte) (int, error) {
++	for s.idx < len(s.steps) {
++		step := s.steps[s.idx]
++		if s.off < len(step.b) {
++			n := copy(p, step.b[s.off:])
++			s.off += n
++			if s.off == len(step.b) {
++				s.idx++
++				s.off = 0
++				return n, step.err
++			}
++			return n, nil
++		}
++		// No bytes in this step: deliver its error (possibly nil,
++		// i.e. a (0, nil) read) on this call.
++		s.idx++
++		s.off = 0
++		return 0, step.err
++	}
++	return 0, io.EOF
++}
++
++func mustReadAll(t *testing.T, r io.Reader) []byte {
++	t.Helper()
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("ReadAll() error = %v, want nil", err)
++	}
++	return got
++}
++
++func TestReadAllBytesAndEOFTogether(t *testing.T) {
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("hello "), err: nil},
++		{b: []byte("world"), err: io.EOF},
++	}}
++	if got := mustReadAll(t, r); string(got) != "hello world" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "hello world")
++	}
++}
++
++func TestReadAllBytesAndEOFOnFirstRead(t *testing.T) {
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("only chunk"), err: io.EOF},
++	}}
++	if got := mustReadAll(t, r); string(got) != "only chunk" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "only chunk")
++	}
++}
++
++func TestReadAllBytesAndNonEOFErrorTogether(t *testing.T) {
++	boom := errors.New("boom")
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("partial "), err: nil},
++		{b: []byte("data"), err: boom},
++	}}
++	got, err := ReadAll(r)
++	if err != boom {
++		t.Fatalf("ReadAll() error = %v, want %v", err, boom)
++	}
++	if string(got) != "partial data" {
++		t.Fatalf("ReadAll() = %q, want %q (bytes before error must be kept)", got, "partial data")
++	}
++}
++
++func TestReadAllErrorOnFirstReadWithBytes(t *testing.T) {
++	boom := errors.New("boom")
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("kept"), err: boom},
++	}}
++	got, err := ReadAll(r)
++	if err != boom {
++		t.Fatalf("ReadAll() error = %v, want %v", err, boom)
++	}
++	if string(got) != "kept" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "kept")
++	}
++}
++
++func TestReadAllErrorWithoutBytes(t *testing.T) {
++	boom := errors.New("boom")
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("abc"), err: nil},
++		{err: boom},
++	}}
++	got, err := ReadAll(r)
++	if err != boom {
++		t.Fatalf("ReadAll() error = %v, want %v", err, boom)
++	}
++	if string(got) != "abc" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "abc")
++	}
++}
++
++func TestReadAllShortReads(t *testing.T) {
++	want := "abcdefghij"
++	var steps []readStep
++	for i := 0; i < len(want); i++ {
++		steps = append(steps, readStep{b: []byte{want[i]}})
++	}
++	steps = append(steps, readStep{err: io.EOF})
++	if got := mustReadAll(t, &scriptedReader{steps: steps}); string(got) != want {
++		t.Fatalf("ReadAll() = %q, want %q", got, want)
++	}
++}
++
++func TestReadAllZeroNilReadsBeforeProgress(t *testing.T) {
++	r := &scriptedReader{steps: []readStep{
++		{}, // (0, nil)
++		{}, // (0, nil)
++		{b: []byte("hi"), err: nil},
++		{}, // (0, nil) between chunks
++		{b: []byte("!"), err: io.EOF},
++	}}
++	if got := mustReadAll(t, r); string(got) != "hi!" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "hi!")
++	}
++}
++
++func TestReadAllEmpty(t *testing.T) {
++	if got := mustReadAll(t, &scriptedReader{steps: []readStep{{err: io.EOF}}}); len(got) != 0 {
++		t.Fatalf("ReadAll() = %q, want empty", got)
++	}
++	if got := mustReadAll(t, strings.NewReader("")); len(got) != 0 {
++		t.Fatalf("ReadAll(strings.NewReader(\"\")) = %q, want empty", got)
++	}
++}
++
++func TestReadAllStandardReaders(t *testing.T) {
++	if got := mustReadAll(t, strings.NewReader("standard")); string(got) != "standard" {
++		t.Fatalf("ReadAll() = %q, want %q", got, "standard")
++	}
++	// A payload larger than the internal buffer, exercising growth.
++	want := bytes.Repeat([]byte("0123456789"), 100)
++	if got := mustReadAll(t, bytes.NewReader(want)); !bytes.Equal(got, want) {
++		t.Fatalf("ReadAll() = %d bytes, want %d bytes", len(got), len(want))
++	}
++}
++
++func TestReadAllWrappedErrorIdentity(t *testing.T) {
++	// The same error value must come back, so callers can errors.Is/== it.
++	boom := errors.New("boom")
++	r := &scriptedReader{steps: []readStep{
++		{b: []byte("x"), err: boom},
++	}}
++	if _, err := ReadAll(r); !errors.Is(err, boom) {
++		t.Fatalf("ReadAll() error = %v, want errors.Is(_, %v)", err, boom)
++	}
++}

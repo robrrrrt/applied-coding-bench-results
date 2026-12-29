@@ -1,0 +1,167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..fc29633 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,27 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# Declare every file the generator writes as an OUTPUT. If only the
++# stamp were declared, deleting value.h would leave the custom command
++# looking up-to-date and the compile would fail on the missing header.
++# With both declared, deleting either one reruns the generator, while
++# an unchanged build still considers the command up-to-date.
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT "${GEN_DIR}/stamp" "${GEN_DIR}/value.h"
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp" "${GEN_DIR}/value.h")
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++
++enable_testing()
++add_test(
++  NAME incremental_rebuild
++  COMMAND "${Python3_EXECUTABLE}"
++          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.py"
++          --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
++          --cmake "${CMAKE_COMMAND}"
++          --ninja "${CMAKE_MAKE_PROGRAM}")
++set_tests_properties(incremental_rebuild PROPERTIES TIMEOUT 300)
+diff --git a/tests/test_incremental_rebuild.py b/tests/test_incremental_rebuild.py
+new file mode 100644
+index 0000000..7f42115
+--- /dev/null
++++ b/tests/test_incremental_rebuild.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python3
++"""Regression test for the generated-header incremental rebuild.
++
++The generator writes both ``generated/stamp`` and ``generated/value.h``.
++Deleting either one must rerun the generator on the next build, while
++an unchanged build must not rerun it at all.
++
++``generate.py`` records how many times it has run in ``generated/count``,
++which lets the test distinguish "regenerated" from "still up-to-date"
++without relying on build output wording.
++"""
++
++import argparse
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++
++def _run(cmd, *, check=True):
++    result = subprocess.run(cmd, capture_output=True, text=True)
++    if check and result.returncode != 0:
++        raise AssertionError(
++            f"command failed with exit code {result.returncode}: {' '.join(cmd)}\n"
++            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
++        )
++    return result
++
++
++class IncrementalRebuildTest(unittest.TestCase):
++    source_dir: Path
++    cmake: str
++    ninja: str
++    build_dir: Path
++    gen_dir: Path
++    demo: Path
++
++    @classmethod
++    def setUpClass(cls):
++        parser = argparse.ArgumentParser()
++        parser.add_argument("--source-dir", type=Path, default=None)
++        parser.add_argument("--cmake", default=None)
++        parser.add_argument("--ninja", default=None)
++        cls.args, _unknown = parser.parse_known_args()
++
++        cls.source_dir = (
++            cls.args.source_dir.resolve()
++            if cls.args.source_dir
++            else Path(__file__).resolve().parents[1]
++        )
++        cls.cmake = cls.args.cmake or shutil.which("cmake") or "cmake"
++        cls.ninja = cls.args.ninja or shutil.which("ninja") or "ninja"
++
++        if not shutil.which(cls.cmake):
++            raise unittest.SkipTest(f"cmake not found: {cls.cmake}")
++        if not shutil.which(cls.ninja):
++            raise unittest.SkipTest(f"ninja not found: {cls.ninja}")
++
++        cls._tmp = tempfile.TemporaryDirectory(prefix="generated-header-test-")
++        cls.build_dir = Path(cls._tmp.name) / "build"
++        cls.gen_dir = cls.build_dir / "generated"
++        cls.demo = cls.build_dir / "demo"
++
++        _run([
++            cls.cmake, "-S", str(cls.source_dir), "-B", str(cls.build_dir),
++            "-G", "Ninja", f"-DCMAKE_MAKE_PROGRAM={cls.ninja}",
++        ])
++
++    @classmethod
++    def tearDownClass(cls):
++        cls._tmp.cleanup()
++
++    def _build(self):
++        _run([self.cmake, "--build", str(self.build_dir)])
++
++    def _run_demo(self):
++        result = _run([str(self.demo)])
++        self.assertEqual(result.stdout.strip(), "42",
++                         f"demo output was not 42:\n{result.stdout}")
++
++    def _generator_count(self):
++        count_file = self.gen_dir / "count"
++        self.assertTrue(count_file.is_file(), "generator count file is missing")
++        return int(count_file.read_text().strip())
++
++    def test_deleting_either_output_regenerates_and_unchanged_is_noop(self):
++        # Clean build: both outputs are produced and the program runs.
++        self._build()
++        self.assertTrue((self.gen_dir / "stamp").is_file())
++        self.assertTrue((self.gen_dir / "value.h").is_file())
++        self._run_demo()
++        count = self._generator_count()
++
++        # Deleting only value.h (stamp still present) must regenerate it.
++        (self.gen_dir / "value.h").unlink()
++        self._build()
++        self.assertTrue((self.gen_dir / "value.h").is_file())
++        self._run_demo()
++        self.assertEqual(self._generator_count(), count + 1,
++                         "generator did not rerun after value.h was deleted")
++        count += 1
++
++        # An unchanged build must be a no-op: no regeneration.
++        self._build()
++        self.assertEqual(self._generator_count(), count,
++                         "generator reran on an unchanged build")
++
++        # Deleting only the stamp must also regenerate (both outputs
++        # belong to the same custom command).
++        (self.gen_dir / "stamp").unlink()
++        self._build()
++        self.assertTrue((self.gen_dir / "stamp").is_file())
++        self._run_demo()
++        self.assertEqual(self._generator_count(), count + 1,
++                         "generator did not rerun after stamp was deleted")
++        count += 1
++
++        # Still a no-op once both outputs are present again.
++        self._build()
++        self.assertEqual(self._generator_count(), count,
++                         "generator reran on an unchanged build")
++
++
++if __name__ == "__main__":
++    unittest.main(argv=[sys.argv[0]])

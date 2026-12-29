@@ -1,0 +1,270 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..b2645de 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,69 @@
++import errno
+ import select
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Read from a nonblocking socket via edge-triggered epoll.
++
++    ``read_ready`` waits for one readiness notification and then drains
++    the socket until ``EAGAIN`` (no more data right now) or EOF, so a
++    single edge that covers several receive buffers is fully consumed
++    without waiting for a second edge.
++    """
++
++    _RECV_SIZE = 4096
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        self._original_timeout = self.old
++        self._closed = False
++        sock.setblocking(False)
++        self.poller = select.epoll()
++        try:
++            self.poller.register(
++                sock.fileno(), select.EPOLLIN | select.EPOLLET
++            )
++        except Exception:
++            # Don't leave the socket nonblocking if registration fails.
++            try:
++                self.poller.close()
++            finally:
++                sock.settimeout(self._original_timeout)
++            raise
++
++    def read_ready(self, timeout):
++        if not self.poller.poll(timeout):
++            return b""
++        chunks = []
++        while True:
++            try:
++                chunk = self.sock.recv(self._RECV_SIZE)
++            except BlockingIOError:
++                break
++            except OSError as exc:
++                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
++                    break
++                raise
++            if not chunk:  # EOF
++                break
++            chunks.append(chunk)
++        return b"".join(chunks)
++
++    def close(self):
++        """Close the epoll object, keep the socket open, and restore
++        the socket's original timeout. Safe to call more than once."""
++        if self._closed:
++            return
++        self._closed = True
++        try:
++            self.poller.close()
++        finally:
++            self.sock.settimeout(self._original_timeout)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, exc_type, exc_value, traceback):
++        self.close()
++        return False
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3625bb7
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,183 @@
++import select
++import socket
++import time
++import unittest
++from unittest import mock
++
++from solution import EdgeReader
++
++
++class FakeSocket:
++    """Socket-like object whose recv() replays scripted chunks."""
++
++    def __init__(self, chunks):
++        self._chunks = list(chunks)
++        self.recv_calls = 0
++        self.timeout = None
++        self.blocking = True
++
++    def gettimeout(self):
++        return self.timeout
++
++    def settimeout(self, timeout):
++        self.timeout = timeout
++
++    def setblocking(self, blocking):
++        self.blocking = blocking
++        self.timeout = None if blocking else 0.0
++
++    def fileno(self):
++        return 123
++
++    def recv(self, size):
++        self.recv_calls += 1
++        if not self._chunks:
++            raise AssertionError("recv() called more often than scripted")
++        item = self._chunks.pop(0)
++        if isinstance(item, BaseException):
++            raise item
++        return item
++
++
++class FakeEpoll:
++    """select.epoll stand-in recording registration and poll results."""
++
++    instances = []
++
++    def __init__(self):
++        self.registered = []
++        self.poll_results = []
++        self.closed = False
++        FakeEpoll.instances.append(self)
++
++    def register(self, fd, events):
++        self.registered.append((fd, events))
++
++    def poll(self, timeout=None, maxevents=-1):
++        if self.poll_results:
++            return self.poll_results.pop(0)
++        return []
++
++    def close(self):
++        self.closed = True
++
++
++def make_pair():
++    reader_sock, peer = socket.socketpair()
++    return reader_sock, peer
++
++
++class EdgeReaderIntegrationTests(unittest.TestCase):
++    def setUp(self):
++        FakeEpoll.instances = []
++
++    def make_reader(self, timeout=None):
++        reader_sock, peer = make_pair()
++        if timeout is not None:
++            reader_sock.settimeout(timeout)
++        reader = EdgeReader(reader_sock)
++        self.addCleanup(peer.close)
++        self.addCleanup(reader_sock.close)
++        self.addCleanup(reader.close)
++        return reader, reader_sock, peer
++
++    def test_single_edge_drains_more_than_one_buffer(self):
++        # 20000 bytes > several 4096-byte recvs, all sent before the
++        # single poll: one edge must return everything, in order.
++        reader, _, peer = self.make_reader()
++        payload = bytes(i % 256 for i in range(20000))
++        peer.sendall(payload)
++
++        self.assertEqual(reader.read_ready(2.0), payload)
++        # Nothing left: the next call must time out, not block.
++        self.assertEqual(reader.read_ready(0.05), b"")
++
++    def test_successive_writes_are_read_in_order(self):
++        reader, _, peer = self.make_reader()
++        peer.sendall(b"first-")
++        self.assertEqual(reader.read_ready(2.0), b"first-")
++        peer.sendall(b"second")
++        self.assertEqual(reader.read_ready(2.0), b"second")
++
++    def test_no_event_returns_empty_bytes_promptly(self):
++        reader, _, _ = self.make_reader()
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(0.1), b"")
++        self.assertLess(time.monotonic() - start, 2.0)
++
++    def test_data_then_eof(self):
++        reader, _, peer = self.make_reader()
++        peer.sendall(b"hello")
++        peer.close()
++        self.assertEqual(reader.read_ready(2.0), b"hello")
++        # EOF itself yields empty bytes (either via a HUP event or a
++        # timeout), and must not raise or block.
++        self.assertEqual(reader.read_ready(0.2), b"")
++
++    def test_eof_without_data(self):
++        reader, _, peer = self.make_reader()
++        peer.close()
++        self.assertEqual(reader.read_ready(2.0), b"")
++
++    def test_close_restores_timeout_and_keeps_socket_open(self):
++        reader, reader_sock, peer = self.make_reader(timeout=2.5)
++        self.assertEqual(reader_sock.gettimeout(), 0.0)  # nonblocking
++        reader.close()
++        self.assertEqual(reader_sock.gettimeout(), 2.5)
++        self.assertGreaterEqual(reader_sock.fileno(), 0)
++        # Socket is still usable after close().
++        peer.sendall(b"ping")
++        self.assertEqual(reader_sock.recv(4), b"ping")
++
++    def test_close_restores_blocking_timeout_none(self):
++        # socketpair sockets start blocking (timeout None).
++        reader, reader_sock, _ = self.make_reader()
++        reader.close()
++        self.assertIsNone(reader_sock.gettimeout())
++
++    def test_close_is_idempotent(self):
++        reader, reader_sock, _ = self.make_reader(timeout=1.25)
++        reader.close()
++        reader.close()
++        self.assertEqual(reader_sock.gettimeout(), 1.25)
++
++
++class EdgeReaderFakeTests(unittest.TestCase):
++    def make_fake_reader(self, chunks, poll_results):
++        sock = FakeSocket(chunks)
++        epoll = FakeEpoll()
++        epoll.poll_results = list(poll_results)
++        with mock.patch.object(select, "epoll", return_value=epoll):
++            reader = EdgeReader(sock)
++        self.addCleanup(reader.close)
++        return reader, sock, epoll
++
++    def test_registers_edge_triggered_only(self):
++        _, _, epoll = self.make_fake_reader([], [[]])
++        self.assertEqual(
++            epoll.registered, [(123, select.EPOLLIN | select.EPOLLET)]
++        )
++
++    def test_drains_until_eagain(self):
++        reader, sock, _ = self.make_fake_reader(
++            [b"ab", b"cd", BlockingIOError()],
++            [[(123, select.EPOLLIN)]],
++        )
++        self.assertEqual(reader.read_ready(0.0), b"abcd")
++        self.assertEqual(sock.recv_calls, 3)
++
++    def test_drains_until_eof(self):
++        reader, _, _ = self.make_fake_reader(
++            [b"ab", b""],
++            [[(123, select.EPOLLIN)]],
++        )
++        self.assertEqual(reader.read_ready(0.0), b"ab")
++
++    def test_no_event_does_not_recv(self):
++        reader, sock, _ = self.make_fake_reader([], [[]])
++        self.assertEqual(reader.read_ready(0.0), b"")
++        self.assertEqual(sock.recv_calls, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()

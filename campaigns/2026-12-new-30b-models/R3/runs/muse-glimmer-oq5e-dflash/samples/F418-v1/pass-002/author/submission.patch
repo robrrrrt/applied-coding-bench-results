@@ -1,0 +1,308 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..45a2524 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,92 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++"""Online SQLite backup helper.
++
++``backup_database`` produces a consistent snapshot of a (possibly WAL-mode)
++source database without disturbing the source.  It uses SQLite's online
++backup API (``sqlite3.Connection.backup``) on connections it opens itself,
++rather than copying live database files, so committed pages still present
++only in the source WAL are included, uncommitted changes are excluded, and
++the caller-owned source connection / WAL are left untouched.
++"""
++
++import os
++import sqlite3
++import urllib.parse
++
++
++def _as_path_str(path):
++    """Accept ``str`` / ``bytes`` / ``os.PathLike`` and return a ``str``."""
++    return os.fsdecode(os.fspath(path))
++
++
++def _connect_source(source_path):
++    """Open the source read-only.
++
++    A read-only connection cannot checkpoint or otherwise write to the
++    source, so backing up through it never disturbs a caller-owned
++    connection or the source WAL.  The backup API still sees every
++    committed frame in the WAL.
++    """
++    uri = "file:" + urllib.parse.quote(source_path) + "?mode=ro"
++    return sqlite3.connect(uri, uri=True, timeout=30.0)
++
++
++def _backup_once(source_conn, destination_path):
++    """Back ``source_conn`` up into ``destination_path`` and close the dest.
++
++    ``Connection.backup`` overwrites an existing destination database
++    logically (extra tables/pages from a previous destination are
++    replaced by the source contents).  The backup copies the source
++    header, including its WAL file-format bytes, so afterwards the
++    destination is switched to the DELETE journal mode: the resulting
++    file is a standalone database whose contents live in the main file
++    alone, with no ``-wal``/``-shm`` sidecar holding data.
++    """
++    dest_conn = sqlite3.connect(destination_path, timeout=30.0)
++    try:
++        source_conn.backup(dest_conn)
++        dest_conn.execute("PRAGMA journal_mode=DELETE").fetchone()
++    finally:
++        dest_conn.close()
++
++
++def _remove_destination_files(destination_path):
++    """Remove a destination file and its WAL sidecars (invalid-dest retry)."""
++    for suffix in ("", "-wal", "-shm"):
++        try:
++            os.remove(destination_path + suffix)
++        except FileNotFoundError:
++            pass
++
++
++def backup_database(source_path, destination_path):
++    """Write a consistent standalone snapshot of ``source_path`` to
++    ``destination_path``.
++
++    The source may remain open in WAL mode by the caller: this function
++    opens and owns its own connections, does not close or checkpoint the
++    caller's connection, and does not remove the source WAL.  Committed
++    data still in the WAL is included; uncommitted changes are excluded.
++    An existing destination is replaced by the source contents.  On
++    return the destination is a usable standalone database.
++    """
++    source_str = _as_path_str(source_path)
++    destination_str = _as_path_str(destination_path)
++
++    if os.path.realpath(source_str) == os.path.realpath(destination_str):
++        raise ValueError("source and destination paths must differ")
++
++    source_conn = _connect_source(source_str)
++    try:
++        try:
++            _backup_once(source_conn, destination_str)
++        except sqlite3.DatabaseError as exc:
++            # A pre-existing destination that is not a readable database
++            # (e.g. garbage bytes) cannot be overwritten in place by the
++            # backup API.  Replace it with a fresh file and retry once;
++            # other errors (locks, I/O, ...) propagate unchanged.
++            if "not a database" not in str(exc) and "malformed" not in str(exc):
++                raise
++            _remove_destination_files(destination_str)
++            _backup_once(source_conn, destination_str)
++    finally:
++        source_conn.close()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7c79345
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,202 @@
++"""Regression tests for backup_database (stdlib unittest only)."""
++
++import os
++import shutil
++import sqlite3
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import backup_database
++
++
++def query(path, sql, params=()):
++    conn = sqlite3.connect(str(path))
++    try:
++        return conn.execute(sql, params).fetchall()
++    finally:
++        conn.close()
++
++
++def make_wal_source(path, rows=((1, "committed"),)):
++    """Create a WAL-mode source and return its still-open connection."""
++    conn = sqlite3.connect(str(path))
++    conn.execute("PRAGMA journal_mode=WAL")
++    conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
++    conn.executemany("INSERT INTO t VALUES (?, ?)", rows)
++    conn.commit()
++    return conn
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.dir = Path(self._tmp.name)
++        self.source = self.dir / "source.db"
++        self.dest = self.dir / "dest.db"
++
++    def test_committed_wal_data_included_and_source_wal_preserved(self):
++        conn = make_wal_source(self.source)
++        try:
++            wal = str(self.source) + "-wal"
++            self.assertTrue(os.path.exists(wal))
++            wal_size_before = os.path.getsize(wal)
++
++            backup_database(self.source, self.dest)
++
++            # Committed data that may still be only in the WAL is present.
++            self.assertEqual(query(self.dest, "SELECT * FROM t ORDER BY id"),
++                             [(1, "committed")])
++            self.assertEqual(query(self.dest, "PRAGMA integrity_check"),
++                             [("ok",)])
++
++            # The source WAL was neither checkpointed away nor truncated,
++            # and the caller-owned connection is still usable.
++            self.assertTrue(os.path.exists(wal))
++            self.assertEqual(os.path.getsize(wal), wal_size_before)
++            conn.execute("INSERT INTO t VALUES (2, 'after-backup')")
++            conn.commit()
++            self.assertEqual(
++                conn.execute("SELECT * FROM t ORDER BY id").fetchall(),
++                [(1, "committed"), (2, "after-backup")],
++            )
++        finally:
++            conn.close()
++
++    def test_uncommitted_changes_excluded_and_caller_transaction_survives(self):
++        conn = make_wal_source(self.source)
++        try:
++            conn.execute("BEGIN")
++            conn.execute("INSERT INTO t VALUES (2, 'uncommitted')")
++            conn.execute("UPDATE t SET v = 'changed' WHERE id = 1")
++
++            backup_database(str(self.source), str(self.dest))
++
++            # Snapshot sees only the last committed state.
++            self.assertEqual(query(self.dest, "SELECT * FROM t ORDER BY id"),
++                             [(1, "committed")])
++            # Caller still sees (and owns) its uncommitted transaction.
++            self.assertTrue(conn.in_transaction)
++            self.assertEqual(
++                conn.execute("SELECT * FROM t ORDER BY id").fetchall(),
++                [(1, "changed"), (2, "uncommitted")],
++            )
++            self.assertTrue(os.path.exists(str(self.source) + "-wal"))
++
++            # After the caller commits, a fresh backup includes the data.
++            conn.commit()
++            backup_database(self.source, self.dest)
++            self.assertEqual(query(self.dest, "SELECT * FROM t ORDER BY id"),
++                             [(1, "changed"), (2, "uncommitted")])
++        finally:
++            conn.close()
++
++    def test_existing_destination_is_replaced_logically(self):
++        conn = make_wal_source(self.source, rows=((1, "source"), (2, "data")))
++        try:
++            # Pre-existing destination: WAL mode, larger, extra table/rows.
++            dest_conn = sqlite3.connect(str(self.dest))
++            dest_conn.execute("PRAGMA journal_mode=WAL")
++            dest_conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
++            dest_conn.execute("CREATE TABLE extra (x INTEGER)")
++            dest_conn.executemany(
++                "INSERT INTO t VALUES (?, ?)",
++                [(1000 + i, "old") for i in range(200)],
++            )
++            dest_conn.execute("INSERT INTO extra VALUES (1)")
++            dest_conn.commit()
++            dest_conn.close()
++
++            backup_database(self.source, self.dest)
++
++            self.assertEqual(
++                query(self.dest, "SELECT name FROM sqlite_master "
++                                 "WHERE type = 'table' ORDER BY name"),
++                [("t",)],
++            )
++            self.assertEqual(query(self.dest, "SELECT * FROM t ORDER BY id"),
++                             [(1, "source"), (2, "data")])
++            self.assertEqual(query(self.dest, "PRAGMA integrity_check"),
++                             [("ok",)])
++        finally:
++            conn.close()
++
++    def test_destination_is_standalone_after_return(self):
++        conn = make_wal_source(self.source)
++        try:
++            backup_database(self.source, self.dest)
++
++            # No sidecar holds destination data, and the journal mode is
++            # the standalone DELETE mode (not inherited WAL).
++            self.assertFalse(os.path.exists(str(self.dest) + "-wal"))
++            self.assertFalse(os.path.exists(str(self.dest) + "-shm"))
++            self.assertEqual(query(self.dest, "PRAGMA journal_mode"),
++                             [("delete",)])
++
++            # The lone destination file, copied by itself elsewhere, is
++            # readable and writable.
++            lone = self.dir / "lone.db"
++            shutil.copyfile(self.dest, lone)
++            lone_conn = sqlite3.connect(str(lone))
++            try:
++                self.assertEqual(
++                    lone_conn.execute("SELECT * FROM t").fetchall(),
++                    [(1, "committed")],
++                )
++                lone_conn.execute("INSERT INTO t VALUES (2, 'new')")
++                lone_conn.commit()
++                self.assertEqual(
++                    lone_conn.execute(
++                        "SELECT * FROM t ORDER BY id").fetchall(),
++                    [(1, "committed"), (2, "new")],
++                )
++            finally:
++                lone_conn.close()
++        finally:
++            conn.close()
++
++    def test_empty_and_garbage_destinations_are_replaced(self):
++        conn = make_wal_source(self.source)
++        try:
++            self.dest.write_bytes(b"")  # empty pre-existing file
++            backup_database(self.source, self.dest)
++            self.assertEqual(query(self.dest, "SELECT * FROM t"),
++                             [(1, "committed")])
++
++            self.dest.write_bytes(b"not a database at all" * 16)  # garbage
++            backup_database(self.source, self.dest)
++            self.assertEqual(query(self.dest, "SELECT * FROM t"),
++                             [(1, "committed")])
++            self.assertEqual(query(self.dest, "PRAGMA integrity_check"),
++                             [("ok",)])
++        finally:
++            conn.close()
++
++    def test_non_wal_source_and_str_paths(self):
++        conn = sqlite3.connect(str(self.source))
++        try:
++            conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
++            conn.execute("INSERT INTO t VALUES (1, 'plain')")
++            conn.commit()
++            backup_database(str(self.source), str(self.dest))
++            self.assertEqual(query(self.dest, "SELECT * FROM t"),
++                             [(1, "plain")])
++        finally:
++            conn.close()
++
++    def test_same_source_and_destination_rejected(self):
++        conn = make_wal_source(self.source)
++        try:
++            with self.assertRaises(ValueError):
++                backup_database(self.source, self.source)
++            self.assertEqual(
++                conn.execute("SELECT * FROM t").fetchall(),
++                [(1, "committed")],
++            )
++        finally:
++            conn.close()
++
++
++if __name__ == "__main__":
++    unittest.main()

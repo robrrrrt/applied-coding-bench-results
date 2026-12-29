@@ -1,0 +1,294 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..91140e9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,62 @@
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    """A disk-backed cache with one shared byte budget across all models.
++
++    Entries are ordered from least recently used (first) to most recently
++    used (last). ``put`` inserts/replaces at the MRU end and then evicts
++    from the LRU end until the *global* total fits within ``limit``.
++    """
++
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++
++    def _total_bytes(self):
++        return sum(size for _path, size in self.entries.values())
++
++    def put(self, model, key, data):
++        # Reject oversized blocks without touching any prior entry,
++        # its file, or its recency.
++        if len(data) > self.limit:
++            return False
++
++        identity = (model, key)
++        path = self.root / (model + "-" + key)
++
++        # Write first so a failed write does not lose a previous entry.
++        # Replacing uses the same deterministic path, so no stale or
++        # duplicate file is left behind.
++        path.write_bytes(data)
++
++        # Dropping the old entry before accounting ensures a replacement
++        # counts only its new bytes.
++        self.entries.pop(identity, None)
++        self.entries[identity] = (path, len(data))
++
++        # Evict globally least recently used blocks (across all models)
++        # until the shared budget fits. The just-written entry is MRU, so
++        # it is only reached after every older entry has been evicted,
++        # at which point its size alone is within the limit.
++        while self._total_bytes() > self.limit:
++            _victim, (victim_path, _size) = self.entries.popitem(last=False)
++            victim_path.unlink(missing_ok=True)
++
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        try:
++            return self.entries[identity][0].read_bytes()
++        except FileNotFoundError:
++            # File vanished externally; drop the stale entry so it is
++            # no longer counted and report a miss.
++            self.entries.pop(identity, None)
++            return None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ea323e4
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,209 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import Cache
++
++
++def block(n, fill=b"x"):
++    return fill * n
++
++
++class CacheTest(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name) / "cache"
++
++    def make(self, limit):
++        return Cache(self.root, limit)
++
++    def files_on_disk(self):
++        if not self.root.exists():
++            return []
++        return sorted(p.name for p in self.root.iterdir() if p.is_file())
++
++    def total_counted(self, cache):
++        return sum(size for _path, size in cache.entries.values())
++
++    # Basic behaviour -------------------------------------------------
++
++    def test_put_and_get_round_trip(self):
++        cache = self.make(100)
++        self.assertTrue(cache.put("modelA", "k1", b"hello"))
++        self.assertEqual(cache.get("modelA", "k1"), b"hello")
++
++    def test_get_miss_returns_none(self):
++        cache = self.make(100)
++        self.assertIsNone(cache.get("modelA", "missing"))
++
++    def test_same_key_different_models_are_distinct(self):
++        cache = self.make(100)
++        self.assertTrue(cache.put("modelA", "k1", b"aaa"))
++        self.assertTrue(cache.put("modelB", "k1", b"bbbb"))
++        self.assertEqual(cache.get("modelA", "k1"), b"aaa")
++        self.assertEqual(cache.get("modelB", "k1"), b"bbbb")
++
++    def test_same_model_different_keys_are_distinct(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", b"one")
++        cache.put("modelA", "k2", b"two")
++        self.assertEqual(cache.get("modelA", "k1"), b"one")
++        self.assertEqual(cache.get("modelA", "k2"), b"two")
++
++    def test_exactly_limit_sized_block_is_accepted(self):
++        cache = self.make(10)
++        self.assertTrue(cache.put("modelA", "k1", block(10)))
++        self.assertEqual(cache.get("modelA", "k1"), block(10))
++
++    # Global (cross-model) LRU eviction -------------------------------
++
++    def test_eviction_is_global_not_per_model(self):
++        # Regression: budget is shared. Two 60-byte blocks cannot both
++        # fit in 100 bytes, regardless of belonging to different models.
++        cache = self.make(100)
++        self.assertTrue(cache.put("modelA", "k1", block(60, b"a")))
++        self.assertTrue(cache.put("modelB", "k1", block(60, b"b")))
++        self.assertIsNone(cache.get("modelA", "k1"))
++        self.assertEqual(cache.get("modelB", "k1"), block(60, b"b"))
++        self.assertLessEqual(self.total_counted(cache), 100)
++        self.assertEqual(self.files_on_disk(), ["modelB-k1"])
++
++    def test_global_eviction_evicts_oldest_across_models(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        cache.put("modelB", "k1", block(40, b"b"))
++        cache.put("modelC", "k1", block(40, b"c"))  # 120 > 100 -> evict A
++        self.assertIsNone(cache.get("modelA", "k1"))
++        self.assertEqual(cache.get("modelB", "k1"), block(40, b"b"))
++        self.assertEqual(cache.get("modelC", "k1"), block(40, b"c"))
++        self.assertEqual(self.files_on_disk(), ["modelB-k1", "modelC-k1"])
++
++    def test_eviction_can_evict_multiple_victims(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(30, b"a"))
++        cache.put("modelB", "k1", block(30, b"b"))
++        cache.put("modelC", "k1", block(20, b"c"))
++        # 80 used; an 80-byte block needs both A and B evicted (160 -> 100).
++        cache.put("modelD", "k1", block(80, b"d"))
++        self.assertIsNone(cache.get("modelA", "k1"))
++        self.assertIsNone(cache.get("modelB", "k1"))
++        self.assertEqual(cache.get("modelC", "k1"), block(20, b"c"))
++        self.assertEqual(cache.get("modelD", "k1"), block(80, b"d"))
++        self.assertEqual(self.files_on_disk(), ["modelC-k1", "modelD-k1"])
++
++    def test_get_refreshes_recency_globally(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        cache.put("modelB", "k1", block(40, b"b"))
++        # Touch A so B becomes the global LRU.
++        self.assertEqual(cache.get("modelA", "k1"), block(40, b"a"))
++        cache.put("modelC", "k1", block(40, b"c"))
++        self.assertEqual(cache.get("modelA", "k1"), block(40, b"a"))
++        self.assertIsNone(cache.get("modelB", "k1"))
++        self.assertEqual(cache.get("modelC", "k1"), block(40, b"c"))
++
++    def test_get_miss_does_not_change_recency(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        cache.put("modelB", "k1", block(40, b"b"))
++        self.assertIsNone(cache.get("modelA", "missing"))
++        cache.put("modelC", "k1", block(40, b"c"))
++        # A was still LRU and should be evicted.
++        self.assertIsNone(cache.get("modelA", "k1"))
++        self.assertEqual(cache.get("modelB", "k1"), block(40, b"b"))
++
++    # Replacement ------------------------------------------------------
++
++    def test_replacing_key_returns_new_data_and_leaves_one_file(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", b"old")
++        self.assertTrue(cache.put("modelA", "k1", b"new-data"))
++        self.assertEqual(cache.get("modelA", "k1"), b"new-data")
++        self.assertEqual(self.files_on_disk(), ["modelA-k1"])
++        self.assertEqual(self.total_counted(cache), len(b"new-data"))
++
++    def test_replacing_with_smaller_block_counts_only_new_bytes(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(60, b"a"))
++        cache.put("modelB", "k1", block(30, b"b"))
++        # Shrink A 60 -> 10: total becomes 40, B must survive.
++        cache.put("modelA", "k1", block(10, b"a"))
++        self.assertEqual(cache.get("modelA", "k1"), block(10, b"a"))
++        self.assertEqual(cache.get("modelB", "k1"), block(30, b"b"))
++
++    def test_replacing_with_larger_block_evicts_other_lru(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(30, b"a"))
++        cache.put("modelB", "k1", block(30, b"b"))
++        # Grow A to 80: only new size counts (80+30=110), so B evicted.
++        cache.put("modelA", "k1", block(80, b"a"))
++        self.assertEqual(cache.get("modelA", "k1"), block(80, b"a"))
++        self.assertIsNone(cache.get("modelB", "k1"))
++        self.assertEqual(self.files_on_disk(), ["modelA-k1"])
++
++    def test_replacing_key_refreshes_its_recency(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        cache.put("modelB", "k1", block(40, b"b"))
++        # Re-put A (same size) makes B the LRU.
++        cache.put("modelA", "k1", block(40, b"A"))
++        cache.put("modelC", "k1", block(40, b"c"))
++        self.assertEqual(cache.get("modelA", "k1"), block(40, b"A"))
++        self.assertIsNone(cache.get("modelB", "k1"))
++
++    def test_replacing_does_not_double_count(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(50))
++        cache.put("modelA", "k1", block(50))
++        self.assertEqual(self.total_counted(cache), 50)
++        self.assertEqual(len(cache.entries), 1)
++
++    # Oversized blocks ---------------------------------------------------
++
++    def test_oversized_new_key_rejected_without_side_effects(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        self.assertFalse(cache.put("modelB", "k1", block(101, b"b")))
++        self.assertEqual(cache.get("modelA", "k1"), block(40, b"a"))
++        self.assertIsNone(cache.get("modelB", "k1"))
++        self.assertEqual(self.files_on_disk(), ["modelA-k1"])
++        self.assertEqual(self.total_counted(cache), 40)
++
++    def test_oversized_replacement_preserves_prior_entry(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(30, b"a"))
++        cache.put("modelB", "k1", block(30, b"b"))
++        self.assertFalse(cache.put("modelA", "k1", block(101, b"Z")))
++        # Old value, not the rejected one, and B untouched.
++        self.assertEqual(cache.get("modelA", "k1"), block(30, b"a"))
++        self.assertEqual(cache.get("modelB", "k1"), block(30, b"b"))
++        self.assertEqual(self.files_on_disk(), ["modelA-k1", "modelB-k1"])
++
++    def test_oversized_replacement_preserves_recency(self):
++        cache = self.make(100)
++        cache.put("modelA", "k1", block(40, b"a"))
++        cache.put("modelB", "k1", block(40, b"b"))
++        # Rejected replacement must not refresh A.
++        self.assertFalse(cache.put("modelA", "k1", block(200, b"Z")))
++        cache.put("modelC", "k1", block(40, b"c"))
++        # A was still LRU.
++        self.assertIsNone(cache.get("modelA", "k1"))
++        self.assertEqual(cache.get("modelB", "k1"), block(40, b"b"))
++
++    # Disk hygiene ---------------------------------------------------------
++
++    def test_no_evicted_files_remain_on_disk(self):
++        cache = self.make(50)
++        for name, fill in zip(
++            ("modelA", "modelB", "modelC", "modelD"), (b"a", b"b", b"c", b"d")
++        ):
++            cache.put(name, "k1", block(30, fill))
++        # Each 30-byte block evicts the previous one under a 50-byte
++        # budget; final state: just the last block, and no stray files.
++        self.assertEqual(self.files_on_disk(), ["modelD-k1"])
++        self.assertEqual(cache.get("modelD", "k1"), block(30, b"d"))
++
++
++if __name__ == "__main__":
++    unittest.main()

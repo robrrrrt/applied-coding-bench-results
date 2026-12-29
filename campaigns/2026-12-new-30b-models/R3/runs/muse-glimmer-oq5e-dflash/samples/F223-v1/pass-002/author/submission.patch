@@ -1,0 +1,200 @@
+diff --git a/solution.py b/solution.py
+index d7d8fb3..65ad5b6 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,39 @@
+ class RestartBudget:
+-    def __init__(self,max_attempts=3,stable_seconds=60):self.maximum=max_attempts;self.stable=stable_seconds;self.reset()
+-    def reset(self):self.attempts=0;self.last_healthy=None
+-    def healthy(self,now):self.last_healthy=now
+-    def consume(self,now):
+-        if self.last_healthy is not None and now-self.last_healthy>=self.stable:self.attempts=0
+-        if self.attempts>=self.maximum:return None
+-        self.attempts+=1;return self.attempts
++    """Tracks a budget of automatic restarts.
++
++    ``healthy(now)`` records the start of a continuous healthy interval;
++    repeated ticks do not restart it. ``consume(now)`` marks a failure,
++    clears the healthy interval, and returns the next 1-based attempt
++    number, or ``None`` when the budget is exhausted. If the healthy
++    interval that ended at this failure lasted at least
++    ``stable_seconds``, the budget is reset first. Times are monotonic
++    seconds.
++    """
++
++    def __init__(self, max_attempts=3, stable_seconds=60):
++        self.maximum = max_attempts
++        self.stable = stable_seconds
++        self.reset()
++
++    def reset(self):
++        self.attempts = 0
++        self.last_healthy = None
++
++    def healthy(self, now):
++        # Only the first tick after a failure/reset starts the interval;
++        # later ticks are part of the same continuous healthy period.
++        if self.last_healthy is None:
++            self.last_healthy = now
++
++    def consume(self, now):
++        # A healthy interval reaching the threshold resets the budget,
++        # even if no health tick arrived at/after the threshold.
++        if self.last_healthy is not None and now - self.last_healthy >= self.stable:
++            self.attempts = 0
++        # Every failure ends the healthy interval, including one that
++        # exhausts the budget, so stale uptime cannot reset it later.
++        self.last_healthy = None
++        if self.attempts >= self.maximum:
++            return None
++        self.attempts += 1
++        return self.attempts
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..a38a11d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,143 @@
++import unittest
++
++from solution import RestartBudget
++
++
++class TestBasicBudget(unittest.TestCase):
++    def test_returns_one_based_attempts_then_exhausts(self):
++        budget = RestartBudget()
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        self.assertEqual(budget.consume(2), 3)
++        self.assertIsNone(budget.consume(3))
++        self.assertIsNone(budget.consume(4))
++
++    def test_custom_max_attempts(self):
++        budget = RestartBudget(max_attempts=1)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertIsNone(budget.consume(1))
++
++    def test_custom_stable_seconds(self):
++        budget = RestartBudget(max_attempts=2, stable_seconds=10)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        self.assertIsNone(budget.consume(2))
++        budget.healthy(5)
++        # Exactly stable_seconds of continuous health resets the budget.
++        self.assertEqual(budget.consume(15), 1)
++
++
++class TestStableReset(unittest.TestCase):
++    def test_failure_exactly_at_threshold_without_intervening_tick(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        budget.healthy(10)
++        # No health tick at/after 70; the single tick at 10 still counts.
++        self.assertEqual(budget.consume(70), 1)
++
++    def test_just_below_threshold_does_not_reset(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        budget.healthy(10)
++        self.assertEqual(budget.consume(69), 2)
++
++    def test_repeated_health_ticks_do_not_restart_interval(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        # Interval starts at 10; ticks at 40 and 60 must not move it.
++        budget.healthy(10)
++        budget.healthy(40)
++        budget.healthy(60)
++        # 70 - 10 == 60, so the budget resets despite the recent tick.
++        self.assertEqual(budget.consume(70), 1)
++
++    def test_stable_health_resets_even_after_exhaustion(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        self.assertEqual(budget.consume(2), 3)
++        self.assertIsNone(budget.consume(3))
++        budget.healthy(10)
++        self.assertEqual(budget.consume(70), 1)
++
++
++class TestConsumeClearsHealthyInterval(unittest.TestCase):
++    def test_failure_interrupts_continuous_health(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        budget.healthy(0)
++        self.assertEqual(budget.consume(10), 1)
++        # 70 - 0 >= 60, but the failure at 10 broke continuity.
++        self.assertEqual(budget.consume(70), 2)
++
++    def test_new_healthy_interval_starts_after_consume(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        budget.healthy(0)
++        self.assertEqual(budget.consume(10), 1)
++        budget.healthy(20)
++        # 79 - 20 < 60: the pre-failure interval must not be reused.
++        self.assertEqual(budget.consume(79), 2)
++
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        budget.healthy(0)
++        self.assertEqual(budget.consume(10), 1)
++        budget.healthy(20)
++        # 80 - 20 == 60: the new interval is long enough to reset.
++        self.assertEqual(budget.consume(80), 1)
++
++    def test_exhausted_consume_also_clears_healthy_interval(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        self.assertEqual(budget.consume(2), 3)
++        budget.healthy(10)
++        # Unstable failure: budget stays exhausted and interval clears.
++        self.assertIsNone(budget.consume(20))
++        # The stale tick at 10 must not reset the budget at 70.
++        self.assertIsNone(budget.consume(70))
++
++
++class TestNoResetWithoutHealth(unittest.TestCase):
++    def test_downtime_does_not_reset(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        # Long gap with no healthy ticks at all.
++        self.assertEqual(budget.consume(1000), 2)
++
++    def test_rapid_failed_restarts_do_not_reset(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        self.assertEqual(budget.consume(2), 3)
++        self.assertIsNone(budget.consume(3))
++        self.assertIsNone(budget.consume(1000))
++
++
++class TestReset(unittest.TestCase):
++    def test_reset_clears_attempts(self):
++        budget = RestartBudget()
++        self.assertEqual(budget.consume(0), 1)
++        self.assertEqual(budget.consume(1), 2)
++        budget.reset()
++        self.assertEqual(budget.consume(2), 1)
++
++    def test_reset_clears_healthy_interval(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        budget.healthy(10)
++        budget.reset()
++        self.assertEqual(budget.consume(20), 1)
++        # If the tick at 10 survived reset(), 70 - 10 >= 60 would
++        # incorrectly reset this second attempt back to 1.
++        self.assertEqual(budget.consume(70), 2)
++
++    def test_healthy_interval_starts_after_reset(self):
++        budget = RestartBudget(max_attempts=3, stable_seconds=60)
++        self.assertEqual(budget.consume(0), 1)
++        budget.reset()
++        budget.healthy(10)
++        self.assertEqual(budget.consume(70), 1)
++
++
++if __name__ == "__main__":
++    unittest.main()

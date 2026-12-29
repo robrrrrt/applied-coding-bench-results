@@ -1,0 +1,344 @@
+diff --git a/solution.py b/solution.py
+index a48dd01..d5ee68a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,145 @@
++"""FSEvents file-content index updater.
++
++``apply_event(root, index, relative_path, flags)`` returns a new index
++dictionary (root-relative POSIX path -> UTF-8 file contents) updated from
++one recorded event, without mutating the supplied ``index``.
++
++When ``flags`` includes MustScanSubDirs (bit 1, value ``1``) the whole
++affected subtree is reconciled against the filesystem: nested regular
++files are added/refreshed and vanished files are removed.  Otherwise
++only the single named regular file is updated/removed.
++
++Symlinks are never followed and are excluded: a symlinked file is not
++indexed, a symlinked directory is not descended into, and a path whose
++intermediate component is a symlink is not read through.
++"""
++
++import os
+ from pathlib import Path
+-def apply_event(root,index,relative_path,flags):
+-    result=dict(index);p=Path(root)/relative_path
+-    if p.is_file() and not p.is_symlink():result[relative_path]=p.read_text()
+-    else:result.pop(relative_path,None)
++
++# MustScanSubDirs, per the task specification: bit 1 (value 1).
++MUST_SCAN_SUBDIRS = 1
++
++
++def _normalize_parts(relative_path):
++    """Split *relative_path* into path components.
++
++    Accepts ``str`` or path-like objects.  ``""`` / ``"."`` (and any
++    trailing slashes) denote the root itself, represented by ``[]``.
++    Inputs are guaranteed to be relative and free of ``..``.
++    """
++    if relative_path is None:
++        return []
++    # os.fspath handles both str and Path-like inputs.
++    text = os.fspath(relative_path)
++    if isinstance(text, bytes):
++        text = os.fsdecode(text)
++    parts = []
++    for part in Path(text).parts:
++        if part in ("", ".", "/"):
++            continue
++        parts.append(part)
++    return parts
++
++
++def _has_symlink_component(root, parts):
++    """True if any component below *root* along *parts* is a symlink.
++
++    The root itself is not checked (it may legitimately be reached via
++    a symlinked parent, e.g. ``/tmp`` on macOS).
++    """
++    current = Path(root)
++    for part in parts:
++        current = current / part
++        if current.is_symlink():
++            return True
++    return False
++
++
++def _is_under(prefix, key):
++    """True if index *key* is *prefix* itself or nested below it.
++
++    The ``prefix + "/"`` boundary keeps directory ``a`` from affecting
++    the sibling ``ab``.  An empty prefix is the root: every key is
++    under it.
++    """
++    if not prefix:
++        return True
++    return key == prefix or key.startswith(prefix + "/")
++
++
++def _scan_directory(dir_path, prefix_parts, found):
++    """Collect regular files under *dir_path* into *found*.
++
++    Symlinked entries are skipped entirely (never followed, whether
++    they point inside or outside the root).  Unreadable / vanished
++    directories simply contribute nothing.
++    """
++    try:
++        with os.scandir(dir_path) as entries:
++            # Sort for determinism; dict order is not semantically
++            # meaningful, but stable output helps debugging.
++            entries = sorted(entries, key=lambda entry: entry.name)
++    except OSError:
++        return
++    for entry in entries:
++        if entry.is_symlink():
++            continue
++        try:
++            if entry.is_dir(follow_symlinks=False):
++                _scan_directory(entry.path, prefix_parts + [entry.name], found)
++            elif entry.is_file(follow_symlinks=False):
++                key = "/".join(prefix_parts + [entry.name])
++                found[key] = Path(entry.path).read_text(encoding="utf-8")
++        except OSError:
++            # Entry vanished (or became unreadable) mid-scan: treat as
++            # absent so stale index entries are dropped by the caller.
++            continue
++
++
++def apply_event(root, index, relative_path, flags):
++    result = dict(index)
++    parts = _normalize_parts(relative_path)
++    prefix = "/".join(parts)
++
++    if not (flags & MUST_SCAN_SUBDIRS):
++        # Ordinary event: update/remove exactly this one regular file.
++        if not parts:
++            # The root itself is a directory, never an indexed file.
++            return result
++        path = Path(root).joinpath(*parts)
++        if _has_symlink_component(root, parts) or not path.is_file():
++            result.pop(prefix, None)
++        else:
++            # is_file() would follow a final-component symlink, but
++            # _has_symlink_component() already excluded that case.
++            result[prefix] = path.read_text(encoding="utf-8")
++        return result
++
++    # MustScanSubDirs: reconcile the entire affected subtree.
++    if parts and _has_symlink_component(root, parts):
++        # The named path is (or passes through) a symlink: excluded,
++        # and anything previously indexed under it is stale.
++        for key in [k for k in result if _is_under(prefix, k)]:
++            del result[key]
++        return result
++
++    path = Path(root).joinpath(*parts) if parts else Path(root)
++    found = {}
++    if not parts or path.is_dir():
++        # Directory (or root): walk the whole subtree.  is_dir() on a
++        # symlinked path is unreachable here because symlinks were
++        # excluded above; a directory reached through a symlink in
++        # its own name is likewise excluded.
++        if not parts:
++            _scan_directory(path, [], found)
++        elif path.is_dir() and not path.is_symlink():
++            _scan_directory(path, parts, found)
++    elif path.is_file() and not path.is_symlink():
++        found[prefix] = path.read_text(encoding="utf-8")
++    # Anything else (missing, non-regular, ...) contributes no entries.
++
++    for key in [k for k in result if _is_under(prefix, k)]:
++        del result[key]
++    result.update(found)
+     return result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..46466dd
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,184 @@
++"""Regression tests for apply_event (stdlib unittest only).
++
++Run with:  python3 -m unittest -v
++"""
++
++import os
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import apply_event
++
++MUST_SCAN = 1
++
++
++class ApplyEventTestCase(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.root = Path(self._tmp.name) / "root"
++        self.root.mkdir()
++
++    # -- helpers -----------------------------------------------------
++    def write(self, rel, content):
++        path = self.root / rel
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(content, encoding="utf-8")
++        return path
++
++    def make_dir(self, rel):
++        path = self.root / rel
++        path.mkdir(parents=True, exist_ok=True)
++        return path
++
++    # -- ordinary events ---------------------------------------------
++    def test_ordinary_adds_and_updates_single_file(self):
++        self.write("a.txt", "one")
++        result = apply_event(self.root, {}, "a.txt", 0)
++        self.assertEqual(result, {"a.txt": "one"})
++
++        self.write("a.txt", "two")
++        result = apply_event(self.root, result, "a.txt", 0)
++        self.assertEqual(result, {"a.txt": "two"})
++
++    def test_ordinary_removes_missing_file_and_preserves_others(self):
++        self.write("keep.txt", "keep")
++        index = {"gone.txt": "old", "keep.txt": "keep"}
++        result = apply_event(self.root, index, "gone.txt", 0)
++        self.assertEqual(result, {"keep.txt": "keep"})
++
++    def test_ordinary_directory_event_does_not_scan_children(self):
++        self.write("dir/inner.txt", "inner")
++        result = apply_event(self.root, {}, "dir", 0)
++        self.assertEqual(result, {})
++
++    def test_ordinary_does_not_mutate_input_and_returns_new_dict(self):
++        self.write("a.txt", "new")
++        index = {"a.txt": "old", "b.txt": "b"}
++        result = apply_event(self.root, index, "a.txt", 0)
++        self.assertIsNot(result, index)
++        self.assertEqual(index, {"a.txt": "old", "b.txt": "b"})
++        self.assertEqual(result, {"a.txt": "new", "b.txt": "b"})
++
++    def test_ordinary_symlink_file_is_excluded(self):
++        target = self.write("real.txt", "real")
++        os.symlink(target, self.root / "link.txt")
++        result = apply_event(self.root, {"link.txt": "stale"}, "link.txt", 0)
++        self.assertEqual(result, {})
++
++    def test_ordinary_through_symlinked_dir_is_not_followed(self):
++        outside = Path(self._tmp.name) / "outside"
++        outside.mkdir()
++        (outside / "secret.txt").write_text("secret", encoding="utf-8")
++        os.symlink(outside, self.root / "linkdir")
++        result = apply_event(
++            self.root, {"linkdir/secret.txt": "stale"}, "linkdir/secret.txt", 0
++        )
++        self.assertEqual(result, {})
++
++    # -- MustScanSubDirs ----------------------------------------------
++    def test_must_scan_adds_nested_files(self):
++        self.write("a/one.txt", "1")
++        self.write("a/sub/two.txt", "2")
++        result = apply_event(self.root, {}, "a", MUST_SCAN)
++        self.assertEqual(result, {"a/one.txt": "1", "a/sub/two.txt": "2"})
++
++    def test_must_scan_refreshes_and_removes_vanished(self):
++        self.write("a/changed.txt", "new")
++        self.write("a/added.txt", "added")
++        index = {
++            "a/changed.txt": "old",
++            "a/vanished.txt": "gone",
++            "a/sub/vanished.txt": "gone too",
++            "other.txt": "untouched",
++        }
++        result = apply_event(self.root, index, "a", MUST_SCAN)
++        self.assertEqual(
++            result,
++            {
++                "a/changed.txt": "new",
++                "a/added.txt": "added",
++                "other.txt": "untouched",
++            },
++        )
++
++    def test_must_scan_deleted_subtree_removes_all_old_entries(self):
++        self.make_dir("a/sub")
++        index = {"a/one.txt": "1", "a/sub/two.txt": "2", "other.txt": "keep"}
++        shutil.rmtree(self.root / "a")
++        result = apply_event(self.root, index, "a", MUST_SCAN)
++        self.assertEqual(result, {"other.txt": "keep"})
++
++    def test_must_scan_directory_does_not_affect_sibling_ab(self):
++        self.write("a/file.txt", "a-new")
++        self.write("ab/file.txt", "ab-new")
++        index = {"a/file.txt": "a-old", "ab/file.txt": "ab-old", "ab/extra": "x"}
++        result = apply_event(self.root, index, "a", MUST_SCAN)
++        # "a" is refreshed; "ab" (a string-prefix sibling, not a child)
++        # retains its prior values exactly.
++        self.assertEqual(
++            result,
++            {"a/file.txt": "a-new", "ab/file.txt": "ab-old", "ab/extra": "x"},
++        )
++
++    def test_must_scan_does_not_mutate_input(self):
++        self.write("a/file.txt", "new")
++        index = {"a/stale.txt": "old"}
++        result = apply_event(self.root, index, "a", MUST_SCAN)
++        self.assertIsNot(result, index)
++        self.assertEqual(index, {"a/stale.txt": "old"})
++        self.assertEqual(result, {"a/file.txt": "new"})
++
++    def test_must_scan_with_additional_flag_bits_still_scans(self):
++        self.write("a/file.txt", "content")
++        result = apply_event(self.root, {}, "a", MUST_SCAN | 4)
++        self.assertEqual(result, {"a/file.txt": "content"})
++
++    def test_must_scan_excludes_symlinked_files_and_dirs(self):
++        self.write("a/real.txt", "real")
++        self.write("a/sub/inner.txt", "inner")
++        outside = Path(self._tmp.name) / "outside"
++        outside.mkdir()
++        (outside / "secret.txt").write_text("secret", encoding="utf-8")
++        os.symlink(outside / "secret.txt", self.root / "a" / "file-link.txt")
++        os.symlink(outside, self.root / "a" / "dir-link")
++        index = {
++            "a/file-link.txt": "stale",
++            "a/dir-link/secret.txt": "stale",
++            "a/real.txt": "old",
++        }
++        result = apply_event(self.root, index, "a", MUST_SCAN)
++        self.assertEqual(result, {"a/real.txt": "real", "a/sub/inner.txt": "inner"})
++
++    def test_must_scan_named_symlink_dir_removes_stale_and_adds_nothing(self):
++        outside = Path(self._tmp.name) / "outside"
++        outside.mkdir()
++        (outside / "secret.txt").write_text("secret", encoding="utf-8")
++        os.symlink(outside, self.root / "linkdir")
++        index = {"linkdir/secret.txt": "stale", "other.txt": "keep"}
++        result = apply_event(self.root, index, "linkdir", MUST_SCAN)
++        self.assertEqual(result, {"other.txt": "keep"})
++
++    def test_must_scan_on_regular_file(self):
++        self.write("single.txt", "content")
++        result = apply_event(self.root, {"single.txt": "old"}, "single.txt", MUST_SCAN)
++        self.assertEqual(result, {"single.txt": "content"})
++
++    def test_must_scan_root_reconciles_everything(self):
++        self.write("a/one.txt", "1")
++        self.write("top.txt", "top")
++        index = {"a/vanished.txt": "gone", "top.txt": "old"}
++        for rel in ("", "."):
++            result = apply_event(self.root, dict(index), rel, MUST_SCAN)
++            self.assertEqual(result, {"a/one.txt": "1", "top.txt": "top"})
++
++    def test_must_scan_empty_directory_removes_stale_entries(self):
++        self.make_dir("empty")
++        result = apply_event(self.root, {"empty/old.txt": "old"}, "empty", MUST_SCAN)
++        self.assertEqual(result, {})
++
++
++if __name__ == "__main__":
++    unittest.main()
