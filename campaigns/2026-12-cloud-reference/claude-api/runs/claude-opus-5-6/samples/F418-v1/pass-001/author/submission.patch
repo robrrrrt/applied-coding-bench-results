@@ -1,0 +1,343 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..bf47ae0 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,108 @@
++import os
+ import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++from contextlib import closing
++from pathlib import Path
++
++_BUSY_TIMEOUT_SECONDS = 5.0
++
++
++def backup_database(source_path, destination_path):
++    """Replace destination_path with a standalone snapshot of source_path.
++
++    The snapshot holds everything committed when the backup starts, including
++    data still in the source's WAL. The source is only ever read.
++
++    Raises FileNotFoundError if the source is missing, shutil.SameFileError if
++    both paths are the same file, and sqlite3.Error if the backup fails, for
++    example because either database stays locked.
++    """
++    source_path = os.fsdecode(source_path)
++    destination_path = os.fsdecode(destination_path)
++
++    os.stat(source_path)  # SQLite would report a missing file less clearly.
++    if os.path.exists(destination_path) and os.path.samefile(
++        source_path, destination_path
++    ):
++        raise shutil.SameFileError(
++            f"{source_path!r} and {destination_path!r} are the same file"
++        )
++
++    with closing(_connect(source_path, "ro")) as source:
++        # Closing the last connection to a WAL database normally checkpoints it
++        # and deletes the WAL. mode=ro prevents that; be explicit if we can.
++        if hasattr(source, "setconfig"):
++            source.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
++        # Pin the snapshot, and reject an unreadable source before touching the
++        # destination.
++        source.execute("BEGIN")
++        source.execute("SELECT 1 FROM sqlite_master").fetchone()
++
++        _discard_unreadable_database(destination_path)
++        with closing(_connect(destination_path, "rwc")) as destination:
++            _match_page_size(source, destination)
++            source.backup(destination, progress=_raise_if_busy)
++            _make_standalone(destination)
++
++
++def _connect(path, mode):
++    # A URI built from an absolute path also keeps names such as ":memory:"
++    # from being treated specially.
++    return sqlite3.connect(
++        f"{Path(path).absolute().as_uri()}?mode={mode}",
++        uri=True,
++        timeout=_BUSY_TIMEOUT_SECONDS,
++        isolation_level=None,
++    )
++
++
++def _pragma(connection, name):
++    return connection.execute(f"PRAGMA {name}").fetchone()[0]
++
++
++def _discard_unreadable_database(path):
++    """Empty an existing file that SQLite cannot open as a database.
++
++    The backup API needs a readable destination, but a damaged or unrelated
++    file there must still be replaceable.
++    """
++    if not os.path.exists(path):
++        return
++    try:
++        with closing(_connect(path, "rw")) as connection:
++            connection.execute("SELECT 1 FROM sqlite_master").fetchone()
++    except sqlite3.OperationalError:
++        raise  # Locked, not permitted, I/O error: the contents may be fine.
++    except sqlite3.DatabaseError:  # Not a database, or malformed.
++        os.truncate(path, 0)
++
++
++def _match_page_size(source, destination):
++    # SQLite cannot change the page size of a database while it is in WAL mode.
++    if _pragma(destination, "journal_mode") == "wal" and _pragma(
++        source, "page_size"
++    ) != _pragma(destination, "page_size"):
++        destination.execute("PRAGMA journal_mode=DELETE").fetchone()
++
++
++def _raise_if_busy(status, remaining, total):
++    # Connection.backup() retries forever on a lock. By the time we get here
++    # SQLite has already waited for the busy timeout.
++    if status in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
++        raise sqlite3.OperationalError("database is locked")
++
++
++def _make_standalone(destination):
++    """Ensure the main database file alone holds the whole backup."""
++    # The backup copies the source's WAL flag; read it back from the file.
++    destination.execute("SELECT 1 FROM sqlite_master").fetchone()
++    if _pragma(destination, "journal_mode") != "wal":
++        return
++    try:
++        destination.execute("PRAGMA journal_mode=DELETE").fetchone()
++    except sqlite3.OperationalError:
++        # Another connection has the destination open in WAL mode, so it has to
++        # stay in that mode. Move everything into the main file instead.
++        busy = destination.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
++        if busy:
++            raise
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ce82191
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,222 @@
++import os
++import shutil
++import sqlite3
++import subprocess
++import sys
++import tempfile
++import unittest
++from contextlib import closing
++from pathlib import Path
++from unittest import mock
++
++import solution
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.dir = Path(directory.name)
++        self.source = self.dir / "source.db"
++        self.destination = self.dir / "destination.db"
++
++    def open(self, path, wal=False, page_size=None):
++        connection = sqlite3.connect(path, isolation_level=None)
++        self.addCleanup(connection.close)
++        if page_size:
++            connection.execute(f"PRAGMA page_size={page_size}")
++        if wal:
++            mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]
++            self.assertEqual(mode, "wal")
++            connection.execute("PRAGMA wal_autocheckpoint=0")
++        return connection
++
++    def make(self, path, values, **options):
++        connection = self.open(path, **options)
++        connection.execute("BEGIN")
++        connection.execute("CREATE TABLE t (v)")
++        connection.executemany("INSERT INTO t VALUES (?)", [(v,) for v in values])
++        connection.execute("COMMIT")
++        return connection
++
++    def values(self, path):
++        with closing(sqlite3.connect(path)) as connection:
++            return [v for (v,) in connection.execute("SELECT v FROM t ORDER BY v")]
++
++    def assert_standalone(self, path, expected):
++        """The main file, moved away from any sidecar files, is complete."""
++        with tempfile.TemporaryDirectory() as directory:
++            alone = Path(directory) / "alone.db"
++            shutil.copyfile(path, alone)
++            self.assertEqual(self.values(alone), expected)
++            with closing(sqlite3.connect(alone)) as connection:
++                check = connection.execute("PRAGMA integrity_check").fetchone()[0]
++            self.assertEqual(check, "ok")
++
++    def assert_no_sidecars(self, path):
++        for suffix in ("-wal", "-shm", "-journal"):
++            self.assertFalse(os.path.exists(f"{path}{suffix}"), suffix)
++
++    def test_includes_wal_and_leaves_source_untouched(self):
++        source = self.make(self.source, [1, 2], wal=True)
++        wal = Path(f"{self.source}-wal")
++        before = self.source.read_bytes(), wal.read_bytes()
++        self.assertNotIn(b"CREATE TABLE", before[0])
++
++        self.assertIsNone(backup_database(self.source, self.destination))
++
++        self.assertEqual((self.source.read_bytes(), wal.read_bytes()), before)
++        self.assert_no_sidecars(self.destination)
++        self.assertEqual(self.destination.read_bytes()[18:20], b"\x01\x01")
++        self.assert_standalone(self.destination, [1, 2])
++        source.execute("INSERT INTO t VALUES (3)")
++        self.assertEqual(self.values(self.source), [1, 2, 3])
++        self.assertEqual(self.values(self.destination), [1, 2])
++
++    def test_excludes_uncommitted_changes(self):
++        for wal in (True, False):
++            with self.subTest(wal=wal):
++                path = self.dir / f"source-{wal}.db"
++                source = self.make(path, [1], wal=wal)
++                source.execute("PRAGMA cache_size=1")
++                source.execute("BEGIN IMMEDIATE")
++                source.execute("INSERT INTO t VALUES (2)")
++                if wal:  # Spill uncommitted pages into the WAL.
++                    source.executemany(
++                        "INSERT INTO t VALUES (?)", [("x" * 3000,)] * 50
++                    )
++                backup_database(path, self.destination)
++                self.assert_standalone(self.destination, [1])
++                self.assertTrue(source.in_transaction)
++                source.execute("COMMIT")
++                self.assertIn(2, self.values(path))
++
++    def test_orphaned_wal_is_read_and_kept(self):
++        # A crashed writer leaves the WAL with no connection open, making the
++        # helper's connection the last one to close.
++        for checkpoint in (False, True):
++            with self.subTest(checkpoint=checkpoint):
++                path = self.dir / f"crashed-{checkpoint}.db"
++                script = (
++                    "import os, sqlite3, sys\n"
++                    "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
++                    "c.execute('PRAGMA journal_mode=WAL')\n"
++                    "c.execute('CREATE TABLE t (v)')\n"
++                    "c.execute('INSERT INTO t VALUES (1)')\n"
++                    "if sys.argv[2] == 'True':\n"
++                    "    c.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchall()\n"
++                    "os._exit(0)\n"
++                )
++                subprocess.run(
++                    [sys.executable, "-c", script, str(path), str(checkpoint)],
++                    check=True,
++                )
++                wal = Path(f"{path}-wal")
++                before = path.read_bytes(), wal.read_bytes()
++                self.assertTrue(before[1])
++                backup_database(path, self.destination)
++                self.assertEqual((path.read_bytes(), wal.read_bytes()), before)
++                self.assert_standalone(self.destination, [1])
++
++    def test_replaces_existing_database(self):
++        self.make(self.source, [1], wal=True, page_size=8192)
++        for wal in (False, True):
++            for page_size in (1024, 8192):
++                with self.subTest(wal=wal, page_size=page_size):
++                    path = self.dir / f"old-{wal}-{page_size}.db"
++                    old = self.make(path, range(5000), wal=wal, page_size=page_size)
++                    old.execute("CREATE TABLE stale (v)")
++                    old.close()
++                    backup_database(self.source, path)
++                    self.assert_no_sidecars(path)
++                    self.assert_standalone(path, [1])
++                    with closing(sqlite3.connect(path)) as connection:
++                        names = connection.execute("SELECT name FROM sqlite_master")
++                        self.assertEqual(names.fetchall(), [("t",)])
++
++    def test_replaces_destination_open_elsewhere(self):
++        self.make(self.source, [1], wal=True)
++        for wal in (False, True):
++            with self.subTest(wal=wal):
++                path = self.dir / f"open-{wal}.db"
++                peer = self.make(path, [8, 9], wal=wal)
++                backup_database(self.source, path)
++                self.assertEqual(
++                    peer.execute("SELECT v FROM t").fetchall(), [(1,)]
++                )
++                self.assert_standalone(path, [1])
++
++    def test_replaces_unreadable_destination(self):
++        self.make(self.source, [1], wal=True)
++        self.make(self.destination, range(5000)).close()
++        torn = self.destination.read_bytes()[:8192]
++        for contents in (b"", b"not a database " * 500, torn):
++            with self.subTest(contents=contents[:16]):
++                self.destination.write_bytes(contents)
++                backup_database(self.source, self.destination)
++                self.assert_standalone(self.destination, [1])
++
++    def test_locked_destination_fails_and_is_preserved(self):
++        self.make(self.source, [1], wal=True)
++        peer = self.make(self.destination, [9])
++        peer.execute("BEGIN IMMEDIATE")
++        with mock.patch.object(solution, "_BUSY_TIMEOUT_SECONDS", 0.05):
++            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
++                backup_database(self.source, self.destination)
++        peer.execute("COMMIT")
++        self.assertEqual(self.values(self.destination), [9])
++
++    def test_reports_destination_that_cannot_be_made_standalone(self):
++        self.make(self.source, [1], wal=True)
++        peer = self.make(self.destination, [9], wal=True)
++        peer.execute("BEGIN")
++        peer.execute("SELECT * FROM t").fetchall()
++        with mock.patch.object(solution, "_BUSY_TIMEOUT_SECONDS", 0.05):
++            with self.assertRaises(sqlite3.OperationalError):
++                backup_database(self.source, self.destination)
++
++    def test_bad_source_preserves_destination(self):
++        self.make(self.destination, [9]).close()
++        with self.assertRaises(FileNotFoundError):
++            backup_database(self.source, self.destination)
++        self.assertFalse(self.source.exists())
++        self.source.write_bytes(b"not a database " * 500)
++        with self.assertRaises(sqlite3.DatabaseError):
++            backup_database(self.source, self.destination)
++        self.assertEqual(self.values(self.destination), [9])
++
++    def test_same_file_is_rejected(self):
++        self.make(self.source, [1], wal=True)
++        os.symlink(self.source, self.destination)
++        for path in (self.source, self.destination):
++            with self.assertRaises(shutil.SameFileError):
++                backup_database(self.source, path)
++        self.assertEqual(self.values(self.source), [1])
++
++    def test_empty_source(self):
++        self.source.touch()
++        self.make(self.destination, [9]).close()
++        backup_database(self.source, self.destination)
++        with closing(sqlite3.connect(self.destination)) as connection:
++            rows = connection.execute("SELECT * FROM sqlite_master").fetchall()
++        self.assertEqual(rows, [])
++
++    def test_path_types_and_special_names(self):
++        source = self.dir / "a?b#c%20 é.db"
++        self.make(source, [1], wal=True)
++        destination = self.dir / "d?mode=ro#%41.db"
++        for convert in (str, os.fsencode, Path):
++            with self.subTest(convert=convert):
++                backup_database(convert(source), convert(destination))
++                self.assertEqual(self.values(destination), [1])
++                destination.unlink()
++
++        self.addCleanup(os.chdir, os.getcwd())
++        os.chdir(self.dir)
++        backup_database(source.name, ":memory:")
++        self.assertEqual(self.values(self.dir / ":memory:"), [1])
++
++
++if __name__ == "__main__":
++    unittest.main()

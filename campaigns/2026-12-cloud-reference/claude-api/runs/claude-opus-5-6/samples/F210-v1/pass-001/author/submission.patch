@@ -1,0 +1,165 @@
+diff --git a/solution.py b/solution.py
+index 12366df..057e647 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,24 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        self._release_task = None
++
+     async def close(self):
+-        if self.closed:return
++        """Release the backend once; every caller shares that one outcome."""
++        if self.closed:
++            return
++        # No await between the check and the assignment, so only one caller
++        # can start the release. The task is kept after it finishes so that
++        # later callers see the same failure instead of retrying.
++        if self._release_task is None:
++            self._release_task = asyncio.create_task(self._run_release())
++        # shield: cancelling a waiter must not cancel the shared release.
++        await asyncio.shield(self._release_task)
++
++    async def _run_release(self):
+         await self.release()
+-        self.closed=True
++        self.closed = True
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ff47edf
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,127 @@
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class Backend:
++    """Release callback that blocks until `gate` is set, then maybe fails."""
++
++    def __init__(self, error=None):
++        self.calls = 0
++        self.finished = False
++        self.error = error
++        self.started = asyncio.Event()
++        self.gate = asyncio.Event()
++
++    async def release(self):
++        self.calls += 1
++        self.started.set()
++        await self.gate.wait()
++        if self.error is not None:
++            raise self.error
++        self.finished = True
++
++
++async def settle():
++    for _ in range(5):
++        await asyncio.sleep(0)
++
++
++class CloseTests(unittest.IsolatedAsyncioTestCase):
++    async def start(self, waiters, error=None):
++        backend = Backend(error)
++        resource = Resource(backend.release)
++        tasks = [asyncio.create_task(resource.close()) for _ in range(waiters)]
++        await asyncio.wait_for(backend.started.wait(), 1)
++        await settle()
++        return backend, resource, tasks
++
++    async def results(self, tasks):
++        return await asyncio.wait_for(
++            asyncio.gather(*tasks, return_exceptions=True), 1
++        )
++
++    async def test_sequential_close_releases_once(self):
++        backend = Backend()
++        backend.gate.set()
++        resource = Resource(backend.release)
++        self.assertFalse(resource.closed)
++        self.assertIsNone(await resource.close())
++        self.assertTrue(resource.closed)
++        self.assertIsNone(await resource.close())
++        self.assertEqual(backend.calls, 1)
++
++    async def test_concurrent_callers_wait_for_one_release(self):
++        backend, resource, tasks = await self.start(3)
++        self.assertFalse(any(t.done() for t in tasks))
++        self.assertFalse(resource.closed)
++        backend.gate.set()
++        self.assertEqual(await self.results(tasks), [None] * 3)
++        self.assertTrue(backend.finished)
++        self.assertTrue(resource.closed)
++        self.assertEqual(backend.calls, 1)
++
++    async def test_cancelled_waiter_does_not_cancel_release(self):
++        for index in (0, 1):  # the caller that started it, and a joiner
++            with self.subTest(cancelled=index):
++                backend, resource, tasks = await self.start(2)
++                tasks[index].cancel()
++                await settle()
++                self.assertTrue(tasks[index].cancelled())
++                self.assertFalse(tasks[1 - index].done())
++                backend.gate.set()
++                await asyncio.wait_for(tasks[1 - index], 1)
++                self.assertTrue(backend.finished)
++                self.assertEqual(backend.calls, 1)
++
++    async def test_later_caller_joins_after_all_waiters_cancelled(self):
++        backend, resource, tasks = await self.start(2)
++        for task in tasks:
++            task.cancel()
++        await settle()
++        late = asyncio.create_task(resource.close())
++        await settle()
++        self.assertFalse(late.done())
++        backend.gate.set()
++        await asyncio.wait_for(late, 1)
++        self.assertTrue(backend.finished)
++        self.assertEqual(backend.calls, 1)
++
++    async def test_failure_reaches_current_and_later_callers(self):
++        error = RuntimeError("release failed")
++        backend, resource, tasks = await self.start(3, error)
++        backend.gate.set()
++        for result in await self.results(tasks):
++            self.assertIs(result, error)
++        for _ in range(2):
++            with self.assertRaises(RuntimeError) as caught:
++                await resource.close()
++            self.assertIs(caught.exception, error)
++        self.assertFalse(resource.closed)
++        self.assertEqual(backend.calls, 1)
++
++    async def test_failure_after_all_waiters_cancelled_is_not_lost(self):
++        error = RuntimeError("release failed")
++        backend, resource, tasks = await self.start(1, error)
++        tasks[0].cancel()
++        await settle()
++        backend.gate.set()
++        await settle()
++        with self.assertRaises(RuntimeError) as caught:
++            await resource.close()
++        self.assertIs(caught.exception, error)
++        self.assertEqual(backend.calls, 1)
++
++    async def test_release_raising_cancelled_error_is_not_retried(self):
++        backend, resource, tasks = await self.start(2, asyncio.CancelledError())
++        backend.gate.set()
++        for result in await self.results(tasks):
++            self.assertIsInstance(result, asyncio.CancelledError)
++        with self.assertRaises(asyncio.CancelledError):
++            await resource.close()
++        self.assertEqual(backend.calls, 1)
++
++
++if __name__ == "__main__":
++    unittest.main()

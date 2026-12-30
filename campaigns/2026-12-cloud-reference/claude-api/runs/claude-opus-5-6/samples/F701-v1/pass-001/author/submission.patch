@@ -1,0 +1,285 @@
+diff --git a/solution.py b/solution.py
+index e1b2a61..c7b601a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,85 @@
+ import select
++import socket
++import time
++
++_RECV_SIZE = 65536
++
++
+ class EdgeReader:
+-    def __init__(self,sock):
+-        self.sock=sock;self.old=sock.gettimeout();sock.setblocking(False)
+-        self.poller=select.epoll();self.poller.register(sock.fileno(),select.EPOLLIN|select.EPOLLET)
+-    def read_ready(self,timeout):
+-        if not self.poller.poll(timeout):return b''
+-        return self.sock.recv(4096)
+-    def close(self):self.poller.close();self.sock.settimeout(self.old)
++    """Edge-triggered epoll reader for a socket it does not own."""
++
++    def __init__(self, sock):
++        self.sock = sock
++        self.old = sock.gettimeout()
++        self._eof = False
++        self._error = None
++        # True while an edge has been consumed but the socket has not been
++        # drained yet; epoll will not necessarily report that data again.
++        self._undrained = False
++        self.poller = select.epoll()
++        try:
++            sock.setblocking(False)
++            self.poller.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
++        except BaseException:
++            self.close()
++            raise
++
++    def read_ready(self, timeout):
++        """Wait up to timeout seconds and return all bytes available.
++
++        None or a negative timeout waits indefinitely. Returns b'' on timeout
++        or at EOF; once EOF has been seen, later calls return b'' immediately.
++        A socket error hit after some bytes were read is raised by the next
++        call, so those bytes are not lost.
++        """
++        self.poller.fileno()  # raises ValueError once closed
++        if self._error is not None:
++            error, self._error = self._error, None
++            raise error
++        if self._eof:
++            return b''
++
++        deadline = None
++        if timeout is not None and timeout >= 0:
++            deadline = time.monotonic() + timeout
++        while True:
++            if not self._undrained:
++                if not self.poller.poll(timeout):
++                    return b''
++                self._undrained = True
++            data = self._drain()
++            if data or self._eof:
++                return data
++            # Woken with nothing to read (e.g. another reader took the data or a
++            # datagram failed its checksum): wait out the remaining time.
++            if deadline is not None:
++                timeout = max(0, deadline - time.monotonic())
++
++    def _drain(self):
++        chunks = []
++        while True:
++            try:
++                chunk = self.sock.recv(_RECV_SIZE)
++            except BlockingIOError:
++                self._undrained = False
++                break
++            except OSError as error:
++                if not chunks:
++                    raise
++                self._error = error
++                break
++            if chunk:
++                chunks.append(chunk)
++            elif self.sock.type != socket.SOCK_DGRAM:
++                # An empty datagram is valid; elsewhere b'' means EOF.
++                self._eof = True
++                break
++        return b''.join(chunks)
++
++    def close(self):
++        """Close the epoll object and restore the socket's timeout."""
++        if self.poller.closed:
++            return
++        self.poller.close()
++        if self.sock.fileno() != -1:
++            self.sock.settimeout(self.old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..c08de29
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,182 @@
++import os
++import socket
++import struct
++import threading
++import time
++import unittest
++
++from solution import EdgeReader
++
++
++class EdgeReaderTest(unittest.TestCase):
++    def pair(self, kind=socket.SOCK_STREAM):
++        a, b = socket.socketpair(socket.AF_UNIX, kind)
++        self.addCleanup(a.close)
++        self.addCleanup(b.close)
++        return a, b
++
++    def tcp_pair(self):
++        with socket.create_server(('127.0.0.1', 0)) as server:
++            a = socket.create_connection(server.getsockname())
++            b, _ = server.accept()
++        self.addCleanup(a.close)
++        self.addCleanup(b.close)
++        return a, b
++
++    def reader(self, sock):
++        reader = EdgeReader(sock)
++        self.addCleanup(reader.close)
++        return reader
++
++    def test_one_edge_drains_more_than_one_buffer(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        payload = os.urandom(150_000)
++        b.sendall(payload)
++        self.assertEqual(reader.read_ready(1), payload)
++        self.assertEqual(reader.read_ready(0), b'')
++
++    def test_exact_buffer_multiples(self):
++        for size in (4096, 8192, 65536):
++            with self.subTest(size=size):
++                a, b = self.pair()
++                reader = self.reader(a)
++                b.sendall(b'x' * size)
++                self.assertEqual(reader.read_ready(1), b'x' * size)
++                self.assertEqual(reader.read_ready(0), b'')
++
++    def test_data_queued_before_registration(self):
++        a, b = self.pair()
++        b.sendall(b'early')
++        self.assertEqual(self.reader(a).read_ready(1), b'early')
++
++    def test_each_new_write_is_reported(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        for message in (b'one', b'two', b'three'):
++            b.sendall(message)
++            self.assertEqual(reader.read_ready(1), message)
++
++    def test_timeout_returns_empty(self):
++        a, _ = self.pair()
++        reader = self.reader(a)
++        self.assertEqual(reader.read_ready(0), b'')
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(0.05), b'')
++        self.assertGreaterEqual(time.monotonic() - start, 0.04)
++
++    def test_is_edge_triggered(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        b.sendall(b'data')
++        self.assertTrue(reader.poller.poll(1))
++        self.assertEqual(reader.poller.poll(0), [])  # still unread, no new edge
++        self.assertEqual(a.recv(10), b'data')
++
++    def test_stale_edge_keeps_waiting(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        b.sendall(b'old')
++        self.assertEqual(a.recv(10), b'old')  # the edge's data is already gone
++        timer = threading.Timer(0.1, b.sendall, (b'new',))
++        timer.start()
++        self.addCleanup(timer.join)
++        self.assertEqual(reader.read_ready(5), b'new')
++
++    def test_stale_edge_honours_timeout(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        b.sendall(b'old')
++        a.recv(10)
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(0.05), b'')
++        self.assertGreaterEqual(time.monotonic() - start, 0.04)
++
++    def test_data_then_eof(self):
++        a, b = self.pair()
++        reader = self.reader(a)
++        b.sendall(b'z' * 100_000)
++        b.close()
++        self.assertEqual(reader.read_ready(1), b'z' * 100_000)
++        # The EOF edge is already consumed; this must not wait for another.
++        start = time.monotonic()
++        self.assertEqual(reader.read_ready(5), b'')
++        self.assertLess(time.monotonic() - start, 2)
++
++    def test_reset_does_not_discard_data(self):
++        a, b = self.tcp_pair()
++        reader = self.reader(a)
++        real_recv = a.recv
++
++        class ResetAfterFirstRecv:
++            """Forces an RST between two receives of the same drain."""
++            type = a.type
++            fileno = a.fileno
++            settimeout = a.settimeout
++            reset = False
++
++            def recv(self, size):
++                data = real_recv(size)
++                if not self.reset:
++                    self.reset = True
++                    b.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
++                                 struct.pack('ii', 1, 0))
++                    b.close()
++                return data
++
++        reader.sock = ResetAfterFirstRecv()
++        b.sendall(b'kept')
++        self.assertEqual(reader.read_ready(1), b'kept')
++        with self.assertRaises(ConnectionResetError):
++            reader.read_ready(1)
++        self.assertEqual(reader.read_ready(1), b'')
++
++    def test_empty_datagram_is_not_eof(self):
++        a, b = self.pair(socket.SOCK_DGRAM)
++        reader = self.reader(a)
++        for message in (b'one', b'', b'two'):
++            b.send(message)
++        self.assertEqual(reader.read_ready(1), b'onetwo')
++        b.send(b'three')
++        self.assertEqual(reader.read_ready(1), b'three')
++
++    def test_close_restores_timeout_and_keeps_socket_open(self):
++        for timeout in (None, 0.0, 2.5):
++            with self.subTest(timeout=timeout):
++                a, b = self.pair()
++                a.settimeout(timeout)
++                reader = EdgeReader(a)
++                self.assertEqual(a.gettimeout(), 0.0)
++                reader.close()
++                self.assertTrue(reader.poller.closed)
++                self.assertEqual(a.gettimeout(), timeout)
++                b.sendall(b'ok')
++                self.assertEqual(a.recv(10), b'ok')
++
++    def test_repeated_close_leaves_timeout_alone(self):
++        a, _ = self.pair()
++        reader = EdgeReader(a)
++        reader.close()
++        a.settimeout(3)
++        reader.close()
++        self.assertEqual(a.gettimeout(), 3)
++
++    def test_close_after_socket_closed(self):
++        a, _ = self.pair()
++        reader = EdgeReader(a)
++        a.close()
++        reader.close()
++        self.assertTrue(reader.poller.closed)
++
++    def test_read_after_close_raises(self):
++        a, b = self.pair()
++        reader = EdgeReader(a)
++        b.close()
++        self.assertEqual(reader.read_ready(1), b'')
++        reader.close()
++        with self.assertRaises(ValueError):
++            reader.read_ready(0)
++
++
++if __name__ == '__main__':
++    unittest.main()

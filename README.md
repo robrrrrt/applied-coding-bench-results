@@ -16,6 +16,7 @@ epochs/                         runtime epoch definitions (epochs.json), their r
 campaigns/<campaign-id>/
   campaign.json                 hypotheses, fixture set, runtime epoch(s), profiles, builds
   <epoch>/runs/<run>/           fixture-results.json (exported by ACB) and a README for one run
+                                (cloud rows have no runtime epoch: the folder names the API instead)
 ```
 
 Rebuild the tables and site with the pinned harness:
@@ -36,7 +37,7 @@ Every record carries hashes of the harness code (`controller_lock_sha256`), the 
 
 Each run folder has `samples/<fixture>/<pass>/` with what one sample left behind, for analysis beyond the tables:
 
-- `author/transcript.jsonl`: the agent session (model messages, reasoning, tool calls and tool results), one JSON object per line. Progress-tick lines (`thinking_tokens`) are removed; nothing else is edited.
+- `author/transcript.jsonl`: the agent session (model messages, reasoning, tool calls and tool results), one JSON object per line. Progress-tick lines (`thinking_tokens`) are removed, and for cloud rows the agent's plan-usage notices (`rate_limit_event`); nothing else is edited.
 - `author/inference.jsonl`: one line per model request (sampling settings, token counts, timings, status).
 - `author/response-*.sse`: the raw stream of a reply that never finished (a timeout or a watchdog stop). Such a reply is not in the transcript. Finished replies' streams are not kept.
 - `author/submission.patch`, `author/attempt.json`, `result.json`, `policy.json`, and `grade-<platform>/` (grader result and output).

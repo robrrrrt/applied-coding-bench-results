@@ -1,0 +1,120 @@
+diff --git a/solution.py b/solution.py
+index 8687490..b087849 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,16 @@
+ import os
++
++
+ def drain_counter(fd):
+-    try:
+-        os.eventfd_read(fd)
+-        return 1
+-    except BlockingIOError:return 0
++    """Drain a nonblocking eventfd and return the sum of the values read.
++
++    Reads until EAGAIN: an ordinary eventfd yields its whole counter in one
++    read, while an EFD_SEMAPHORE eventfd yields 1 per read. The descriptor is
++    left open with its flags unchanged. Errors other than EAGAIN propagate.
++    """
++    total = 0
++    while True:
++        try:
++            total += os.eventfd_read(fd)
++        except BlockingIOError:
++            return total
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..6b8281b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,89 @@
++import errno
++import fcntl
++import os
++import unittest
++from unittest import mock
++
++from solution import drain_counter
++
++MAX_COUNTER = 2**64 - 2  # largest value an eventfd counter can hold
++
++
++class DrainCounterTests(unittest.TestCase):
++    def make_fd(self, initval=0, flags=0):
++        fd = os.eventfd(initval, os.EFD_NONBLOCK | os.EFD_CLOEXEC | flags)
++        self.addCleanup(os.close, fd)
++        return fd
++
++    def assert_empty(self, fd):
++        with self.assertRaises(BlockingIOError):
++            os.eventfd_read(fd)
++
++    def test_empty_returns_zero(self):
++        for flags in (0, os.EFD_SEMAPHORE):
++            with self.subTest(flags=flags):
++                self.assertEqual(drain_counter(self.make_fd(flags=flags)), 0)
++
++    def test_sums_values_and_empties_counter(self):
++        for flags in (0, os.EFD_SEMAPHORE):
++            with self.subTest(flags=flags):
++                fd = self.make_fd(2, flags)
++                os.eventfd_write(fd, 5)
++                os.eventfd_write(fd, 300)
++                self.assertEqual(drain_counter(fd), 307)
++                self.assert_empty(fd)
++
++    def test_full_unsigned_64_bit_range(self):
++        for value in (2**32 + 1, 2**63, MAX_COUNTER):
++            with self.subTest(value=value):
++                fd = self.make_fd()
++                os.eventfd_write(fd, value)
++                self.assertEqual(drain_counter(fd), value)
++                self.assert_empty(fd)
++
++    def test_includes_writes_arriving_while_draining(self):
++        fd = self.make_fd(3)
++        real_read = os.eventfd_read
++        pending = [4]
++
++        def read_then_write(read_fd):
++            value = real_read(read_fd)
++            if pending:
++                os.eventfd_write(read_fd, pending.pop())
++            return value
++
++        with mock.patch("os.eventfd_read", read_then_write):
++            self.assertEqual(drain_counter(fd), 7)
++        self.assert_empty(fd)
++
++    def test_descriptor_stays_open_with_same_flags_and_is_reusable(self):
++        for flags in (0, os.EFD_SEMAPHORE):
++            with self.subTest(flags=flags):
++                fd = self.make_fd(3, flags)
++                before = (fcntl.fcntl(fd, fcntl.F_GETFL),
++                          fcntl.fcntl(fd, fcntl.F_GETFD))
++                self.assertEqual(drain_counter(fd), 3)
++                after = (fcntl.fcntl(fd, fcntl.F_GETFL),
++                         fcntl.fcntl(fd, fcntl.F_GETFD))
++                self.assertEqual(after, before)
++                os.eventfd_write(fd, 4)
++                self.assertEqual(drain_counter(fd), 4)
++
++    def test_unexpected_read_error_propagates(self):
++        # A write-only descriptor is not readable: read() fails with EBADF.
++        fd = os.open(os.devnull, os.O_WRONLY)
++        self.addCleanup(os.close, fd)
++        with self.assertRaises(OSError) as caught:
++            drain_counter(fd)
++        self.assertEqual(caught.exception.errno, errno.EBADF)
++
++    def test_error_after_successful_read_propagates(self):
++        error = OSError(errno.EIO, "I/O error")
++        with mock.patch("os.eventfd_read", side_effect=[5, error]):
++            with self.assertRaises(OSError) as caught:
++                drain_counter(-1)
++        self.assertIs(caught.exception, error)
++
++
++if __name__ == "__main__":
++    unittest.main()

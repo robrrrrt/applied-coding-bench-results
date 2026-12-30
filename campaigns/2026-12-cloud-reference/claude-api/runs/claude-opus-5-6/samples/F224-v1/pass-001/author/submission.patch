@@ -1,0 +1,191 @@
+diff --git a/solution.py b/solution.py
+index 8971343..cf595a9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -8,11 +8,38 @@ class Handler(BaseHTTPRequestHandler):
+ class Service:
+     def __init__(self,path):self.path=Path(path);self.config=json.loads(self.path.read_text());self.server=None
+     def start(self):
+-        self.server=ThreadingHTTPServer(('127.0.0.1',self.config['port']),Handler)
+-        self.thread=threading.Thread(target=self.server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
+-        return self.server.server_port
++        if self.server:return self.server.server_port
++        return self._serve(self._bind(self.config['port']))
+     def stop(self):
+         if self.server:self.server.shutdown();self.server.server_close();self.thread.join();self.server=None
+     def change_port(self,port):
++        """Persist port; if running, restart on it and return the actual port.
++
++        If the new port is invalid or cannot be bound, raise and leave the
++        settings file, active configuration and running server untouched.
++        """
++        if type(port) is not int or not 0<=port<=65535:
++            raise ValueError(f'port must be an integer from 0 to 65535, got {port!r}')
++        if not self.server:
++            self._save_port(port)
++            return None
++        if port==self.server.server_port:
++            # Our own listener holds this port, so it cannot be bound in advance.
++            self._save_port(port)
++            self.stop()
++            return self.start()
++        # Bind before saving or stopping so a failure has nothing to undo.
++        server=self._bind(port)
++        try:self._save_port(port)
++        except BaseException:server.server_close();raise
++        self.stop()
++        return self._serve(server)
++    def _bind(self,port):return ThreadingHTTPServer(('127.0.0.1',port),Handler)
++    def _serve(self,server):
++        self.server=server
++        self.thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True);self.thread.start()
++        return server.server_port
++    def _save_port(self,port):
++        # Re-read so settings edited on disk since startup are preserved.
+         data=json.loads(self.path.read_text());data['port']=port;self.path.write_text(json.dumps(data))
+-        if self.server:self.stop();return self.start()
++        self.config['port']=port
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..fc6357a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,138 @@
++import json
++import socket
++import tempfile
++import unittest
++from http.client import HTTPConnection
++from pathlib import Path
++
++from solution import Service
++
++UNRELATED = {'name': 'café', 'nested': {'debug': True, 'tags': [1, None]}}
++
++
++def free_port():
++    with socket.socket() as s:
++        s.bind(('127.0.0.1', 0))
++        return s.getsockname()[1]
++
++
++def fetch(port):
++    conn = HTTPConnection('127.0.0.1', port, timeout=5)
++    try:
++        conn.request('GET', '/')
++        return conn.getresponse().read()
++    finally:
++        conn.close()
++
++
++class ServiceTest(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.path = Path(tmp.name) / 'settings.json'
++        self.write(port=0, **UNRELATED)
++
++    def write(self, **settings):
++        self.path.write_text(json.dumps(settings))
++
++    def saved(self):
++        return json.loads(self.path.read_text())
++
++    def service(self):
++        service = Service(self.path)
++        self.addCleanup(service.stop)
++        return service
++
++    def assertClosed(self, port):
++        with self.assertRaises(ConnectionRefusedError):
++            fetch(port)
++
++    def test_running_change_restarts_on_new_port(self):
++        service = self.service()
++        old, new = service.start(), free_port()
++        old_thread = service.thread
++        self.assertEqual(service.change_port(new), new)
++        self.assertEqual(fetch(new), b'ok')
++        self.assertClosed(old)
++        self.assertFalse(old_thread.is_alive())
++        self.assertEqual(service.config['port'], new)
++
++    def test_new_port_survives_stop_start_and_new_instance(self):
++        service = self.service()
++        service.start()
++        new = free_port()
++        service.change_port(new)
++        service.stop()
++        self.assertEqual(service.start(), new)
++        service.stop()
++        self.assertEqual(self.service().start(), new)
++
++    def test_stopped_change_stays_stopped_until_started(self):
++        service, new = self.service(), free_port()
++        self.assertIsNone(service.change_port(new))
++        self.assertIsNone(service.server)
++        self.assertClosed(new)
++        self.assertEqual(service.start(), new)
++
++    def test_only_port_is_persisted(self):
++        service, new = self.service(), free_port()
++        self.write(port=0, added_later='keep', **UNRELATED)
++        service.config['name'] = 'in-memory only'
++        service.change_port(new)
++        self.assertEqual(
++            self.saved(), {'port': new, 'added_later': 'keep', **UNRELATED})
++
++    def test_change_to_zero_allocates_and_persists_zero(self):
++        self.write(port=free_port())
++        service = self.service()
++        service.start()
++        actual = service.change_port(0)
++        self.assertGreater(actual, 0)
++        self.assertEqual(fetch(actual), b'ok')
++        self.assertEqual(self.saved()['port'], 0)
++
++    def test_change_to_current_port_pins_it(self):
++        service = self.service()
++        port = service.start()
++        self.assertEqual(service.change_port(port), port)
++        self.assertEqual(fetch(port), b'ok')
++        self.assertEqual(self.saved()['port'], port)
++
++    def test_occupied_port_leaves_everything_unchanged(self):
++        service = self.service()
++        old = service.start()
++        with socket.socket() as blocker:
++            blocker.bind(('127.0.0.1', 0))
++            blocker.listen()
++            with self.assertRaises(OSError):
++                service.change_port(blocker.getsockname()[1])
++        self.assertEqual(fetch(old), b'ok')
++        self.assertEqual(self.saved()['port'], 0)
++        self.assertEqual(service.config['port'], 0)
++
++    def test_invalid_port_is_rejected_without_saving(self):
++        service = self.service()
++        for port in (-1, 65536, '8080', None, True):
++            with self.subTest(port=port), self.assertRaises(ValueError):
++                service.change_port(port)
++        self.assertEqual(self.saved(), {'port': 0, **UNRELATED})
++
++    def test_stop_closes_listener_and_joins_thread(self):
++        service = self.service()
++        port = service.start()
++        thread = service.thread
++        service.stop()
++        self.assertFalse(thread.is_alive())
++        self.assertClosed(port)
++        service.stop()
++
++    def test_repeated_start_keeps_the_same_listener(self):
++        service = self.service()
++        port = service.start()
++        self.assertEqual(service.start(), port)
++        service.stop()
++        self.assertClosed(port)
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,146 @@
+diff --git a/solution.py b/solution.py
+index ce4cd98..551821d 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,21 @@
+ import asyncio
++
++
+ class StoreQueue:
+-    def __init__(self):self.pending=[]
+-    def submit(self,work):
+-        task=asyncio.ensure_future(work);self.pending.append(task);return task
++    def __init__(self):
++        self.pending = []
++
++    def submit(self, work):
++        task = asyncio.ensure_future(work)
++        self.pending.append(task)
++        return task
++
+     async def drain(self):
+-        batch=self.pending;self.pending=[]
+-        await asyncio.gather(*batch,return_exceptions=True)
++        batch = self.pending
++        self.pending = []
++        # return_exceptions makes gather wait for the whole batch despite failures.
++        await asyncio.gather(*batch, return_exceptions=True)
++        # Ask the tasks rather than gather's results, which cannot distinguish a
++        # raised exception from an exception object returned as a value.
++        for task in batch:
++            task.result()
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..6d5a6be
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,109 @@
++import asyncio
++import unittest
++
++from solution import StoreQueue
++
++
++async def fail(error, gate=None):
++    if gate is not None:
++        await gate.wait()
++    raise error
++
++
++async def settle():
++    for _ in range(5):
++        await asyncio.sleep(0)
++
++
++class StoreQueueTest(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self.queue = StoreQueue()
++
++    async def test_empty_and_successful_drains(self):
++        await self.queue.drain()
++        task = self.queue.submit(asyncio.sleep(0, "ok"))
++        self.assertIsInstance(task, asyncio.Task)
++        self.assertIsNone(await self.queue.drain())
++        self.assertEqual(task.result(), "ok")
++
++    async def test_failure_waits_for_later_tasks(self):
++        gate = asyncio.Event()
++        error = ValueError("store failed")
++        self.queue.submit(fail(error))
++        later = self.queue.submit(gate.wait())
++        drain = asyncio.create_task(self.queue.drain())
++        await settle()
++        self.assertFalse(drain.done())
++        gate.set()
++        with self.assertRaises(ValueError) as caught:
++            await drain
++        self.assertIs(caught.exception, error)
++        self.assertTrue(later.result())
++
++    async def test_first_failure_is_by_submission_not_completion(self):
++        gate = asyncio.Event()
++        first = ValueError("submitted first, fails last")
++        self.queue.submit(asyncio.sleep(0))
++        self.queue.submit(fail(first, gate))
++        second = self.queue.submit(fail(KeyError("fails first")))
++        drain = asyncio.create_task(self.queue.drain())
++        await settle()
++        self.assertTrue(second.done())
++        self.assertFalse(drain.done())
++        gate.set()
++        with self.assertRaises(ValueError) as caught:
++            await drain
++        self.assertIs(caught.exception, first)
++
++    async def test_failure_completed_before_drain_is_raised_once(self):
++        task = self.queue.submit(fail(ValueError("early")))
++        await settle()
++        self.assertTrue(task.done())
++        with self.assertRaises(ValueError):
++            await self.queue.drain()
++        await self.queue.drain()
++
++    async def test_submission_during_drain_belongs_to_next_drain(self):
++        gate = asyncio.Event()
++        self.queue.submit(gate.wait())
++        drain = asyncio.create_task(self.queue.drain())
++        await settle()
++        late = self.queue.submit(fail(KeyError("late")))
++        await settle()
++        self.assertTrue(late.done())
++        gate.set()
++        await drain
++        with self.assertRaises(KeyError):
++            await self.queue.drain()
++
++    async def test_drain_does_not_wait_for_late_submission(self):
++        first_gate, late_gate = asyncio.Event(), asyncio.Event()
++        self.queue.submit(fail(ValueError("first"), first_gate))
++        drain = asyncio.create_task(self.queue.drain())
++        await settle()
++        late = self.queue.submit(late_gate.wait())
++        first_gate.set()
++        with self.assertRaises(ValueError):
++            await asyncio.wait_for(drain, 1)
++        self.assertFalse(late.done())
++        late_gate.set()
++        await self.queue.drain()
++        self.assertTrue(late.done())
++
++    async def test_returned_exception_object_is_not_a_failure(self):
++        value = ValueError("just a value")
++        task = self.queue.submit(asyncio.sleep(0, value))
++        await self.queue.drain()
++        self.assertIs(task.result(), value)
++
++    async def test_cancelled_task_is_reported_after_batch_finishes(self):
++        cancelled = self.queue.submit(asyncio.sleep(60))
++        later = self.queue.submit(asyncio.sleep(0, "ok"))
++        cancelled.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await self.queue.drain()
++        self.assertEqual(later.result(), "ok")
++
++
++if __name__ == "__main__":
++    unittest.main()

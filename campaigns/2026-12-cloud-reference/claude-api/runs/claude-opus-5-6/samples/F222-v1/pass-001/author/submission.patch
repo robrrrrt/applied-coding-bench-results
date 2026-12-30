@@ -1,0 +1,192 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..b2490ab 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,58 @@
++from collections.abc import Mapping
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++_TEXT_FIELDS = ('implementation', 'cache_tag', 'extension_suffix')
++_LIMITED_ABI_SUFFIXES = ('.abi3.so', '.abi3t.so')
++
++
++def _descriptor(name, raw):
++    """Check one recorded interpreter descriptor and return its ABI fields."""
++    if not isinstance(raw, Mapping):
++        raise ValueError(f'{name} descriptor must be a mapping')
++
++    fields = {}
++    for key in _TEXT_FIELDS:
++        value = raw.get(key)
++        if not isinstance(value, str) or not value.strip():
++            raise ValueError(f'{name} descriptor has missing or invalid {key}: {value!r}')
++        fields[key] = value
++
++    # A list when read from JSON, a tuple when taken from sys.version_info[:2].
++    version = raw.get('version')
++    if (
++        not isinstance(version, (list, tuple))
++        or len(version) != 2
++        or any(type(part) is not int for part in version)
++    ):
++        raise ValueError(f'{name} version must be two integers, got {version!r}')
++    fields['version'] = tuple(version)
++
++    # sys.implementation.name is "cpython"; platform reports "CPython".
++    if fields['implementation'].lower() != 'cpython':
++        raise ValueError(f"{name} is not CPython: {fields['implementation']!r}")
++    if fields['extension_suffix'].endswith(_LIMITED_ABI_SUFFIXES):
++        raise ValueError(f'{name} extension_suffix must be interpreter-specific, not limited ABI')
++    return fields
++
++
++def validate(build, donor, directory):
++    """Raise ValueError unless the staged extensions match the donor's ABI."""
++    build = _descriptor('build', build)
++    donor = _descriptor('donor', donor)
++    for key, expected in donor.items():
++        if build[key] != expected:
++            raise ValueError(f'different {key}: build {build[key]!r}, donor {expected!r}')
++
++    root = Path(directory)
++    if not root.is_dir():
++        raise ValueError(f'staged directory does not exist: {root}')
++    extensions = sorted(path for path in root.rglob('_ext*.so') if not path.is_dir())
++    if not extensions:
++        raise ValueError(f'missing extensions in {root}')
++
++    expected_name = '_ext' + donor['extension_suffix']
++    for path in extensions:
++        if path.name != expected_name:
++            raise ValueError(f'mismatched extension {path}: expected {expected_name}')
++        if not path.is_file():
++            raise ValueError(f'extension is not a readable file: {path}')
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..072811b
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,120 @@
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import validate
++
++SUFFIX = '.cpython-312-x86_64-linux-gnu.so'
++STALE = '_ext.cpython-311-x86_64-linux-gnu.so'
++
++
++def descriptor(**changes):
++    return {
++        'implementation': 'cpython',
++        'cache_tag': 'cpython-312',
++        'version': [3, 12],
++        'extension_suffix': SUFFIX,
++        **changes,
++    }
++
++
++class ValidateTests(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.root = Path(tmp.name)
++
++    def stage(self, *names):
++        for name in names:
++            path = self.root / name
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.touch()
++
++    def rejects(self, message, build=None, donor=None, directory=None):
++        with self.assertRaisesRegex(ValueError, message):
++            validate(
++                descriptor() if build is None else build,
++                descriptor() if donor is None else donor,
++                self.root if directory is None else directory,
++            )
++
++    def test_accepts_matching_extensions_recursively(self):
++        self.stage('_ext' + SUFFIX, 'pkg/deep/_ext' + SUFFIX)
++        self.assertIsNone(validate(descriptor(), descriptor(), self.root))
++        self.assertIsNone(validate(descriptor(), descriptor(), str(self.root)))
++
++    def test_accepts_list_and_tuple_versions(self):
++        self.stage('_ext' + SUFFIX)
++        validate(descriptor(version=(3, 12)), descriptor(), self.root)
++
++    def test_ignores_unrelated_files(self):
++        self.stage('_ext' + SUFFIX, 'other.cpython-311.so', '_ext.py', 'libfoo.so')
++        validate(descriptor(), descriptor(), self.root)
++
++    def test_rejects_each_descriptor_difference(self):
++        self.stage('_ext' + SUFFIX)
++        for key, value in {
++            'implementation': 'CPython',
++            'cache_tag': 'cpython-311',
++            'version': [3, 11],
++            'extension_suffix': '.cpython-312-aarch64-linux-gnu.so',
++        }.items():
++            with self.subTest(key=key):
++                self.rejects(f'different {key}', build=descriptor(**{key: value}))
++
++    def test_rejects_missing_or_empty_fields_even_when_equal(self):
++        self.stage('_ext' + SUFFIX)
++        for key in descriptor():
++            missing = descriptor()
++            del missing[key]
++            for bad in (missing, descriptor(**{key: None}), descriptor(**{key: ''})):
++                with self.subTest(key=key, bad=bad):
++                    self.rejects(key, build=bad, donor=dict(bad))
++                    self.rejects(f'build.*{key}', build=bad)
++                    self.rejects(f'donor.*{key}', donor=bad)
++
++    def test_rejects_malformed_versions(self):
++        self.stage('_ext' + SUFFIX)
++        for version in ([], [3], [3, 12, 1], '3.12', '12', ['3', '12'], [3, 12.0], [3, True]):
++            with self.subTest(version=version):
++                bad = descriptor(version=version)
++                self.rejects('two integers', build=bad, donor=bad)
++
++    def test_rejects_non_cpython(self):
++        self.stage('_ext' + SUFFIX)
++        bad = descriptor(implementation='pypy')
++        self.rejects('not CPython', build=bad, donor=bad)
++
++    def test_rejects_limited_abi_descriptor(self):
++        self.stage('_ext.abi3.so')
++        bad = descriptor(extension_suffix='.abi3.so')
++        self.rejects('limited ABI', build=bad, donor=bad)
++
++    def test_rejects_missing_directory_or_file(self):
++        self.stage('_ext' + SUFFIX)
++        self.rejects('does not exist', directory=self.root / 'absent')
++        self.rejects('does not exist', directory=self.root / ('_ext' + SUFFIX))
++
++    def test_rejects_directory_without_extensions(self):
++        self.stage('unrelated.so')
++        (self.root / ('_ext' + SUFFIX)).mkdir()
++        self.rejects('missing extensions')
++
++    def test_rejects_mismatched_names_alone_or_beside_match(self):
++        for name in (STALE, '_ext.so', '_ext.abi3.so', '_extra' + SUFFIX):
++            path = self.root / 'pkg' / name
++            with self.subTest(name=name):
++                self.stage(f'pkg/{name}')
++                self.rejects('mismatched extension')
++                self.stage('_ext' + SUFFIX)
++                self.rejects('mismatched extension')
++            path.unlink()
++            (self.root / ('_ext' + SUFFIX)).unlink(missing_ok=True)
++
++    def test_rejects_dangling_symlink(self):
++        (self.root / ('_ext' + SUFFIX)).symlink_to(self.root / 'gone')
++        self.rejects('not a readable file')
++
++
++if __name__ == '__main__':
++    unittest.main()

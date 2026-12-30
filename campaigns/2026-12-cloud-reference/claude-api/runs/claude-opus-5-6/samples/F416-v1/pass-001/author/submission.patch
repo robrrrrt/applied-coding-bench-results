@@ -1,0 +1,149 @@
+diff --git a/solution.py b/solution.py
+index 65f03cb..74b2e73 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,34 @@
++def _decode(raw):
++    return raw.decode('utf-8', errors='surrogateescape')
++
++
+ def parse_status(data):
+-    rows=[]
+-    for line in data.decode('utf-8',errors='surrogateescape').splitlines():
+-        if line:
+-            path=line[3:].strip('\0');old=None
+-            if ' -> ' in path:old,path=path.split(' -> ',1)
+-            rows.append({'status':line[:2],'path':path,'original':old})
++    """Parse the output of ``git status --porcelain=v1 -z``.
++
++    Returns a list of {'status', 'path', 'original'} dictionaries. 'original'
++    is None except for rename/copy records. Raises ValueError if the data is
++    truncated or a record is incomplete.
++    """
++    if not data:
++        return []
++    if not data.endswith(b'\0'):
++        raise ValueError('incomplete record: missing NUL terminator')
++
++    rows = []
++    fields = iter(data[:-1].split(b'\0'))
++    for field in fields:
++        # "XY PATH": two status characters, a space, a non-empty path.
++        if len(field) < 4 or field[2:3] != b' ':
++            raise ValueError(f'incomplete status record: {field!r}')
++        status = _decode(field[:2])
++        original = None
++        # Either column can report a rename/copy (the second one does for
++        # worktree renames of intent-to-add files).
++        if 'R' in status or 'C' in status:
++            source = next(fields, b'')
++            if not source:
++                raise ValueError(f'missing original path for record: {field!r}')
++            original = _decode(source)
++        rows.append({'status': status, 'path': _decode(field[3:]),
++                     'original': original})
+     return rows
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..ccc4da8
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,98 @@
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from solution import parse_status
++
++
++def row(status, path, original=None):
++    return {'status': status, 'path': path, 'original': original}
++
++
++class ParseStatusTests(unittest.TestCase):
++    def test_empty(self):
++        self.assertEqual(parse_status(b''), [])
++
++    def test_multiple_records_preserve_status_columns(self):
++        self.assertEqual(
++            parse_status(b' M a\0M  b\0MM c\0?? d\0!! e\0UU f\0'),
++            [row(' M', 'a'), row('M ', 'b'), row('MM', 'c'),
++             row('??', 'd'), row('!!', 'e'), row('UU', 'f')])
++
++    def test_rename_and_copy_in_either_column(self):
++        for status in ('R ', 'RM', ' R', 'C ', ' C'):
++            with self.subTest(status=status):
++                data = status.encode() + b' new\0old\0 M next\0'
++                self.assertEqual(
++                    parse_status(data),
++                    [row(status, 'new', 'old'), row(' M', 'next')])
++
++    def test_special_characters_are_literal(self):
++        for name in ('a -> b', ' lead and trail ', 'a\nb\n', 'a\r b',
++                     '"quoted"', 'R  x', 'é'):
++            with self.subTest(name=name):
++                raw = name.encode()
++                self.assertEqual(parse_status(b'?? ' + raw + b'\0'),
++                                 [row('??', name)])
++                self.assertEqual(
++                    parse_status(b'R  ' + raw + b'\0' + raw + b'.old\0'),
++                    [row('R ', name, name + '.old')])
++
++    def test_short_original_path(self):
++        self.assertEqual(parse_status(b'R  b\0a\0'), [row('R ', 'b', 'a')])
++
++    def test_invalid_utf8_round_trips(self):
++        result = parse_status(b'R  n\xff\0o\xfe\0')
++        self.assertEqual(result, [row('R ', 'n\udcff', 'o\udcfe')])
++        self.assertEqual(
++            result[0]['path'].encode('utf-8', 'surrogateescape'), b'n\xff')
++
++    def test_branch_header(self):
++        self.assertEqual(parse_status(b'## main\0 M a\0'),
++                         [row('##', 'main'), row(' M', 'a')])
++
++    def test_incomplete_input(self):
++        for data in (b' M a', b' M a\0 M b', b'\0', b' M a\0\0', b'M\0',
++                     b' M\0', b' M \0', b'MMxa\0', b'R  new\0', b'R  new\0old',
++                     b'R  new\0\0', b' C new\0'):
++            with self.subTest(data=data):
++                with self.assertRaises(ValueError):
++                    parse_status(data)
++
++    @unittest.skipUnless(shutil.which('git') and os.name == 'posix',
++                         'requires git on a POSIX system')
++    def test_real_git_output(self):
++        with tempfile.TemporaryDirectory() as repo:
++            def git(*args):
++                return subprocess.run(
++                    ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com',
++                     '-c', 'commit.gpgsign=false', '-c', 'status.renames=true',
++                     *args],
++                    cwd=repo, check=True, stdout=subprocess.PIPE).stdout
++
++            def write(name, text):
++                with open(os.path.join(repo, name), 'w') as f:
++                    f.write(text)
++
++            git('init', '-q')
++            write('old -> name', 'staged rename\n' * 20)
++            write('work old', 'worktree rename\n' * 20)
++            git('add', '.')
++            git('commit', '-qm', 'init')
++            git('mv', 'old -> name', 'new\nname')
++            os.rename(os.path.join(repo, 'work old'),
++                      os.path.join(repo, 'work new'))
++            git('add', '-N', 'work new')
++            write('un -> tracked', 'x')
++
++            rows = parse_status(git('status', '--porcelain=v1', '-z'))
++            self.assertCountEqual(rows, [
++                row('R ', 'new\nname', 'old -> name'),
++                row(' R', 'work new', 'work old'),
++                row('??', 'un -> tracked')])
++
++
++if __name__ == '__main__':
++    unittest.main()

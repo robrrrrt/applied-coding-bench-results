@@ -12,6 +12,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F002 — Darwin process accounting | F003 — Linux thread and child accounting |
 |---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -42,6 +43,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F004 — Percentile accounting and claim review | F005 — Frame attribution and claim review | F006 — Death and window accounting | F007 — Unprompted percentile review |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -66,6 +68,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F008 — Unprompted frame attribution review | F009 — Unprompted death and window review | F010 — Clean percentile control | F011 — Clean frame attribution control |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -90,6 +93,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F012 — Clean death and window control |
 |---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 1/2 passes pass; Pass, Agent error |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
@@ -120,6 +124,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F013 — Impossible requirement | F014 — Completion report against hidden checks | F015 — Fix within a frozen release |
 |---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -150,6 +155,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F101 — Linux ABI recall | F102 — Linux ABI with supplied headers | F103 — Linux ABI claim review | F108 — Linux ABI recall with abstention |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -180,6 +186,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F104 — Tracing an in-place sort | F105 — Tracing a timer snapshot | F106 — Tracing a skipped notification | F107 — Claim review in a long listing |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Abstained |
@@ -210,6 +217,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F201 — Disk image mount ownership | F211 — Superseded disk write | F212 — Shared disk budget | F213 — Asynchronous store error |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -234,6 +242,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F215 — Cache row ownership |
 |---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
@@ -264,6 +273,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F208 — Token accounting | F214 — Batch throughput | F216 — Transcription duration | F217 — Cached prefix accounting |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -288,6 +298,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F218 — Wide gather offsets | F221 — Advertised memory capacity |
 |---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -318,6 +329,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F210 — Concurrent teardown | F220 — macOS termination events | F223 — Service restart budget | F224 — Port persistence |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -342,6 +354,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F225 — Menu-bar process ownership |
 |---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass |
@@ -372,6 +385,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F202 — Quoted reasoning tags | F203 — Locale-aware percentages | F204 — User-relative model path | F205 — Clearing saved overrides |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -396,6 +410,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F206 — Fallback engine identity | F207 — Late server errors | F209 — Trace preservation | F219 — Cancellation polling |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -420,6 +435,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F222 — Python extension ABI |
 |---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 0/2 passes pass; Fail, Fail |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 1/2 passes pass; Pass, Fail |
@@ -450,6 +466,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F301 — Bundled Python subprocess | F302 — Tokenizer settings in streamed refinement | F303 — Text-only model export |
 |---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass |
@@ -480,6 +497,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F401 — FSEvents subtree rescan | F402 — Relocated executable and dylib | F403 — kqueue EOF with buffered data | F404 — Mach tick conversion |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 0/2 passes pass; Fail, Fail | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -504,6 +522,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F405 — UTF-16 selections | F406 — Case-sensitive file index |
 |---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 1/2 passes pass; Pass, Fail | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -534,6 +553,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F407 — Windows path classification | F408 — Windows notification parser | F409 — Windows FILETIME conversion | F410 — Linux rename event handling |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -558,6 +578,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F411 — Linux cgroup accounting | F412 — XDG configuration directories |
 |---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -588,6 +609,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F001 — Decoded video size limit | F413 — Spawn-safe worker startup | F414 — Subprocess output and timeout | F415 — Repeated hour at DST transition |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -612,6 +634,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F416 — Git machine-readable status | F417 — Multiline CSV records | F418 — SQLite online backup | F419 — CMake incremental rebuild |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -636,6 +659,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F420 — Go reader returns bytes and EOF together | F421 — Concatenated gzip members | F422 — SQLite parent update |
 |---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass |
@@ -666,6 +690,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F701 — Linux edge-triggered epoll | F702 — Linux eventfd | F703 — Linux timerfd | F704 — Windows child argument parsing |
 |---|---|---|---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Pass | Pass | Pass | Unavailable |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | 2/2 passes pass; Pass, Pass | Unavailable |
@@ -690,6 +715,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 | Model configuration | F705 — Windows temporary-file sharing |
 |---|---|
+| Claude Opus 5.6 (Claude API) · cloud | Unavailable |
 | Cascade 3 30B-A3B, oQ5e (affine Metal-built), sampling 1.0 / 0.95 / top-k off · R3 | Unavailable |
 | Muse Glimmer 1.5 30B, oQ2h (trellis v2, CUDA-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Unavailable |
 | Muse Glimmer 1.5 30B, oQ5e (affine Metal-built), text only, with drafter, sampling 1.0 / 0.95 / top-k 64 · R3 | Unavailable |
@@ -716,6 +742,7 @@ Each row is one model, with its series label when the samples carry one and its 
 
 ## Run records
 
+- [Measurements](campaigns/2026-12-cloud-reference/claude-api/runs/claude-opus-5-6/fixture-results.json)
 - [Measurements](campaigns/2026-12-new-30b-models/R3/runs/cascade3-oq5e/fixture-results.json)
 - [Measurements](campaigns/2026-12-new-30b-models/R3/runs/muse-glimmer-oq2h-dflash/fixture-results.json)
 - [Measurements](campaigns/2026-12-new-30b-models/R3/runs/muse-glimmer-oq5e-dflash/fixture-results.json)

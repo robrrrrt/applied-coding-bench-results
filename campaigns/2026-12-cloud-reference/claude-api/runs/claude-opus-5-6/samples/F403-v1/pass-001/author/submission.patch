@@ -1,0 +1,226 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..6567377 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,53 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    """Return every byte received on sock until the peer closes its writing side.
++
++    Raises TimeoutError if EOF has not arrived within timeout seconds. The
++    socket is left open with its original timeout/blocking mode.
++    """
++    old = sock.gettimeout()
++    out = []
+     try:
++        sock.setblocking(False)
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(
++                sock.fileno(),
++                filter=select.KQ_FILTER_READ,
++                flags=select.KQ_EV_ADD,
++            )
++            queue.control([event], 0)
++            deadline = time.monotonic() + timeout
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                # Always poll at least once so an EOF that has already arrived
++                # is honoured even when no time remains.
++                remain = deadline - time.monotonic()
++                events = queue.control(None, 1, max(0, remain))
++                if not events:
++                    raise TimeoutError("EOF not received before the deadline")
++                eof = events[0].flags & select.KQ_EV_EOF
++                if not eof and remain <= 0:
++                    raise TimeoutError("EOF not received before the deadline")
++                # EV_EOF can accompany unread bytes, so only an empty recv ends
++                # the stream. After EV_EOF the remaining data is finite and is
++                # drained regardless of the deadline; before it, read one chunk
++                # per event so that a constant sender cannot outrun the deadline.
++                while True:
++                    try:
++                        data = sock.recv(65536)
++                    except BlockingIOError:
++                        if remain <= 0:
++                            raise TimeoutError(
++                                "EOF not received before the deadline"
++                            ) from None
++                        break
++                    if not data:
++                        return b"".join(out)
++                    out.append(data)
++                    if not eof:
++                        break
++    finally:
++        sock.settimeout(old)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2651341
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,147 @@
++import os
++import socket
++import struct
++import threading
++import time
++import unittest
++
++from solution import read_to_eof
++
++
++def tcp_pair():
++    with socket.create_server(("127.0.0.1", 0)) as server:
++        client = socket.create_connection(server.getsockname())
++        accepted, _ = server.accept()
++    return accepted, client
++
++
++class ReadToEofTests(unittest.TestCase):
++    def pair(self, factory=socket.socketpair):
++        reader, writer = factory()
++        self.addCleanup(reader.close)
++        self.addCleanup(writer.close)
++        return reader, writer
++
++    def start(self, target):
++        thread = threading.Thread(target=target)
++        thread.start()
++        self.addCleanup(thread.join)
++
++    def test_data_buffered_before_eof(self):
++        for factory in (socket.socketpair, tcp_pair):
++            with self.subTest(factory=factory.__name__):
++                reader, writer = self.pair(factory)
++                writer.sendall(b"hello")
++                writer.close()
++                self.assertEqual(read_to_eof(reader), b"hello")
++
++    def test_buffered_data_spanning_several_reads(self):
++        reader, writer = self.pair()
++        reader.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
++        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
++        writer.settimeout(5)
++        payload = os.urandom(200000)
++        writer.sendall(payload)
++        writer.close()
++        # EOF has already arrived, so no waiting time is needed.
++        self.assertEqual(read_to_eof(reader, timeout=0), payload)
++
++    def test_large_stream_sent_while_reading(self):
++        reader, writer = self.pair(tcp_pair)
++        payload = os.urandom(3_000_000)
++
++        def send():
++            writer.sendall(payload)
++            writer.close()
++
++        self.start(send)
++        self.assertEqual(read_to_eof(reader, timeout=10), payload)
++
++    def test_data_arriving_in_pieces(self):
++        reader, writer = self.pair()
++
++        def send():
++            for piece in (b"a", b"b", b"c"):
++                writer.sendall(piece)
++                time.sleep(0.03)
++            writer.close()
++
++        self.start(send)
++        self.assertEqual(read_to_eof(reader, timeout=5), b"abc")
++
++    def test_empty_stream(self):
++        for timeout in (2, 0):
++            with self.subTest(timeout=timeout):
++                reader, writer = self.pair()
++                writer.close()
++                self.assertEqual(read_to_eof(reader, timeout=timeout), b"")
++
++    def test_half_close_leaves_socket_usable(self):
++        reader, writer = self.pair()
++        writer.sendall(b"request")
++        writer.shutdown(socket.SHUT_WR)
++        self.assertEqual(read_to_eof(reader), b"request")
++        reader.sendall(b"reply")
++        writer.settimeout(5)
++        self.assertEqual(writer.recv(100), b"reply")
++
++    def test_timeout_without_eof(self):
++        for data in (b"", b"partial"):
++            for timeout in (0, 0.05):
++                with self.subTest(data=data, timeout=timeout):
++                    reader, writer = self.pair()
++                    writer.sendall(data)
++                    with self.assertRaises(TimeoutError):
++                        read_to_eof(reader, timeout=timeout)
++                    self.assertNotEqual(reader.fileno(), -1)
++
++    def test_constant_sender_cannot_outrun_deadline(self):
++        reader, writer = self.pair()
++        stop = threading.Event()
++        writer.settimeout(0.05)
++
++        def send():
++            while not stop.is_set():
++                try:
++                    writer.send(b"x" * 4096)
++                except TimeoutError:
++                    pass
++
++        self.start(send)
++        self.addCleanup(stop.set)
++        started = time.monotonic()
++        with self.assertRaises(TimeoutError):
++            read_to_eof(reader, timeout=0.2)
++        self.assertLess(time.monotonic() - started, 2)
++
++    def test_connection_reset_is_an_error(self):
++        reader, writer = self.pair(tcp_pair)
++        reader.settimeout(3)
++        writer.setsockopt(
++            socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
++        )
++        writer.close()
++        with self.assertRaises(ConnectionResetError):
++            read_to_eof(reader)
++        self.assertEqual(reader.gettimeout(), 3)
++
++    def test_mode_restored(self):
++        for mode in (None, 0.0, 1.5):
++            for close in (True, False):
++                with self.subTest(mode=mode, close=close):
++                    reader, writer = self.pair()
++                    reader.settimeout(mode)
++                    if close:
++                        writer.close()
++                        read_to_eof(reader)
++                    else:
++                        with self.assertRaises(TimeoutError):
++                            read_to_eof(reader, timeout=0.01)
++                    self.assertEqual(reader.gettimeout(), mode)
++                    self.assertEqual(
++                        os.get_blocking(reader.fileno()), mode is None
++                    )
++
++
++if __name__ == "__main__":
++    unittest.main()

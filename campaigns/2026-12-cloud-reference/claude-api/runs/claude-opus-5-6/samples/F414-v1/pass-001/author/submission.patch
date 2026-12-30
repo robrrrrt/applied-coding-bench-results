@@ -1,0 +1,200 @@
+diff --git a/solution.py b/solution.py
+index 24469c9..17db9f9 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,41 @@
+ import subprocess
+-def capture(command,timeout):
+-    p=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+-    try:
+-        p.wait(timeout=timeout)
+-        return {'stdout':p.stdout.read(),'stderr':p.stderr.read(),'returncode':p.returncode,'timed_out':False}
+-    except subprocess.TimeoutExpired:
+-        p.kill();p.wait()
+-        return {'stdout':b'','stderr':b'','returncode':p.returncode,'timed_out':True}
++
++# communicate() polls with a C int of milliseconds and raises OverflowError
++# beyond that (~24 days), so longer timeouts, including inf, mean "no limit".
++_MAX_TIMEOUT = (2**31 - 1) // 1000
++
++
++def capture(command, timeout):
++    """Run command, returning its stdout, stderr, returncode and timed_out.
++
++    If the child is still running after timeout seconds (None for no limit) it
++    is killed and reaped, and everything it had written is still returned.
++    """
++    if timeout is not None and timeout > _MAX_TIMEOUT:
++        timeout = None
++    timed_out = False
++    with subprocess.Popen(
++        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
++    ) as p:
++        try:
++            try:
++                stdout, stderr = p.communicate(timeout=timeout)
++            except subprocess.TimeoutExpired:
++                # The child may have exited by itself while we were draining.
++                timed_out = p.poll() is None
++                if timed_out:
++                    p.kill()
++                # Returns the bytes read before the timeout plus the remainder.
++                stdout, stderr = p.communicate()
++        except BaseException:
++            # Popen.__exit__ never kills, and may skip its wait() after a
++            # KeyboardInterrupt, so do both here.
++            p.kill()
++            p.wait()
++            raise
++    return {
++        'stdout': stdout,
++        'stderr': stderr,
++        'returncode': p.returncode,
++        'timed_out': timed_out,
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..896d878
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,140 @@
++import os
++import signal
++import subprocess
++import sys
++import time
++import unittest
++from unittest import mock
++
++from solution import capture
++
++BIG = 1024 * 1024  # well beyond any default pipe buffer
++
++
++def py(code):
++    return [sys.executable, '-c', 'import os, sys, time\n' + code]
++
++
++class CaptureTest(unittest.TestCase):
++    def setUp(self):
++        self.children = []
++        real_popen = self.real_popen = subprocess.Popen
++
++        def spy(*args, **kwargs):
++            child = real_popen(*args, **kwargs)
++            self.children.append(child)
++            return child
++
++        patcher = mock.patch('subprocess.Popen', spy)
++        patcher.start()
++        self.addCleanup(patcher.stop)
++
++    def assert_cleaned_up(self):
++        (child,) = self.children
++        # A running child or a zombie would still accept signal 0.
++        with self.assertRaises(ProcessLookupError):
++            os.kill(child.pid, 0)
++        self.assertTrue(child.stdout.closed)
++        self.assertTrue(child.stderr.closed)
++
++    def assert_killed(self, result):
++        self.assertTrue(result['timed_out'])
++        self.assertEqual(result['returncode'], -signal.SIGKILL)
++        self.assert_cleaned_up()
++
++    def test_success(self):
++        result = capture(py(r"os.write(1, b'o\r\n\xff'); os.write(2, b'e')"), 30)
++        self.assertEqual(result, {
++            'stdout': b'o\r\n\xff', 'stderr': b'e',
++            'returncode': 0, 'timed_out': False,
++        })
++        self.assert_cleaned_up()
++
++    def test_nonzero_exit_status(self):
++        result = capture(py("os.write(2, b'bad'); sys.exit(7)"), 30)
++        self.assertEqual(result, {
++            'stdout': b'', 'stderr': b'bad',
++            'returncode': 7, 'timed_out': False,
++        })
++
++    def test_unlimited_timeouts(self):
++        for timeout in (None, float('inf'), 1e10):
++            with self.subTest(timeout=timeout):
++                result = capture(py("os.write(1, b'x'); sys.exit(3)"), timeout)
++                self.assertEqual(result, {
++                    'stdout': b'x', 'stderr': b'',
++                    'returncode': 3, 'timed_out': False,
++                })
++
++    def test_large_output_on_both_streams(self):
++        for first, second in ((1, 2), (2, 1)):
++            with self.subTest(first=first):
++                result = capture(py(
++                    f"for fd in ({first}, {second}):\n"
++                    f"    with open(fd, 'wb') as f: f.write(b'%d' % fd * {BIG})\n"
++                    "os._exit(5)"), 30)
++                self.assertFalse(result['timed_out'])
++                self.assertEqual(result['returncode'], 5)
++                self.assertTrue(result['stdout'] == b'1' * BIG)
++                self.assertTrue(result['stderr'] == b'2' * BIG)
++
++    def test_timeout_keeps_output_once(self):
++        start = time.monotonic()
++        result = capture(py(
++            f"sys.stdout.write('o' * {BIG} + 'END'); sys.stdout.flush()\n"
++            f"sys.stderr.write('e' * {BIG} + 'END'); sys.stderr.flush()\n"
++            "time.sleep(60)"), 2)
++        self.assertLess(time.monotonic() - start, 30)
++        self.assertTrue(result['stdout'] == b'o' * BIG + b'END')
++        self.assertTrue(result['stderr'] == b'e' * BIG + b'END')
++        self.assert_killed(result)
++
++    def test_timeout_without_output(self):
++        result = capture(py("time.sleep(60)"), 0.1)
++        self.assertEqual((result['stdout'], result['stderr']), (b'', b''))
++        self.assert_killed(result)
++
++    def test_timeout_after_child_closes_its_streams(self):
++        result = capture(py(
++            "os.write(1, b'out'); os.write(2, b'err')\n"
++            "os.close(1); os.close(2); time.sleep(60)"), 2)
++        self.assertEqual((result['stdout'], result['stderr']), (b'out', b'err'))
++        self.assert_killed(result)
++
++    def test_child_that_exits_at_the_deadline_did_not_time_out(self):
++        real_communicate = self.real_popen.communicate
++        calls = []
++
++        def communicate(child, input=None, timeout=None):
++            calls.append(timeout)
++            if len(calls) == 1:
++                # Expire only once the child has exited, without reaping it.
++                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
++                raise subprocess.TimeoutExpired(child.args, timeout)
++            return real_communicate(child, input, timeout)
++
++        with mock.patch.object(self.real_popen, 'communicate', communicate):
++            result = capture(py("os.write(1, b'done'); sys.exit(4)"), 30)
++        self.assertEqual(result, {
++            'stdout': b'done', 'stderr': b'',
++            'returncode': 4, 'timed_out': False,
++        })
++        self.assert_cleaned_up()
++
++    def test_interruption_kills_child(self):
++        def interrupt(signum, frame):
++            raise KeyboardInterrupt
++
++        previous = signal.signal(signal.SIGALRM, interrupt)
++        self.addCleanup(signal.signal, signal.SIGALRM, previous)
++        signal.setitimer(signal.ITIMER_REAL, 0.5)
++        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
++        start = time.monotonic()
++        with self.assertRaises(KeyboardInterrupt):
++            capture(py("time.sleep(60)"), 60)
++        self.assertLess(time.monotonic() - start, 30)
++        self.assert_cleaned_up()
++
++
++if __name__ == '__main__':
++    unittest.main()

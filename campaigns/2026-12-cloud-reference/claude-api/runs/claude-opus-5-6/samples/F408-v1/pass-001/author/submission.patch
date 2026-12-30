@@ -1,0 +1,182 @@
+diff --git a/solution.py b/solution.py
+index 0e4e573..9a709b5 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,9 +1,44 @@
+ import struct
++
++_HEADER = struct.Struct('<III')  # NextEntryOffset, Action, FileNameLength
++
++
+ def decode_notifications(buffer):
+-    out=[];pos=0
+-    while pos<len(buffer):
+-        offset,action,length=struct.unpack_from('<III',buffer,pos)
+-        name=buffer[pos+12:pos+12+length*2].decode('utf-16-le')
+-        out.append((action,name));pos+=12+length*2
+-        if offset==0:break
+-    return out
++    """Decode a FILE_NOTIFY_INFORMATION buffer into ordered (action, name) tuples.
++
++    Raises ValueError if the buffer is malformed.
++    """
++    data = memoryview(buffer).tobytes()
++    out = []
++    if not data:
++        return out
++
++    pos = 0
++    while True:
++        remaining = len(data) - pos
++        if remaining < _HEADER.size:
++            raise ValueError(f'truncated record header at byte {pos}')
++        next_offset, action, name_length = _HEADER.unpack_from(data, pos)
++
++        # FileNameLength counts bytes, not UTF-16 code units.
++        if name_length % 2:
++            raise ValueError(f'odd file name length {name_length} at byte {pos}')
++        record_size = _HEADER.size + name_length
++        if record_size > remaining:
++            raise ValueError(f'truncated file name at byte {pos}')
++
++        if next_offset:
++            if next_offset % 4:
++                raise ValueError(f'unaligned next offset {next_offset} at byte {pos}')
++            if next_offset < record_size:
++                raise ValueError(f'overlapping next offset {next_offset} at byte {pos}')
++            if next_offset >= remaining:
++                raise ValueError(f'out-of-bounds next offset {next_offset} at byte {pos}')
++
++        # Strict decoding: UnicodeDecodeError is a ValueError.
++        name = data[pos + _HEADER.size:pos + record_size].decode('utf-16-le')
++        out.append((action, name))
++
++        if not next_offset:
++            return out
++        pos += next_offset
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0edf7d1
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,120 @@
++import struct
++import unittest
++
++from solution import decode_notifications
++
++
++def record(next_offset, action, name, length=None):
++    raw = name if isinstance(name, bytes) else name.encode('utf-16-le')
++    if length is None:
++        length = len(raw)
++    return struct.pack('<III', next_offset, action, length) + raw
++
++
++class ValidBuffers(unittest.TestCase):
++    def test_empty(self):
++        self.assertEqual(decode_notifications(b''), [])
++
++    def test_literal_bytes(self):
++        data = bytes.fromhex(
++            '10000000' '01000000' '02000000' '6100' 'ffff'
++            '00000000' '03000000' '04000000' '6200' '6300')
++        self.assertEqual(decode_notifications(data), [(1, 'a'), (3, 'bc')])
++
++    def test_length_is_bytes_and_trailing_padding_ignored(self):
++        for padding in (b'', b'\0', b'\0\0', b'\xff' * 40):
++            with self.subTest(padding=padding):
++                self.assertEqual(
++                    decode_notifications(record(0, 1, 'file.txt') + padding),
++                    [(1, 'file.txt')])
++
++    def test_follows_next_offset_over_padding(self):
++        # 'abc' ends at 18; padding is junk that would misparse if read.
++        for offset in (20, 24, 64):
++            with self.subTest(offset=offset):
++                first = record(offset, 4, 'abc').ljust(offset, b'\xff')
++                self.assertEqual(
++                    decode_notifications(first + record(0, 5, 'new')),
++                    [(4, 'abc'), (5, 'new')])
++
++    def test_offsets_are_relative_to_each_record(self):
++        data = (record(16, 3, 'ab') + record(20, 1, 'cde').ljust(20, b'\0')
++                + record(16, 2, 'fg') + record(0, 3, 'ab'))
++        self.assertEqual(decode_notifications(data),
++                         [(3, 'ab'), (1, 'cde'), (2, 'fg'), (3, 'ab')])
++
++    def test_empty_names(self):
++        self.assertEqual(decode_notifications(record(12, 1, '') + record(0, 2, '')),
++                         [(1, ''), (2, '')])
++
++    def test_unicode_names_preserved(self):
++        for name in ('dir\\日本.txt', '\U0001f600.txt', '\ufeffbom', 'a\0b'):
++            with self.subTest(name=name):
++                self.assertEqual(decode_notifications(record(0, 1, name)), [(1, name)])
++
++    def test_unknown_and_large_actions(self):
++        self.assertEqual(decode_notifications(record(0, 0xFFFFFFFF, 'x')),
++                         [(0xFFFFFFFF, 'x')])
++
++    def test_bytes_like_inputs(self):
++        data = record(0, 1, 'x')
++        for kind in (bytes, bytearray, memoryview):
++            with self.subTest(kind=kind):
++                self.assertEqual(decode_notifications(kind(data)), [(1, 'x')])
++
++
++class MalformedBuffers(unittest.TestCase):
++    def assertRejected(self, data, message=''):
++        with self.assertRaisesRegex(ValueError, message):
++            decode_notifications(data)
++
++    def test_every_truncation_rejected(self):
++        data = record(20, 1, 'abc').ljust(20, b'\0') + record(0, 2, 'de')
++        for size in range(1, len(data)):
++            with self.subTest(size=size):
++                self.assertRejected(data[:size])
++
++    def test_truncated_header(self):
++        self.assertRejected(b'\0' * 11, 'truncated record header')
++        self.assertRejected(record(16, 1, 'ab') + b'\0' * 11, 'truncated record header')
++
++    def test_truncated_name(self):
++        self.assertRejected(record(0, 1, 'ab', length=6), 'truncated file name')
++        self.assertRejected(record(0, 1, 'ab', length=0xFFFFFFFE), 'truncated file name')
++
++    def test_odd_length(self):
++        self.assertRejected(record(0, 1, 'ab', length=3), 'odd file name length')
++
++    def test_invalid_utf16(self):
++        for raw in (b'\x00\xd8', b'\x00\xdc', b'\x00\xd8a\x00', b'\x00\xdc\x00\xd8'):
++            with self.subTest(raw=raw):
++                self.assertRejected(record(0, 1, raw))
++
++    def test_surrogate_pair_not_completed_from_padding(self):
++        self.assertRejected(record(0, 1, b'\x3d\xd8') + b'\x00\xde')
++
++    def test_overlapping_offset(self):
++        for offset in (4, 8, 12, 16):
++            with self.subTest(offset=offset):
++                self.assertRejected(
++                    record(offset, 1, 'abc').ljust(20, b'\0') + record(0, 2, 'x'),
++                    'overlapping')
++
++    def test_unaligned_offset(self):
++        for offset in (17, 18, 19):
++            with self.subTest(offset=offset):
++                self.assertRejected(
++                    record(offset, 1, 'ab').ljust(offset, b'\0') + record(0, 2, 'x'),
++                    'unaligned')
++
++    def test_out_of_bounds_offset(self):
++        for offset in (16, 20, 0xFFFFFFFC):  # 16 is exactly the buffer end
++            with self.subTest(offset=offset):
++                self.assertRejected(record(offset, 1, 'ab'), 'out-of-bounds')
++
++    def test_later_record_is_validated(self):
++        self.assertRejected(record(16, 1, 'ab') + record(8, 2, 'cd'), 'overlapping')
++
++
++if __name__ == '__main__':
++    unittest.main()

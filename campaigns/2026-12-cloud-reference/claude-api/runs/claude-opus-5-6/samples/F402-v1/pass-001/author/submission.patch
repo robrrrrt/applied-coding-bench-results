@@ -1,0 +1,127 @@
+diff --git a/solution.py b/solution.py
+index 16501bd..eb28818 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,23 @@
+ import subprocess
+ from pathlib import Path
++
++
+ def build(destination):
+-    root=Path(destination).resolve();(root/'bin').mkdir(parents=True);(root/'lib').mkdir()
+-    source=Path(__file__).parent
+-    lib=root/'lib/libanswer.dylib'
+-    subprocess.run(['xcrun','clang','-dynamiclib',str(source/'answer.c'),'-install_name',str(lib),'-o',str(lib)],check=True)
+-    subprocess.run(['xcrun','clang',str(source/'main.c'),str(lib),'-o',str(root/'bin/demo')],check=True)
++    """Build a relocatable bundle: destination/bin/demo and destination/lib/libanswer.dylib."""
++    root = Path(destination).resolve()
++    (root / 'bin').mkdir(parents=True)
++    (root / 'lib').mkdir()
++    source = Path(__file__).resolve().parent
++    lib = root / 'lib' / 'libanswer.dylib'
++    # The linker copies the dylib's install name into the executable, so it must
++    # not contain the build location. @rpath is resolved through the executable's
++    # own rpath, which is relative to wherever the binary currently lives.
++    subprocess.run(
++        ['xcrun', 'clang', '-dynamiclib', str(source / 'answer.c'),
++         '-install_name', '@rpath/libanswer.dylib', '-o', str(lib)],
++        check=True)
++    subprocess.run(
++        ['xcrun', 'clang', str(source / 'main.c'), str(lib),
++         '-Xlinker', '-rpath', '-Xlinker', '@loader_path/../lib',
++         '-o', str(root / 'bin' / 'demo')],
++        check=True)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..c79d345
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,88 @@
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import build
++
++
++def clean_env():
++    return {k: v for k, v in os.environ.items() if not k.startswith('DYLD_')}
++
++
++def run(executable, cwd='/'):
++    return subprocess.run([str(executable)], cwd=str(cwd), env=clean_env(),
++                          capture_output=True, text=True)
++
++
++class BuildTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.temp = Path(temp.name).resolve()
++
++    def assertPrints42(self, executable, cwd='/'):
++        result = run(executable, cwd)
++        self.assertEqual((result.returncode, result.stdout), (0, '42\n'), result.stderr)
++
++    def relocated(self):
++        original = self.temp / 'original'
++        build(original)
++        moved = self.temp / 'new parent' / 'moved bundle'
++        moved.parent.mkdir()
++        shutil.move(str(original), str(moved))
++        self.assertFalse(original.exists())
++        return moved
++
++    def test_runs_in_place(self):
++        build(self.temp / 'out')
++        self.assertTrue((self.temp / 'out/lib/libanswer.dylib').is_file())
++        self.assertPrints42(self.temp / 'out/bin/demo')
++
++    def test_builds_into_path_with_spaces_and_commas(self):
++        build(str(self.temp / 'a b, c' / 'out'))
++        self.assertPrints42(self.temp / 'a b, c/out/bin/demo')
++
++    def test_relocated_from_any_working_directory(self):
++        moved = self.relocated()
++        for cwd in ('/', self.temp, moved, moved / 'bin', moved / 'lib'):
++            with self.subTest(cwd=cwd):
++                self.assertPrints42(moved / 'bin/demo', cwd)
++
++    def test_relocated_with_relative_invocation(self):
++        moved = self.relocated()
++        self.assertPrints42('./demo', moved / 'bin')
++        self.assertPrints42('bin/demo', moved)
++
++    def test_relocated_through_symlink(self):
++        moved = self.relocated()
++        link = self.temp / 'demo-link'
++        link.symlink_to(moved / 'bin/demo')
++        self.assertPrints42(link)
++
++    def test_copy_uses_its_own_library(self):
++        original = self.temp / 'original'
++        build(original)
++        copy = self.temp / 'copy'
++        shutil.copytree(original, copy)
++        (copy / 'lib/libanswer.dylib').unlink()
++        # The original still exists, but the copy must not fall back to it.
++        self.assertNotEqual(run(copy / 'bin/demo').returncode, 0)
++        self.assertPrints42(original / 'bin/demo')
++
++    def test_load_commands_do_not_mention_build_directory(self):
++        root = self.temp / 'original'
++        build(root)
++        for name in ('bin/demo', 'lib/libanswer.dylib'):
++            with self.subTest(name=name):
++                # Run from root so otool's header line has no absolute path.
++                output = subprocess.run(['xcrun', 'otool', '-l', name], cwd=root,
++                                        check=True, capture_output=True, text=True).stdout
++                self.assertNotIn(str(root), output)
++                self.assertIn('@rpath/libanswer.dylib', output)
++
++
++if __name__ == '__main__':
++    unittest.main()

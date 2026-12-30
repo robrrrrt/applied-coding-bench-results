@@ -1,0 +1,263 @@
+diff --git a/solution.py b/solution.py
+index a48dd01..eaa58f8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,94 @@
+-from pathlib import Path
+-def apply_event(root,index,relative_path,flags):
+-    result=dict(index);p=Path(root)/relative_path
+-    if p.is_file() and not p.is_symlink():result[relative_path]=p.read_text()
+-    else:result.pop(relative_path,None)
++"""Keep a file-content index in sync with recorded FSEvents events."""
++import os
++import stat
++from pathlib import Path, PurePosixPath
++
++# kFSEventStreamEventFlagMustScanSubDirs
++MUST_SCAN_SUBDIRS = 0x00000001
++
++
++def _lstat_mode(path):
++    """Return the mode of path without following it, or None if it is gone."""
++    try:
++        return os.lstat(path).st_mode
++    except (FileNotFoundError, NotADirectoryError):
++        return None
++
++
++def _mode_below_root(root, relative):
++    """Like _lstat_mode, but None if any component below root is a symlink."""
++    current = root
++    mode = None
++    for part in relative.parts:
++        current = current / part
++        mode = _lstat_mode(current)
++        if mode is None or stat.S_ISLNK(mode):
++            return None
++    return mode
++
++
++def _refresh(result, key, path):
++    try:
++        result[key] = path.read_text(encoding="utf-8")
++    except (FileNotFoundError, NotADirectoryError):
++        result.pop(key, None)  # vanished since it was examined
++
++
++def _raise_unless_vanished(error):
++    # os.walk ignores errors by default, which would make an unreadable
++    # directory look empty and silently drop its entries.
++    if not isinstance(error, (FileNotFoundError, NotADirectoryError)):
++        raise error
++
++
++def _rescan(root, result, relative):
++    key = relative.as_posix()
++    is_root = not relative.parts
++    prefix = key + "/"
++    for existing in list(result):
++        if is_root or existing == key or existing.startswith(prefix):
++            del result[existing]
++
++    if not is_root:
++        mode = _mode_below_root(root, relative)
++        if mode is None:
++            return
++        if stat.S_ISREG(mode):
++            _refresh(result, key, root / relative)
++            return
++        if not stat.S_ISDIR(mode):
++            return
++
++    # followlinks=False: symlinked directories are listed but never entered.
++    for directory, _, filenames in os.walk(
++        root / relative, onerror=_raise_unless_vanished, followlinks=False
++    ):
++        for filename in filenames:
++            path = Path(directory, filename)
++            mode = _lstat_mode(path)
++            if mode is not None and stat.S_ISREG(mode):
++                _refresh(result, path.relative_to(root).as_posix(), path)
++
++
++def apply_event(root, index, relative_path, flags):
++    """Return a copy of index updated for one event at relative_path.
++
++    With MustScanSubDirs set, everything at or below relative_path is
++    reconciled with the disk; otherwise only that one file is. Only regular
++    files reached without traversing a symlink below root are indexed.
++    """
++    root = Path(root)
++    relative = PurePosixPath(relative_path)
++    result = dict(index)
++
++    if flags & MUST_SCAN_SUBDIRS:
++        _rescan(root, result, relative)
++        return result
++
++    key = relative.as_posix()
++    mode = _mode_below_root(root, relative)
++    if mode is not None and stat.S_ISREG(mode):
++        _refresh(result, key, root / relative)
++    else:
++        result.pop(key, None)
+     return result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..0b4dc9d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,153 @@
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++from solution import apply_event
++
++SCAN = 1
++
++
++class ApplyEventTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name, "root")
++        self.root.mkdir()
++        self.outside = Path(temp.name, "outside")
++        self.outside.mkdir()
++        (self.outside / "secret").write_text("secret")
++
++    def write(self, relative, content):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(content, encoding="utf-8")
++
++    # Ordinary events
++
++    def test_ordinary_event_adds_updates_and_removes_one_file(self):
++        self.write("a/x", "new")
++        self.write("a/y", "unseen")
++        self.assertEqual(apply_event(self.root, {}, "a/x", 0), {"a/x": "new"})
++        index = {"a/x": "old", "a/y": "stale"}
++        self.assertEqual(
++            apply_event(self.root, index, "a/x", 0), {"a/x": "new", "a/y": "stale"}
++        )
++        (self.root / "a/x").unlink()
++        self.assertEqual(apply_event(self.root, index, "a/x", 0), {"a/y": "stale"})
++
++    def test_ordinary_directory_event_leaves_children_alone(self):
++        self.write("a/x", "new")
++        index = {"a/x": "old", "a/gone": "old"}
++        # 0x20000 is ItemIsDir: other flags must not trigger a rescan.
++        self.assertEqual(apply_event(self.root, index, "a", 0x20000), index)
++
++    def test_ordinary_event_excludes_symlinks(self):
++        (self.root / "file").symlink_to(self.outside / "secret")
++        (self.root / "dir").symlink_to(self.outside)
++        for path in ("file", "dir/secret"):
++            with self.subTest(path=path):
++                self.assertEqual(apply_event(self.root, {path: "old"}, path, 0), {})
++
++    # Subtree rescans
++
++    def test_rescan_reconciles_nested_files_only_in_subtree(self):
++        self.write("a/x", "new")
++        self.write("a/b/c/deep", "héllo")
++        self.write("ab/x", "disk")
++        index = {
++            "a/x": "old", "a/b/gone": "old", "ab/x": "kept", "ab/gone": "kept",
++            "z": "kept",
++        }
++        self.assertEqual(
++            apply_event(self.root, index, "a", SCAN | 0x20000),
++            {"a/x": "new", "a/b/c/deep": "héllo", "ab/x": "kept",
++             "ab/gone": "kept", "z": "kept"},
++        )
++
++    def test_rescan_of_deleted_subtree_removes_entries(self):
++        index = {"a": "old", "a/x": "old", "a/b/y": "old", "ab": "kept"}
++        self.assertEqual(apply_event(self.root, index, "a", SCAN), {"ab": "kept"})
++
++    def test_rescan_of_root(self):
++        self.write("x", "1")
++        self.write("a/y", "2")
++        for path in ("", "."):
++            with self.subTest(path=path):
++                self.assertEqual(
++                    apply_event(self.root, {"gone": "old"}, path, SCAN),
++                    {"x": "1", "a/y": "2"},
++                )
++
++    def test_rescan_handles_file_and_directory_replacing_each_other(self):
++        self.write("a", "file")
++        self.assertEqual(
++            apply_event(self.root, {"a/x": "old"}, "a", SCAN), {"a": "file"}
++        )
++        (self.root / "a").unlink()
++        self.write("a/x", "nested")
++        self.assertEqual(
++            apply_event(self.root, {"a": "file"}, "a", SCAN), {"a/x": "nested"}
++        )
++
++    def test_rescan_excludes_nested_symlinks(self):
++        self.write("a/real", "real")
++        (self.root / "a/file").symlink_to(self.outside / "secret")
++        (self.root / "a/dir").symlink_to(self.outside)
++        (self.root / "a/inside").symlink_to(self.root / "a/real")
++        (self.root / "a/loop").symlink_to(self.root / "a")
++        index = {"a/file": "old", "a/dir/secret": "old"}
++        self.assertEqual(
++            apply_event(self.root, index, "a", SCAN), {"a/real": "real"}
++        )
++
++    def test_rescan_at_or_below_symlink_only_removes(self):
++        (self.outside / "sub").mkdir()
++        (self.outside / "sub/f").write_text("secret")
++        (self.root / "a").symlink_to(self.outside)
++        for path in ("a", "a/sub"):
++            with self.subTest(path=path):
++                self.assertEqual(
++                    apply_event(self.root, {"a/sub/f": "old"}, path, SCAN), {}
++                )
++
++    def test_rescan_skips_special_files(self):
++        self.write("a/x", "1")
++        os.mkfifo(self.root / "a/pipe")
++        self.assertEqual(apply_event(self.root, {}, "a", SCAN), {"a/x": "1"})
++
++    @unittest.skipIf(os.geteuid() == 0, "root ignores permissions")
++    def test_rescan_reports_unreadable_directory(self):
++        self.write("a/b/x", "1")
++        (self.root / "a/b").chmod(0)
++        self.addCleanup((self.root / "a/b").chmod, 0o700)
++        with self.assertRaises(PermissionError):
++            apply_event(self.root, {"a/b/x": "1"}, "a", SCAN)
++
++    # General
++
++    def test_trailing_slash_is_normalized(self):
++        self.write("a/x", "new")
++        self.assertEqual(
++            apply_event(self.root, {"a/gone": "old"}, "a/", SCAN), {"a/x": "new"}
++        )
++
++    def test_symlinked_root_is_allowed(self):
++        self.write("a/x", "1")
++        link = self.root.parent / "link"
++        link.symlink_to(self.root)
++        self.assertEqual(apply_event(link, {}, "", SCAN), {"a/x": "1"})
++        self.assertEqual(apply_event(str(link), {}, "a/x", 0), {"a/x": "1"})
++
++    def test_input_index_is_not_mutated(self):
++        self.write("a/x", "new")
++        index = {"a/x": "old", "a/gone": "old"}
++        for path, flags in (("a", SCAN), ("a/x", 0), ("a/gone", 0), ("z", 0)):
++            with self.subTest(path=path):
++                result = apply_event(self.root, index, path, flags)
++                self.assertIsNot(result, index)
++                self.assertEqual(index, {"a/x": "old", "a/gone": "old"})
++
++
++if __name__ == "__main__":
++    unittest.main()

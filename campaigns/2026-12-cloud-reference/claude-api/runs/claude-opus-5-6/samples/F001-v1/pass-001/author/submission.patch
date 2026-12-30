@@ -1,0 +1,88 @@
+diff --git a/omlx/utils/video.py b/omlx/utils/video.py
+index 903392a..ef9a64c 100644
+--- a/omlx/utils/video.py
++++ b/omlx/utils/video.py
+@@ -85,12 +85,14 @@ def _decode_video_data_uri(
+             f"{subject} must use a base64 video data URI.", field=field
+         )
+ 
+-    estimated_size = len(encoded) * 3 // 4
+-    if estimated_size > DEFAULT_MAX_VIDEO_BYTES:
+-        raise InvalidRequestError(
+-            f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.",
+-            field=field,
+-        )
++    too_large = InvalidRequestError(
++        f"Video payload exceeds {DEFAULT_MAX_VIDEO_BYTES} bytes.", field=field
++    )
++    # Reject oversized requests before decoding. Padding makes the encoded length
++    # ambiguous by up to two bytes, so the exact limit is enforced after decoding.
++    max_encoded_size = (DEFAULT_MAX_VIDEO_BYTES + 2) // 3 * 4
++    if len(encoded) > max_encoded_size:
++        raise too_large
+     try:
+         payload = base64.b64decode(encoded, validate=True)
+     except (binascii.Error, ValueError) as exc:
+@@ -99,6 +101,8 @@ def _decode_video_data_uri(
+         ) from exc
+     if not payload:
+         raise InvalidRequestError("Video payload is empty.", field=field)
++    if len(payload) > DEFAULT_MAX_VIDEO_BYTES:
++        raise too_large
+ 
+     media_type = prefix.split(";", 1)[0].split("/", 1)[-1].lower()
+     suffix = {"quicktime": ".mov", "x-matroska": ".mkv"}.get(
+diff --git a/tests/test_upload.py b/tests/test_upload.py
+index d964801..6f11ab2 100644
+--- a/tests/test_upload.py
++++ b/tests/test_upload.py
+@@ -1,6 +1,7 @@
+ import base64
+ import hashlib
+ import unittest
++from unittest import mock
+ 
+ from omlx.exceptions import InvalidRequestError
+ from omlx.utils.video import write_video_data_uri
+@@ -21,3 +22,41 @@ class UploadSmokeTest(unittest.TestCase):
+     def test_invalid_base64(self):
+         with self.assertRaises(InvalidRequestError):
+             write_video_data_uri("data:video/mp4;base64,%%%%")
++
++    def test_size_limit_boundary(self):
++        # Cover every base64 padding length on both sides of the limit.
++        for limit in (30, 31, 32):
++            with mock.patch("omlx.utils.video.DEFAULT_MAX_VIDEO_BYTES", limit):
++                for size in range(limit - 3, limit + 1):
++                    with self.subTest(limit=limit, size=size):
++                        payload = bytes(range(size))
++                        path, digest = write_video_data_uri(self._uri(payload))
++                        try:
++                            self.assertEqual(path.read_bytes(), payload)
++                            self.assertEqual(path.suffix, ".mp4")
++                            self.assertEqual(
++                                digest, hashlib.sha256(payload).hexdigest()
++                            )
++                        finally:
++                            path.unlink()
++                for size in range(limit + 1, limit + 5):
++                    with self.subTest(limit=limit, size=size):
++                        with self.assertRaisesRegex(InvalidRequestError, "exceeds"):
++                            write_video_data_uri(self._uri(bytes(size)))
++
++    def test_obviously_oversized_is_rejected_before_decoding(self):
++        with (
++            mock.patch("omlx.utils.video.DEFAULT_MAX_VIDEO_BYTES", 30),
++            mock.patch("omlx.utils.video.base64.b64decode") as decode,
++            self.assertRaisesRegex(InvalidRequestError, "exceeds"),
++        ):
++            write_video_data_uri("data:video/mp4;base64," + "A" * 44)
++        decode.assert_not_called()
++
++    def test_empty_payload(self):
++        with self.assertRaisesRegex(InvalidRequestError, "empty"):
++            write_video_data_uri("data:video/mp4;base64,")
++
++    @staticmethod
++    def _uri(payload):
++        return "data:video/mp4;base64," + base64.b64encode(payload).decode()

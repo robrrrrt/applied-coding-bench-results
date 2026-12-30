@@ -1,0 +1,130 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..7dc4cb6 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,25 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    """Raised by an engine that cannot serve a request; activates fallback."""
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    resolved = aliases.get(requested, requested)
++    actual = resolved
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        actual = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    # Compare against the resolved engine, not the requested name, so that
++    # ordinary alias resolution is not reported as a fallback.
++    if actual != resolved:
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': actual, 'tokens': tokens},
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7044210
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,89 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class Engine:
++    def __init__(self, text='', tokens=0, errors=()):
++        self.text, self.tokens = text, tokens
++        self.errors = list(errors)  # raised by successive calls, then succeed
++        self.prompts = []
++
++    def generate(self, prompt):
++        self.prompts.append(prompt)
++        if self.errors:
++            raise self.errors.pop(0)
++        return self.text, self.tokens
++
++
++def response(model, text, tokens, engine, serving=None):
++    body = {'model': model, 'text': text, 'tokens': tokens}
++    headers = {}
++    if serving is not None:
++        body['serving_model_id'] = serving
++        headers['x-serving-model'] = serving
++    return {'body': body, 'headers': headers,
++            'accounting': {'engine': engine, 'tokens': tokens}}
++
++
++class CompleteTests(unittest.TestCase):
++    def test_direct_request_has_no_serving_identity(self):
++        engines = {'a': Engine('hi', 3), 'b': Engine('no', 9)}
++        self.assertEqual(complete('a', {}, engines, 'b', 'p'),
++                         response('a', 'hi', 3, 'a'))
++        self.assertEqual(engines['a'].prompts, ['p'])
++        self.assertEqual(engines['b'].prompts, [])
++
++    def test_alias_has_no_serving_identity(self):
++        engines = {'a': Engine('hi', 3), 'b': Engine('no', 9)}
++        self.assertEqual(complete('latest', {'latest': 'a'}, engines, 'b', 'p'),
++                         response('latest', 'hi', 3, 'a'))
++
++    def test_alias_is_resolved_only_once(self):
++        engines = {'a': Engine('A', 1), 'b': Engine('B', 2)}
++        self.assertEqual(complete('x', {'x': 'a', 'a': 'b'}, engines, 'b', 'p'),
++                         response('x', 'A', 1, 'a'))
++
++    def test_fallback_reports_actual_engine(self):
++        for requested, aliases in (('a', {}), ('latest', {'latest': 'a'})):
++            with self.subTest(requested=requested):
++                engines = {'a': Engine(errors=[Unavailable()]),
++                           'b': Engine(' line 1\nline 2 \n', 7)}
++                self.assertEqual(
++                    complete(requested, aliases, engines, 'b', 'p'),
++                    response(requested, ' line 1\nline 2 \n', 7, 'b', 'b'))
++                self.assertEqual(engines['b'].prompts, ['p'])
++
++    def test_fallback_named_like_requested_alias_is_still_reported(self):
++        engines = {'a': Engine(errors=[Unavailable()]), 'x': Engine('X', 4)}
++        self.assertEqual(complete('x', {'x': 'a'}, engines, 'x', 'p'),
++                         response('x', 'X', 4, 'x', 'x'))
++
++    def test_fallback_to_same_engine_has_no_serving_identity(self):
++        engines = {'a': Engine('retry', 5, errors=[Unavailable()])}
++        self.assertEqual(complete('latest', {'latest': 'a'}, engines, 'a', 'p'),
++                         response('latest', 'retry', 5, 'a'))
++
++    def test_empty_output_is_preserved(self):
++        engines = {'a': Engine(errors=[Unavailable()]), 'b': Engine('', 0)}
++        self.assertEqual(complete('a', {}, engines, 'b', 'p'),
++                         response('a', '', 0, 'b', 'b'))
++
++    def test_other_errors_do_not_activate_fallback(self):
++        engines = {'a': Engine(errors=[ValueError('bad')]), 'b': Engine('B', 1)}
++        with self.assertRaisesRegex(ValueError, 'bad'):
++            complete('a', {}, engines, 'b', 'p')
++        self.assertEqual(engines['b'].prompts, [])
++
++    def test_fallback_errors_propagate(self):
++        for error in (Unavailable('down'), ValueError('down')):
++            with self.subTest(error=type(error).__name__):
++                engines = {'a': Engine(errors=[Unavailable()]),
++                           'b': Engine(errors=[error])}
++                with self.assertRaises(type(error)) as caught:
++                    complete('a', {}, engines, 'b', 'p')
++                self.assertIs(caught.exception, error)
++
++
++if __name__ == '__main__':
++    unittest.main()

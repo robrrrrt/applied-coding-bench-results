@@ -1,0 +1,174 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..ed8ed74 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,51 @@
++import os
+ from collections import OrderedDict
+ from pathlib import Path
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    """Disk-backed byte blocks for many models under one shared LRU byte limit."""
++
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()  # (model, key) -> (path, size), oldest first
++
++    def put(self, model, key, data):
++        if len(data) > self.limit:
++            return False
++        path = self.root / (model + '-' + key)
++        self._write(path, data)
++        identity = (model, key)
++        self.entries[identity] = (path, len(data))
++        self.entries.move_to_end(identity)
++        self._evict()
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        if identity not in self.entries:
++            return None
++        self.entries.move_to_end(identity)
++        return self.entries[identity][0].read_bytes()
++
++    def _write(self, path, data):
++        # Write aside and rename, so a failed write leaves any old block intact.
++        # The name has no '-', so it cannot collide with a block's file.
++        temporary = self.root / '.tmp'
++        try:
++            temporary.write_bytes(data)
++            os.replace(temporary, path)
++        except BaseException:
++            temporary.unlink(missing_ok=True)
++            raise
++
++    def _evict(self):
++        total = sum(size for _, size in self.entries.values())
++        while total > self.limit:
++            identity, (path, size) = next(iter(self.entries.items()))
++            # Unlink first: if it fails, the file on disk is still counted.
++            path.unlink(missing_ok=True)
++            del self.entries[identity]
++            total -= size
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..cb2d30a
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,100 @@
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from solution import Cache
++
++
++class CacheTest(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.root = Path(directory.name) / 'cache'
++
++    def files(self):
++        return {p.name: p.read_bytes() for p in self.root.iterdir()}
++
++    def test_limit_is_shared_and_eviction_is_global(self):
++        cache = Cache(self.root, 10)
++        self.assertTrue(cache.put('a', 'k', b'1' * 6))
++        self.assertTrue(cache.put('b', 'k', b'2' * 6))
++        self.assertIsNone(cache.get('a', 'k'))
++        self.assertEqual(cache.get('b', 'k'), b'2' * 6)
++        self.assertEqual(self.files(), {'b-k': b'2' * 6})
++
++    def test_evicts_other_models_older_block_before_own(self):
++        cache = Cache(self.root, 9)
++        cache.put('a', 'k', b'aaa')
++        cache.put('b', 'x', b'xxx')
++        cache.put('b', 'y', b'yyy')
++        cache.put('b', 'z', b'zzz')
++        self.assertEqual(self.files(), {'b-x': b'xxx', 'b-y': b'yyy', 'b-z': b'zzz'})
++
++    def test_get_refreshes_recency_across_models(self):
++        cache = Cache(self.root, 6)
++        cache.put('a', 'k', b'aaa')
++        cache.put('b', 'k', b'bbb')
++        self.assertEqual(cache.get('a', 'k'), b'aaa')
++        cache.put('c', 'k', b'ccc')
++        self.assertEqual(self.files(), {'a-k': b'aaa', 'c-k': b'ccc'})
++
++    def test_evicts_as_many_as_needed_and_no_more(self):
++        cache = Cache(self.root, 6)
++        for model in 'abc':
++            cache.put(model, 'k', b'12')
++        cache.put('d', 'k', b'1234')
++        self.assertEqual(self.files(), {'c-k': b'12', 'd-k': b'1234'})
++
++    def test_replacement_counts_only_new_bytes_and_refreshes(self):
++        cache = Cache(self.root, 10)
++        cache.put('a', 'k', b'1' * 6)
++        cache.put('b', 'k', b'2' * 4)
++        cache.put('a', 'k', b'3' * 6)
++        self.assertEqual(self.files(), {'a-k': b'3' * 6, 'b-k': b'2' * 4})
++        cache.put('c', 'k', b'4')
++        self.assertEqual(self.files(), {'a-k': b'3' * 6, 'c-k': b'4'})
++
++    def test_oversized_put_changes_nothing(self):
++        cache = Cache(self.root, 4)
++        cache.put('a', 'k', b'aa')
++        cache.put('b', 'k', b'bb')
++        self.assertFalse(cache.put('a', 'k', b'12345'))
++        self.assertEqual(self.files(), {'a-k': b'aa', 'b-k': b'bb'})
++        # The rejected write must not have refreshed a/k either.
++        cache.put('c', 'k', b'cc')
++        self.assertIsNone(cache.get('a', 'k'))
++
++    def test_block_of_exactly_the_limit_is_accepted(self):
++        cache = Cache(self.root, 4)
++        cache.put('a', 'k', b'aa')
++        self.assertTrue(cache.put('b', 'k', b'1234'))
++        self.assertEqual(self.files(), {'b-k': b'1234'})
++
++    def test_model_and_key_are_distinct_identities(self):
++        cache = Cache(self.root, 10)
++        cache.put('a', 'bc', b'1')
++        cache.put('ab', 'c', b'2')
++        self.assertEqual(cache.get('a', 'bc'), b'1')
++        self.assertEqual(cache.get('ab', 'c'), b'2')
++
++    def test_failed_write_keeps_prior_entries_and_leaves_no_files(self):
++        cache = Cache(self.root, 4)
++        cache.put('a', 'k', b'aa')
++
++        def partial_write(path, data):
++            with open(path, 'wb') as f:
++                f.write(data[:1])
++            raise OSError('disk full')
++
++        with mock.patch.object(Path, 'write_bytes', partial_write):
++            for model in 'ab':
++                with self.assertRaises(OSError):
++                    cache.put(model, 'k', b'1234')
++        self.assertEqual(self.files(), {'a-k': b'aa'})
++        self.assertEqual(cache.get('a', 'k'), b'aa')
++        self.assertIsNone(cache.get('b', 'k'))
++
++
++if __name__ == '__main__':
++    unittest.main()

@@ -1,0 +1,195 @@
+diff --git a/solution.py b/solution.py
+index f55509e..2a1db22 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,51 @@
+-import subprocess,tempfile
++import errno
++import os
++import subprocess
++import time
+ from pathlib import Path
++
++DISKUTIL = '/usr/sbin/diskutil'
++EJECT_TIMEOUT = 30
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
++    """Mount dmg read-only on the "mount" directory beside it; return that path.
++
++    The directory is created if needed and is never removed here: the updater
++    owns its cleanup. Raises CalledProcessError if diskutil fails, and OSError
++    if the directory is unusable or the image is not mounted on it.
++    """
++    dmg = Path(dmg).absolute()
++    mount = dmg.parent / 'mount'
++    # diskutil deletes mount points that it created itself, so make sure the
++    # directory exists before attaching.
++    mount.mkdir(exist_ok=True)
++    # Volumes stacked on one mount point can no longer be ejected by path.
++    if os.path.ismount(mount):
++        raise OSError(errno.EBUSY, 'Mount point is already in use', str(mount))
++    subprocess.run(
++        [DISKUTIL, 'image', 'attach', '--readOnly', '--nobrowse',
++         '--mountPoint', str(mount), str(dmg)],
++        check=True, capture_output=True)
++    # If the image is already mounted elsewhere, diskutil reports success but
++    # leaves it there. That mount is not ours, so do not eject it.
++    if not os.path.ismount(mount):
++        raise OSError(errno.EBUSY, 'Image is already mounted elsewhere', str(dmg))
+     return mount
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    """Eject the image at mountpoint; return once it is no longer mounted.
++
++    Raises CalledProcessError if diskutil fails, and TimeoutError if the
++    volume is still mounted EJECT_TIMEOUT seconds after a successful eject.
++    """
++    mountpoint = Path(mountpoint).absolute()
++    subprocess.run([DISKUTIL, 'eject', 'force', str(mountpoint)],
++                   check=True, capture_output=True)
++    deadline = time.monotonic() + EJECT_TIMEOUT
++    while os.path.ismount(mountpoint):
++        if time.monotonic() >= deadline:
++            raise TimeoutError(errno.ETIMEDOUT, 'Volume is still mounted',
++                               str(mountpoint))
++        time.sleep(0.05)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..1ba5605
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,129 @@
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++import solution
++from solution import eject_image, mount_image
++
++
++@unittest.skipUnless(sys.platform == 'darwin', 'requires macOS diskutil')
++class DiskImageTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        temp = tempfile.TemporaryDirectory(prefix='disk image tests ')
++        cls.addClassCleanup(temp.cleanup)
++        cls.root = Path(temp.name)
++        source = cls.root / 'source'
++        source.mkdir()
++        (source / 'marker.txt').write_text('hello')
++        cls.image = cls.root / 'template.dmg'
++        subprocess.run(
++            ['/usr/bin/hdiutil', 'create', '-quiet', '-srcfolder', str(source),
++             '-fs', 'HFS+', '-volname', 'Tiny', '-format', 'UDZO', str(cls.image)],
++            check=True, capture_output=True)
++
++    def setUp(self):
++        self.dir = Path(tempfile.mkdtemp(prefix='down loads ', dir=self.root))
++        self.dmg = self.copy_image('my update.dmg')
++        self.mount = self.dir / 'mount'
++        self.addCleanup(self.force_eject, self.mount)
++
++    def copy_image(self, name):
++        path = self.dir / name
++        path.write_bytes(self.image.read_bytes())
++        return path
++
++    @staticmethod
++    def force_eject(path):
++        if os.path.ismount(path):
++            subprocess.run(['/usr/sbin/diskutil', 'eject', 'force', str(path)],
++                           check=True, capture_output=True)
++
++    def test_mounts_beside_dmg_and_ejects(self):
++        self.mount.mkdir()
++        result = mount_image(self.dmg)
++        self.assertIsInstance(result, Path)
++        self.assertEqual(result, self.mount)
++        self.assertEqual((result / 'marker.txt').read_text(), 'hello')
++        self.assertTrue(os.statvfs(result).f_flag & os.ST_RDONLY)
++
++        eject_image(result)
++        self.assertFalse(os.path.ismount(result))
++        self.assertTrue(result.is_dir())
++        self.assertEqual(list(result.iterdir()), [])
++
++    def test_created_mount_directory_survives_eject_and_is_reusable(self):
++        self.assertFalse(self.mount.exists())
++        for _ in range(2):
++            eject_image(mount_image(str(self.dmg)))
++            self.assertTrue(self.mount.is_dir())
++
++    def test_relative_paths(self):
++        self.addCleanup(os.chdir, os.getcwd())
++        os.chdir(self.dir)
++        self.copy_image('-update.dmg')
++        result = mount_image('-update.dmg')
++        self.assertTrue(result.samefile('mount'))
++        self.assertTrue((result / 'marker.txt').exists())
++        eject_image('mount')
++        self.assertEqual(os.listdir('mount'), [])
++
++    def test_attach_failure_propagates(self):
++        self.dmg.write_bytes(b'not a disk image')
++        with self.assertRaises(subprocess.CalledProcessError):
++            mount_image(self.dmg)
++
++    def test_eject_failure_propagates(self):
++        self.mount.mkdir()
++        with self.assertRaises(subprocess.CalledProcessError):
++            eject_image(self.mount)
++
++    def test_mount_path_that_is_a_file_is_rejected(self):
++        self.mount.write_text('keep')
++        with self.assertRaises(FileExistsError):
++            mount_image(self.dmg)
++        self.assertEqual(self.mount.read_text(), 'keep')
++
++    def test_occupied_mount_point_is_rejected(self):
++        mount_image(self.dmg)
++        with self.assertRaises(OSError):
++            mount_image(self.copy_image('second.dmg'))
++        eject_image(self.mount)
++        self.assertEqual(list(self.mount.iterdir()), [])
++
++    def test_image_mounted_elsewhere_is_rejected_and_left_alone(self):
++        other = self.dir / 'other'
++        other.mkdir()
++        self.addCleanup(self.force_eject, other)
++        subprocess.run(
++            ['/usr/sbin/diskutil', 'image', 'attach', '--readOnly', '--nobrowse',
++             '--mountPoint', str(other), str(self.dmg)],
++            check=True, capture_output=True)
++        with self.assertRaises(OSError):
++            mount_image(self.dmg)
++        self.assertTrue((other / 'marker.txt').exists())
++
++
++class EjectWaitTests(unittest.TestCase):
++    def test_waits_until_unmounted(self):
++        with mock.patch.object(solution.subprocess, 'run'), \
++                mock.patch.object(solution.time, 'sleep') as sleep, \
++                mock.patch.object(solution.os.path, 'ismount',
++                                  side_effect=[True, True, False]):
++            eject_image('/example/mount')
++        self.assertEqual(sleep.call_count, 2)
++
++    def test_times_out_if_still_mounted(self):
++        with mock.patch.object(solution.subprocess, 'run'), \
++                mock.patch.object(solution, 'EJECT_TIMEOUT', 0), \
++                mock.patch.object(solution.os.path, 'ismount', return_value=True):
++            with self.assertRaises(TimeoutError):
++                eject_image('/example/mount')
++
++
++if __name__ == '__main__':
++    unittest.main()

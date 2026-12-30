@@ -1,0 +1,169 @@
+diff --git a/solution.py b/solution.py
+index 6019100..45dcb8a 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,41 @@
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++# Overrides meant for the host's bundled interpreter; they would point the
++# child at the wrong standard library or import path.
++_INTERPRETER_OVERRIDES = frozenset({"PYTHONHOME", "PYTHONPATH"})
++
++
++def _is_interpreter_override(name):
++    name = os.fsdecode(name)  # POSIX environments may use bytes keys
++    if os.name == "nt":  # Windows variable names are case-insensitive
++        name = name.upper()
++    return name in _INTERPRETER_OVERRIDES
++
++
++def run_child(interpreter, script, environment):
++    """Run script with interpreter and return its stdout as text.
++
++    PYTHONHOME and PYTHONPATH are withheld from the child; everything else in
++    environment is passed through. As with subprocess, None means the current
++    process environment. Raises CalledProcessError on a non-zero exit and
++    TimeoutExpired after 10 seconds.
++    """
++    if environment is None:
++        environment = os.environ
++    # Filter the environment rather than passing -E/-I: those flags would also
++    # ignore unrelated PYTHON* settings, and -I drops the script's directory
++    # from sys.path.
++    child_environment = {
++        name: value
++        for name, value in environment.items()
++        if not _is_interpreter_override(name)
++    }
++    return subprocess.run(
++        [interpreter, script],
++        env=child_environment,
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=10,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..50d83f3
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,115 @@
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from solution import run_child
++
++DUMP_ENVIRONMENT = "import json, os; print(json.dumps(dict(os.environ)))"
++
++
++class RunChildTests(unittest.TestCase):
++    def setUp(self):
++        temporary = tempfile.TemporaryDirectory()
++        self.addCleanup(temporary.cleanup)
++        self.root = Path(temporary.name)
++        self.environment = {
++            name: value
++            for name, value in os.environ.items()
++            if name.upper() not in ("PYTHONHOME", "PYTHONPATH")
++        }
++
++    def write(self, relative, source):
++        path = self.root / relative
++        path.parent.mkdir(parents=True, exist_ok=True)
++        path.write_text(source, encoding="utf-8")
++        return str(path)
++
++    def run_source(self, source, environment):
++        return run_child(sys.executable, self.write("child.py", source), environment)
++
++    def test_ignores_inherited_pythonhome(self):
++        self.environment["PYTHONHOME"] = str(self.root / "other runtime")
++        output = self.run_source("import json; print(json.dumps('ok'))", self.environment)
++        self.assertEqual(output, '"ok"\n')
++
++    def test_ignores_inherited_pythonpath(self):
++        self.write("foreign/json.py", "raise RuntimeError('foreign json')")
++        self.environment["PYTHONPATH"] = str(self.root / "foreign")
++        output = self.run_source("import json; print(json.dumps('ok'))", self.environment)
++        self.assertEqual(output, '"ok"\n')
++
++    def test_removes_only_the_overrides(self):
++        self.environment.update(
++            PYTHONHOME=str(self.root / "home"),
++            PYTHONPATH=str(self.root / "path"),
++            PYTHONHASHSEED="123",
++            APP_SETTING="a value = with spaces",
++            EMPTY_SETTING="",
++        )
++        child = json.loads(self.run_source(DUMP_ENVIRONMENT, self.environment))
++        self.assertNotIn("PYTHONHOME", child)
++        self.assertNotIn("PYTHONPATH", child)
++        for name in ("PYTHONHASHSEED", "APP_SETTING", "EMPTY_SETTING"):
++            self.assertEqual(child[name], self.environment[name])
++
++    def test_unrelated_python_settings_take_effect(self):
++        self.environment["PYTHONOPTIMIZE"] = "2"
++        output = self.run_source("import sys; print(sys.flags.optimize)", self.environment)
++        self.assertEqual(output, "2\n")
++
++    def test_does_not_mutate_supplied_mapping(self):
++        self.environment.update(PYTHONHOME="/other", PYTHONPATH="/other/lib")
++        before = dict(self.environment)
++        self.run_source("pass", self.environment)
++        self.assertEqual(self.environment, before)
++
++    def test_none_uses_sanitized_process_environment(self):
++        overrides = {"PYTHONHOME": "/other", "PYTHONPATH": "/other", "APP_SETTING": "kept"}
++        with mock.patch.dict(os.environ, overrides):
++            child = json.loads(self.run_source(DUMP_ENVIRONMENT, None))
++        self.assertNotIn("PYTHONHOME", child)
++        self.assertNotIn("PYTHONPATH", child)
++        self.assertEqual(child["APP_SETTING"], "kept")
++
++    @unittest.skipUnless(os.supports_bytes_environ, "requires a bytes environment")
++    def test_bytes_environment(self):
++        environment = {os.fsencode(k): os.fsencode(v) for k, v in self.environment.items()}
++        environment.update({b"PYTHONHOME": b"/other", b"APP_SETTING": b"kept"})
++        child = json.loads(self.run_source(DUMP_ENVIRONMENT, environment))
++        self.assertNotIn("PYTHONHOME", child)
++        self.assertEqual(child["APP_SETTING"], "kept")
++
++    def test_script_path_with_spaces_can_import_sibling(self):
++        self.write("dir with spaces/sibling.py", "VALUE = 'sibling'")
++        script = self.write(
++            "dir with spaces/my script.py", "import sibling; print(sibling.VALUE)"
++        )
++        self.assertEqual(run_child(sys.executable, script, self.environment), "sibling\n")
++
++    def test_failure_raises_with_output(self):
++        with self.assertRaises(subprocess.CalledProcessError) as caught:
++            self.run_source("import sys; print('out'); sys.exit('bad')", self.environment)
++        self.assertEqual(caught.exception.returncode, 1)
++        self.assertEqual(caught.exception.stdout, "out\n")
++        self.assertIn("bad", caught.exception.stderr)
++
++    def test_timeout_is_ten_seconds(self):
++        # Check the requested limit, but shorten it so the test stays fast.
++        real_run = subprocess.run
++
++        def shortened_run(*args, **kwargs):
++            self.assertEqual(kwargs["timeout"], 10)
++            return real_run(*args, **{**kwargs, "timeout": 0.5})
++
++        with mock.patch("solution.subprocess.run", shortened_run):
++            with self.assertRaises(subprocess.TimeoutExpired):
++                self.run_source("import time; time.sleep(30)", self.environment)
++
++
++if __name__ == "__main__":
++    unittest.main()
