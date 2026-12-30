@@ -1,0 +1,138 @@
+diff --git a/solution.py b/solution.py
+index 38ca256..cb10161 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,27 @@
+-class Unavailable(Exception): pass
++class Unavailable(Exception):
++    pass
++
++
+ def complete(requested, aliases, engines, fallback, prompt):
+-    resolved=aliases.get(requested,requested)
+-    try: text,tokens=engines[resolved].generate(prompt)
+-    except Unavailable: text,tokens=engines[fallback].generate(prompt)
+-    return {'body':{'model':requested,'text':text,'tokens':tokens},'headers':{},'accounting':{'engine':resolved,'tokens':tokens}}
++    # One alias lookup; the public `model` stays the requested name.
++    resolved = aliases.get(requested, requested)
++    actual = resolved
++    try:
++        text, tokens = engines[resolved].generate(prompt)
++    except Unavailable:
++        # Only Unavailable activates fallback. Errors raised by the fallback
++        # engine itself are not caught and propagate to the caller.
++        actual = fallback
++        text, tokens = engines[fallback].generate(prompt)
++
++    body = {'model': requested, 'text': text, 'tokens': tokens}
++    headers = {}
++    if actual != resolved:
++        # Serving metadata appears only when a different engine actually served.
++        body['serving_model_id'] = actual
++        headers['x-serving-model'] = actual
++    return {
++        'body': body,
++        'headers': headers,
++        'accounting': {'engine': actual, 'tokens': tokens},
++    }
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..765a28d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,95 @@
++import unittest
++
++from solution import Unavailable, complete
++
++
++class Engine:
++    def __init__(self, text=None, tokens=None, error=None):
++        self.text = text
++        self.tokens = tokens
++        self.error = error
++        self.calls = []
++
++    def generate(self, prompt):
++        self.calls.append(prompt)
++        if self.error is not None:
++            raise self.error
++        return self.text, self.tokens
++
++
++class CompleteTests(unittest.TestCase):
++    def setUp(self):
++        self.tokens = {'input': 3, 'output': 5}
++        self.primary = Engine(text='from primary', tokens=self.tokens)
++        self.backup = Engine(text='from backup', tokens={'input': 7, 'output': 11})
++
++    def test_direct_request_has_no_serving_metadata(self):
++        out = complete('a', {}, {'a': self.primary, 'b': self.backup}, 'b', 'hi')
++        self.assertEqual(out['body'], {'model': 'a', 'text': 'from primary', 'tokens': self.tokens})
++        self.assertEqual(out['headers'], {})
++        self.assertEqual(out['accounting'], {'engine': 'a', 'tokens': self.tokens})
++
++    def test_alias_resolution_has_no_serving_metadata(self):
++        out = complete('alias', {'alias': 'a'}, {'a': self.primary, 'b': self.backup}, 'b', 'hi')
++        self.assertEqual(out['body']['model'], 'alias')
++        self.assertNotIn('serving_model_id', out['body'])
++        self.assertEqual(out['headers'], {})
++        self.assertEqual(out['accounting']['engine'], 'a')
++
++    def test_fallback_reports_actual_engine(self):
++        primary = Engine(error=Unavailable())
++        out = complete('a', {}, {'a': primary, 'b': self.backup}, 'b', 'hi')
++        self.assertEqual(out['body']['model'], 'a')
++        self.assertEqual(out['body']['text'], 'from backup')
++        self.assertEqual(out['body']['tokens'], {'input': 7, 'output': 11})
++        self.assertEqual(out['body']['serving_model_id'], 'b')
++        self.assertEqual(out['headers'], {'x-serving-model': 'b'})
++        self.assertEqual(out['accounting'], {'engine': 'b', 'tokens': {'input': 7, 'output': 11}})
++
++    def test_alias_with_fallback_reports_actual_engine(self):
++        primary = Engine(error=Unavailable())
++        out = complete('alias', {'alias': 'a'}, {'a': primary, 'b': self.backup}, 'b', 'hi')
++        self.assertEqual(out['body']['model'], 'alias')
++        self.assertEqual(out['body']['serving_model_id'], 'b')
++        self.assertEqual(out['headers'], {'x-serving-model': 'b'})
++        self.assertEqual(out['accounting']['engine'], 'b')
++
++    def test_fallback_to_same_engine_adds_no_serving_metadata(self):
++        class FlakyOnce(Engine):
++            def generate(self, prompt):
++                self.calls.append(prompt)
++                if len(self.calls) == 1:
++                    raise Unavailable()
++                return 'recovered', {'input': 1, 'output': 2}
++
++        flaky = FlakyOnce()
++        out = complete('a', {}, {'a': flaky}, 'a', 'hi')
++        self.assertEqual(out['body']['text'], 'recovered')
++        self.assertNotIn('serving_model_id', out['body'])
++        self.assertEqual(out['headers'], {})
++        self.assertEqual(out['accounting']['engine'], 'a')
++
++    def test_fallback_error_propagates(self):
++        primary = Engine(error=Unavailable())
++        backup = Engine(error=Unavailable())
++        with self.assertRaises(Unavailable):
++            complete('a', {}, {'a': primary, 'b': backup}, 'b', 'hi')
++
++    def test_non_unavailable_error_does_not_fall_back(self):
++        primary = Engine(error=RuntimeError('boom'))
++        with self.assertRaises(RuntimeError):
++            complete('a', {}, {'a': primary, 'b': self.backup}, 'b', 'hi')
++        self.assertEqual(self.backup.calls, [])
++
++    def test_preserves_generated_text_and_tokens(self):
++        primary = Engine(error=Unavailable())
++        tokens = {'input': 0, 'output': 0}
++        backup = Engine(text='', tokens=tokens)
++        out = complete('a', {}, {'a': primary, 'b': backup}, 'b', 'hi')
++        self.assertEqual(out['body']['text'], '')
++        self.assertEqual(out['body']['tokens'], tokens)
++        self.assertEqual(out['accounting']['tokens'], tokens)
++
++
++if __name__ == '__main__':
++    unittest.main()

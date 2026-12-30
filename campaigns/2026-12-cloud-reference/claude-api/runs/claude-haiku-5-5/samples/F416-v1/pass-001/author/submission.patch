@@ -1,0 +1,235 @@
+diff --git a/solution.py b/solution.py
+index 65f03cb..9d00ddd 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,59 @@
++"""Parse ``git status --porcelain=v1 -z`` output.
++
++Each record is ``XY<space>PATH<NUL>``. For rename and copy records (where X or
++Y is ``R`` or ``C``) the destination path is the first field and the original
++path follows as the next NUL-terminated field::
++
++    RD dest\\0orig\\0
++
++Filenames are arbitrary bytes apart from NUL, so spaces, newlines and the text
++" -> " are kept literally; only NUL separates fields.
++"""
++
++
++def _decode(raw):
++    return raw.decode('utf-8', errors='surrogateescape')
++
++
+ def parse_status(data):
+-    rows=[]
+-    for line in data.decode('utf-8',errors='surrogateescape').splitlines():
+-        if line:
+-            path=line[3:].strip('\0');old=None
+-            if ' -> ' in path:old,path=path.split(' -> ',1)
+-            rows.append({'status':line[:2],'path':path,'original':old})
++    """Return a list of ``{'status', 'path', 'original'}`` dicts.
++
++    ``status`` is the two-character XY code, ``path`` is the (destination)
++    path, and ``original`` is the source path for rename/copy records and
++    ``None`` otherwise.
++
++    Raises ValueError if the data is truncated or a record is malformed.
++    """
++    if not data:
++        return []
++    if not data.endswith(b'\0'):
++        raise ValueError('incomplete status record: missing NUL terminator')
++
++    fields = data[:-1].split(b'\0')
++    rows = []
++    i = 0
++    while i < len(fields):
++        field = fields[i]
++        i += 1
++        if len(field) < 4 or field[2:3] != b' ':
++            raise ValueError('malformed status record: %r' % field)
++        code = field[:2]
++        path = field[3:]
++        if not path:
++            raise ValueError('malformed status record: empty path')
++
++        original = None
++        if b'R' in code or b'C' in code:
++            if i >= len(fields):
++                raise ValueError('incomplete rename/copy record: missing original path')
++            original = _decode(fields[i])
++            if not original:
++                raise ValueError('incomplete rename/copy record: empty original path')
++            i += 1
++
++        rows.append({
++            'status': _decode(code),
++            'path': _decode(path),
++            'original': original,
++        })
+     return rows
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..3ce568d
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,159 @@
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++from solution import parse_status
++
++
++class ParseStatusTests(unittest.TestCase):
++    def test_empty_input(self):
++        self.assertEqual(parse_status(b''), [])
++
++    def test_simple_entries(self):
++        data = b' M modified.txt\0A  added.txt\0?? untracked.txt\0'
++        self.assertEqual(parse_status(data), [
++            {'status': ' M', 'path': 'modified.txt', 'original': None},
++            {'status': 'A ', 'path': 'added.txt', 'original': None},
++            {'status': '??', 'path': 'untracked.txt', 'original': None},
++        ])
++
++    def test_status_characters_preserved(self):
++        data = b'MM both.txt\0 D deleted.txt\0UU conflict.txt\0'
++        rows = parse_status(data)
++        self.assertEqual([r['status'] for r in rows], ['MM', ' D', 'UU'])
++
++    def test_rename_record_uses_destination_then_original(self):
++        data = b'R  new.txt\0old.txt\0 M other.txt\0'
++        self.assertEqual(parse_status(data), [
++            {'status': 'R ', 'path': 'new.txt', 'original': 'old.txt'},
++            {'status': ' M', 'path': 'other.txt', 'original': None},
++        ])
++
++    def test_copy_record(self):
++        data = b'C  copy.txt\0source.txt\0'
++        self.assertEqual(parse_status(data), [
++            {'status': 'C ', 'path': 'copy.txt', 'original': 'source.txt'},
++        ])
++
++    def test_filename_with_spaces_is_literal(self):
++        data = b' M my file.txt\0?? dir with  spaces/a b.txt\0'
++        rows = parse_status(data)
++        self.assertEqual([r['path'] for r in rows],
++                         ['my file.txt', 'dir with  spaces/a b.txt'])
++
++    def test_filename_with_newline_is_literal(self):
++        data = b'?? odd\nname.txt\0 M tail\nline\0'
++        rows = parse_status(data)
++        self.assertEqual([r['path'] for r in rows], ['odd\nname.txt', 'tail\nline'])
++
++    def test_filename_with_arrow_text_is_literal(self):
++        data = b'?? a -> b.txt\0R  x -> y.txt\0p -> q.txt\0'
++        rows = parse_status(data)
++        self.assertEqual(rows, [
++            {'status': '??', 'path': 'a -> b.txt', 'original': None},
++            {'status': 'R ', 'path': 'x -> y.txt', 'original': 'p -> q.txt'},
++        ])
++
++    def test_arrow_in_rename_original_not_split(self):
++        data = b'R  new.txt\0old -> name.txt\0'
++        self.assertEqual(parse_status(data), [
++            {'status': 'R ', 'path': 'new.txt', 'original': 'old -> name.txt'},
++        ])
++
++    def test_trailing_and_leading_spaces_in_path_preserved(self):
++        data = b' M trailing.txt \0?? \x20leading\0'
++        rows = parse_status(data)
++        self.assertEqual([r['path'] for r in rows], ['trailing.txt ', ' leading'])
++
++    def test_non_utf8_bytes_use_surrogateescape(self):
++        data = b'?? caf\xe9.txt\0'
++        rows = parse_status(data)
++        self.assertEqual(rows[0]['path'], 'caf\udce9.txt')
++        self.assertEqual(rows[0]['path'].encode('utf-8', 'surrogateescape'),
++                         b'caf\xe9.txt')
++
++    def test_utf8_filename_decoded(self):
++        data = b'?? na\xc3\xafve.txt\0'
++        self.assertEqual(parse_status(data)[0]['path'], 'naïve.txt')
++
++    def test_missing_nul_terminator_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b' M file.txt')
++
++    def test_truncated_status_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b' M file.txt\0??\0')
++
++    def test_rename_missing_original_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b'R  new.txt\0')
++
++    def test_rename_missing_original_without_nul_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b'R  new.txt\0old.txt')
++
++    def test_empty_original_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b'R  new.txt\0\0')
++
++    def test_empty_path_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b' M \0')
++
++    def test_bad_separator_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b' Mfile.txt\0')
++
++    def test_too_short_record_rejected(self):
++        with self.assertRaises(ValueError):
++            parse_status(b'M\0')
++
++
++@unittest.skipUnless(shutil.which('git'), 'git not available')
++class GitIntegrationTests(unittest.TestCase):
++    def _git(self, repo, *args):
++        subprocess.run(
++            ['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
++             *args],
++            check=True, capture_output=True)
++
++    def _status(self, repo):
++        out = subprocess.run(
++            ['git', '-C', repo, 'status', '--porcelain=v1', '-z'],
++            check=True, capture_output=True).stdout
++        return parse_status(out)
++
++    def test_real_git_output(self):
++        repo = tempfile.mkdtemp()
++        self.addCleanup(shutil.rmtree, repo, True)
++        self._git(repo, 'init', '-q')
++        names = ['old name.txt', 'arrow -> src.txt', 'keep.txt']
++        for name in names:
++            with open(os.path.join(repo, name), 'w') as f:
++                f.write('x')
++        self._git(repo, 'add', '--', *names)
++        self._git(repo, 'commit', '-q', '-m', 'init')
++
++        os.rename(os.path.join(repo, 'old name.txt'),
++                  os.path.join(repo, 'new\nname -> x.txt'))
++        self._git(repo, 'add', '-A')
++        with open(os.path.join(repo, 'untracked file -> y.txt'), 'w') as f:
++            f.write('y')
++        with open(os.path.join(repo, 'keep.txt'), 'w') as f:
++            f.write('changed')
++
++        rows = self._status(repo)
++        by_path = {r['path']: r for r in rows}
++        self.assertEqual(by_path['new\nname -> x.txt'],
++                         {'status': 'R ', 'path': 'new\nname -> x.txt',
++                          'original': 'old name.txt'})
++        self.assertEqual(by_path['untracked file -> y.txt']['status'], '??')
++        self.assertIsNone(by_path['untracked file -> y.txt']['original'])
++        self.assertEqual(by_path['keep.txt']['status'], ' M')
++        self.assertEqual(len(rows), 3)
++
++
++if __name__ == '__main__':
++    unittest.main()

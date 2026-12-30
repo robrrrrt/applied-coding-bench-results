@@ -1,0 +1,250 @@
+diff --git a/solution.go b/solution.go
+index bcc4630..84ccf70 100644
+--- a/solution.go
++++ b/solution.go
+@@ -1,14 +1,37 @@
+ package reader
++
+ import "io"
++
++// maxEmptyReads bounds how many consecutive (0, nil) reads ReadAll tolerates
++// before giving up with io.ErrNoProgress. Occasional empty reads are legal
++// under the io.Reader contract; an unbounded run of them is a stuck reader.
++const maxEmptyReads = 100
++
++// ReadAll reads from r until EOF and returns everything read.
++//
++// A Read call may return n > 0 together with a non-nil error, so the bytes
++// are always appended before the error is examined. io.EOF ends the read
++// successfully; any other error is returned along with the data read so far.
+ func ReadAll(r io.Reader) ([]byte, error) {
+-    var out []byte
+-    buf := make([]byte, 64)
+-    for {
+-        n, err := r.Read(buf)
+-        if err != nil {
+-            if err == io.EOF { return out, nil }
+-            return out, err
+-        }
+-        out = append(out, buf[:n]...)
+-    }
++	var out []byte
++	buf := make([]byte, 64)
++	emptyReads := 0
++	for {
++		n, err := r.Read(buf)
++		if n > 0 {
++			out = append(out, buf[:n]...)
++			emptyReads = 0
++		} else if err == nil {
++			emptyReads++
++			if emptyReads >= maxEmptyReads {
++				return out, io.ErrNoProgress
++			}
++		}
++		if err != nil {
++			if err == io.EOF {
++				return out, nil
++			}
++			return out, err
++		}
++	}
+ }
+diff --git a/solution_test.go b/solution_test.go
+new file mode 100644
+index 0000000..3a99290
+--- /dev/null
++++ b/solution_test.go
+@@ -0,0 +1,192 @@
++package reader
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++	"testing/iotest"
++)
++
++// dataErrReader returns its data in chunks, attaching err to the final chunk
++// (n > 0 together with a non-nil error), as the io.Reader contract allows.
++type dataErrReader struct {
++	data []byte
++	err  error
++}
++
++func (r *dataErrReader) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, r.err
++	}
++	n := copy(p, r.data)
++	r.data = r.data[n:]
++	if len(r.data) == 0 {
++		return n, r.err
++	}
++	return n, nil
++}
++
++// scriptedReader replays a fixed sequence of (n, err) results, copying
++// data from src for each n. Used to inject (0, nil) reads at chosen points.
++type scriptedReader struct {
++	steps []step
++	src   []byte
++}
++
++type step struct {
++	n   int
++	err error
++}
++
++func (r *scriptedReader) Read(p []byte) (int, error) {
++	if len(r.steps) == 0 {
++		return 0, io.EOF
++	}
++	s := r.steps[0]
++	r.steps = r.steps[1:]
++	n := copy(p[:s.n], r.src)
++	r.src = r.src[n:]
++	return n, s.err
++}
++
++// endlessEmptyReader always returns (0, nil).
++type endlessEmptyReader struct{}
++
++func (endlessEmptyReader) Read([]byte) (int, error) { return 0, nil }
++
++func TestReadAllBasic(t *testing.T) {
++	want := []byte("hello, world")
++	got, err := ReadAll(bytes.NewReader(want))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want %q", got, want)
++	}
++}
++
++func TestReadAllEmpty(t *testing.T) {
++	got, err := ReadAll(bytes.NewReader(nil))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("got %q, want empty", got)
++	}
++}
++
++func TestReadAllLargerThanBuffer(t *testing.T) {
++	want := bytes.Repeat([]byte("abcdefgh"), 1000)
++	got, err := ReadAll(bytes.NewReader(want))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %d bytes, want %d", len(got), len(want))
++	}
++}
++
++func TestReadAllShortReads(t *testing.T) {
++	want := []byte("short reads are legal")
++	got, err := ReadAll(iotest.OneByteReader(bytes.NewReader(want)))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want %q", got, want)
++	}
++}
++
++func TestReadAllDataWithEOF(t *testing.T) {
++	want := []byte("final bytes arrive with EOF")
++	got, err := ReadAll(&dataErrReader{data: want, err: io.EOF})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want %q", got, want)
++	}
++}
++
++func TestReadAllDataWithError(t *testing.T) {
++	boom := errors.New("boom")
++	want := []byte("partial data before failure")
++	got, err := ReadAll(&dataErrReader{data: want, err: boom})
++	if !errors.Is(err, boom) {
++		t.Fatalf("error = %v, want %v", err, boom)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want partial data %q", got, want)
++	}
++}
++
++func TestReadAllErrorAfterCleanData(t *testing.T) {
++	boom := errors.New("boom")
++	r := &scriptedReader{
++		steps: []step{{n: 3, err: nil}, {n: 0, err: boom}},
++		src:   []byte("abc"),
++	}
++	got, err := ReadAll(r)
++	if !errors.Is(err, boom) {
++		t.Fatalf("error = %v, want %v", err, boom)
++	}
++	if string(got) != "abc" {
++		t.Fatalf("got %q, want %q", got, "abc")
++	}
++}
++
++func TestReadAllTolerantOfEmptyReads(t *testing.T) {
++	want := []byte("occasional empty reads")
++	r := &scriptedReader{
++		steps: []step{
++			{n: 0, err: nil},
++			{n: 5, err: nil},
++			{n: 0, err: nil},
++			{n: 0, err: nil},
++			{n: 4, err: nil},
++			{n: 0, err: nil},
++			{n: 0, err: io.EOF},
++		},
++		src: want,
++	}
++	got, err := ReadAll(r)
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want[:9]) {
++		t.Fatalf("got %q, want %q", got, want[:9])
++	}
++}
++
++func TestReadAllShortReadsWithEOFOnLastByte(t *testing.T) {
++	want := []byte("xyz")
++	got, err := ReadAll(&dataErrReader{data: want, err: io.EOF})
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want %q", got, want)
++	}
++}
++
++func TestReadAllEndlessEmptyReads(t *testing.T) {
++	got, err := ReadAll(endlessEmptyReader{})
++	if !errors.Is(err, io.ErrNoProgress) {
++		t.Fatalf("error = %v, want io.ErrNoProgress", err)
++	}
++	if len(got) != 0 {
++		t.Fatalf("got %q, want empty", got)
++	}
++}
++
++func TestReadAllIOTestReader(t *testing.T) {
++	want := []byte("iotest.DataErrReader returns bytes with EOF")
++	got, err := ReadAll(iotest.DataErrReader(bytes.NewReader(want)))
++	if err != nil {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %q, want %q", got, want)
++	}
++}

@@ -1,0 +1,283 @@
+diff --git a/solution.py b/solution.py
+index d3075a3..bb3489f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,16 +1,83 @@
++import hashlib
++import os
++import tempfile
+ from collections import OrderedDict
+ from pathlib import Path
++
++_BLOCK_PREFIX = "blk-"
++_TMP_PREFIX = "tmp-"
++
++
+ class Cache:
+-    def __init__(self,root,limit):self.root=Path(root);self.root.mkdir(exist_ok=True);self.limit=limit;self.entries=OrderedDict()
+-    def put(self,model,key,data):
+-        if len(data)>self.limit:return False
+-        identity=(model,key);p=self.root/(model+'-'+key)
+-        self.entries.pop(identity,None);p.write_bytes(data);self.entries[identity]=(p,len(data))
+-        while sum(size for (owner,_),(path,size) in self.entries.items() if owner==model)>self.limit:
+-            victim=next(k for k in self.entries if k[0]==model)
+-            path,_=self.entries.pop(victim);path.unlink()
++    """Byte-block cache for several models sharing one global byte limit.
++
++    ``entries`` maps ``(model, key)`` to ``(path, size)`` and is ordered from
++    least to most recently used. ``total`` is the sum of all live block sizes.
++    """
++
++    def __init__(self, root, limit):
++        self.root = Path(root)
++        self.root.mkdir(parents=True, exist_ok=True)
++        self.limit = limit
++        self.entries = OrderedDict()
++        self.total = 0
++        # Blocks from a previous process are not indexed, so they would sit on
++        # disk uncounted. Remove them (and any leftover temp files).
++        for p in self.root.iterdir():
++            if p.is_file() and p.name.startswith((_BLOCK_PREFIX, _TMP_PREFIX)):
++                p.unlink(missing_ok=True)
++
++    def _block_path(self, identity):
++        # Hash the identity so distinct (model, key) pairs can never map to the
++        # same file, and case-insensitive filesystems cannot merge them either.
++        model, key = identity
++        digest = hashlib.sha256(f"{model}\0{key}".encode("utf-8")).hexdigest()
++        return self.root / (_BLOCK_PREFIX + digest)
++
++    def put(self, model, key, data):
++        size = len(data)
++        if size > self.limit:
++            return False
++        identity = (model, key)
++        path = self._block_path(identity)
++
++        # Write to a temp file and rename over the target, so a failure leaves
++        # the previous value intact and no partial file behind.
++        fd, tmp_name = tempfile.mkstemp(prefix=_TMP_PREFIX, dir=self.root)
++        try:
++            with os.fdopen(fd, "wb") as f:
++                f.write(data)
++            os.replace(tmp_name, path)
++        except BaseException:
++            Path(tmp_name).unlink(missing_ok=True)
++            raise
++
++        old = self.entries.pop(identity, None)
++        if old is not None:
++            self.total -= old[1]
++        self.entries[identity] = (path, size)  # most recently used
++        self.total += size
++        self._evict()
+         return True
+-    def get(self,model,key):
+-        identity=(model,key)
+-        if identity not in self.entries:return None
+-        self.entries.move_to_end(identity);return self.entries[identity][0].read_bytes()
++
++    def get(self, model, key):
++        identity = (model, key)
++        entry = self.entries.get(identity)
++        if entry is None:
++            return None
++        path, size = entry
++        try:
++            data = path.read_bytes()
++        except FileNotFoundError:
++            # Block was removed out from under us; drop the stale index entry.
++            del self.entries[identity]
++            self.total -= size
++            return None
++        self.entries.move_to_end(identity)
++        return data
++
++    def _evict(self):
++        while self.total > self.limit and self.entries:
++            _, (path, size) = self.entries.popitem(last=False)
++            self.total -= size
++            path.unlink(missing_ok=True)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..e7468b5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,177 @@
++import os
++import tempfile
++import unittest
++
++from solution import Cache
++
++
++class CacheTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.root = os.path.join(self._tmp.name, "cache")
++
++    def tearDown(self):
++        self._tmp.cleanup()
++
++    def files(self):
++        return sorted(os.listdir(self.root))
++
++    def test_put_get_roundtrip(self):
++        c = Cache(self.root, 100)
++        self.assertTrue(c.put("m1", "k1", b"hello"))
++        self.assertEqual(c.get("m1", "k1"), b"hello")
++
++    def test_get_missing_returns_none(self):
++        c = Cache(self.root, 100)
++        self.assertIsNone(c.get("m1", "nope"))
++
++    def test_identity_is_model_and_key(self):
++        c = Cache(self.root, 100)
++        c.put("a", "bc", b"1")
++        c.put("ab", "c", b"2")
++        c.put("a", "b", b"3")
++        self.assertEqual(c.get("a", "bc"), b"1")
++        self.assertEqual(c.get("ab", "c"), b"2")
++        self.assertEqual(c.get("a", "b"), b"3")
++        self.assertIsNone(c.get("b", "a"))
++
++    def test_oversize_block_rejected_and_prior_entries_untouched(self):
++        c = Cache(self.root, 10)
++        c.put("m", "x", b"12345")
++        c.put("m", "y", b"67890")
++        self.assertFalse(c.put("m", "z", b"x" * 11))
++        self.assertIsNone(c.get("m", "z"))
++        self.assertEqual(c.get("m", "x"), b"12345")
++        self.assertEqual(c.get("m", "y"), b"67890")
++        self.assertEqual(c.total, 10)
++
++    def test_oversize_replacement_keeps_old_value(self):
++        c = Cache(self.root, 10)
++        c.put("m", "x", b"abc")
++        self.assertFalse(c.put("m", "x", b"x" * 11))
++        self.assertEqual(c.get("m", "x"), b"abc")
++        self.assertEqual(c.total, 3)
++        self.assertEqual(len(self.files()), 1)
++
++    def test_budget_is_global_across_models(self):
++        c = Cache(self.root, 8)
++        c.put("a", "k", b"1111")
++        c.put("b", "k", b"2222")
++        # Total would be 12 > 8, so the globally oldest block (a/k) goes.
++        self.assertTrue(c.put("c", "k", b"3333"))
++        self.assertIsNone(c.get("a", "k"))
++        self.assertEqual(c.get("b", "k"), b"2222")
++        self.assertEqual(c.get("c", "k"), b"3333")
++        self.assertLessEqual(c.total, 8)
++
++    def test_eviction_crosses_models_until_fit(self):
++        c = Cache(self.root, 10)
++        c.put("a", "1", b"aaaa")  # 4
++        c.put("b", "1", b"bbb")   # 3
++        c.put("c", "1", b"cc")    # 2 -> total 9
++        c.put("d", "1", b"dddddd")  # 6 -> must evict a/1 and b/1 (oldest first)
++        self.assertIsNone(c.get("a", "1"))
++        self.assertIsNone(c.get("b", "1"))
++        self.assertEqual(c.get("c", "1"), b"cc")
++        self.assertEqual(c.get("d", "1"), b"dddddd")
++        self.assertEqual(c.total, 8)
++
++    def test_get_refreshes_recency(self):
++        c = Cache(self.root, 8)
++        c.put("a", "k", b"1111")
++        c.put("b", "k", b"2222")
++        self.assertEqual(c.get("a", "k"), b"1111")  # a is now most recent
++        c.put("c", "k", b"3333")  # evicts b, not a
++        self.assertEqual(c.get("a", "k"), b"1111")
++        self.assertIsNone(c.get("b", "k"))
++
++    def test_replacing_key_counts_only_new_bytes(self):
++        c = Cache(self.root, 10)
++        c.put("m", "other", b"xx")      # 2
++        c.put("m", "k", b"y" * 8)       # 8 -> total 10, fits exactly
++        self.assertTrue(c.put("m", "k", b"z" * 8))  # replace: total still 10
++        self.assertEqual(c.get("m", "other"), b"xx")
++        self.assertEqual(c.get("m", "k"), b"z" * 8)
++        self.assertEqual(c.total, 10)
++
++    def test_replacing_key_with_smaller_value_frees_space(self):
++        c = Cache(self.root, 10)
++        c.put("m", "k", b"y" * 9)
++        c.put("m", "k", b"s")
++        self.assertEqual(c.total, 1)
++        self.assertTrue(c.put("m", "other", b"q" * 9))
++        self.assertEqual(c.get("m", "k"), b"s")
++
++    def test_replacing_key_refreshes_recency(self):
++        c = Cache(self.root, 8)
++        c.put("a", "k", b"1111")
++        c.put("b", "k", b"2222")
++        c.put("a", "k", b"5555")  # a is now most recent
++        c.put("c", "k", b"3333")  # evicts b
++        self.assertEqual(c.get("a", "k"), b"5555")
++        self.assertIsNone(c.get("b", "k"))
++
++    def test_evicted_files_are_removed_from_disk(self):
++        c = Cache(self.root, 8)
++        c.put("a", "k", b"1111")
++        c.put("b", "k", b"2222")
++        c.put("c", "k", b"3333")
++        self.assertEqual(len(self.files()), 2)
++        self.assertEqual(sum(os.path.getsize(os.path.join(self.root, f))
++                             for f in self.files()), c.total)
++
++    def test_no_temp_files_remain_after_writes(self):
++        c = Cache(self.root, 8)
++        for i in range(20):
++            c.put("m", str(i), b"x" * (i % 5))
++        leftovers = [f for f in self.files() if f.startswith("tmp-")]
++        self.assertEqual(leftovers, [])
++        self.assertEqual(len(self.files()), len(c.entries))
++
++    def test_failed_write_leaves_no_temp_file_and_keeps_old_value(self):
++        c = Cache(self.root, 100)
++        c.put("m", "k", b"old")
++        original = os.replace
++
++        def boom(*args, **kwargs):
++            raise OSError("disk exploded")
++
++        os.replace = boom
++        try:
++            with self.assertRaises(OSError):
++                c.put("m", "k", b"new")
++        finally:
++            os.replace = original
++        self.assertEqual(c.get("m", "k"), b"old")
++        self.assertEqual(c.total, 3)
++        self.assertEqual([f for f in self.files() if f.startswith("tmp-")], [])
++
++    def test_zero_length_block(self):
++        c = Cache(self.root, 4)
++        self.assertTrue(c.put("m", "e", b""))
++        self.assertEqual(c.get("m", "e"), b"")
++
++    def test_exact_limit_fits(self):
++        c = Cache(self.root, 4)
++        self.assertTrue(c.put("m", "k", b"1234"))
++        self.assertEqual(c.get("m", "k"), b"1234")
++
++    def test_new_instance_purges_stale_blocks(self):
++        c = Cache(self.root, 100)
++        c.put("m", "k", b"stale")
++        d = Cache(self.root, 100)
++        self.assertEqual(self.files(), [])
++        self.assertIsNone(d.get("m", "k"))
++        self.assertEqual(d.total, 0)
++
++    def test_external_deletion_is_tolerated(self):
++        c = Cache(self.root, 100)
++        c.put("m", "k", b"abc")
++        for f in self.files():
++            os.unlink(os.path.join(self.root, f))
++        self.assertIsNone(c.get("m", "k"))
++        self.assertEqual(c.total, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()

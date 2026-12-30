@@ -1,0 +1,144 @@
+diff --git a/solution.py b/solution.py
+index 6019100..96123b8 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,31 @@
++import os
+ import subprocess
+-def run_child(interpreter,script,environment):
+-    return subprocess.run([interpreter,script],env=environment,check=True,capture_output=True,text=True,timeout=10).stdout
++
++# Environment variables that point a Python interpreter at a different
++# installation. They are removed so the child uses its own stdlib and path.
++_INTERPRETER_OVERRIDES = ("PYTHONHOME", "PYTHONPATH")
++_TIMEOUT_SECONDS = 10
++
++
++def _child_environment(environment):
++    """Return a new environment mapping without the interpreter overrides.
++
++    The supplied mapping is never modified. Unrelated entries are preserved.
++    """
++    source = os.environ if environment is None else environment
++    if os.name == "nt":
++        # Windows environment names are case-insensitive.
++        blocked = {name.upper() for name in _INTERPRETER_OVERRIDES}
++        return {k: v for k, v in source.items() if k.upper() not in blocked}
++    return {k: v for k, v in source.items() if k not in _INTERPRETER_OVERRIDES}
++
++
++def run_child(interpreter, script, environment):
++    return subprocess.run(
++        [interpreter, script],
++        env=_child_environment(environment),
++        check=True,
++        capture_output=True,
++        text=True,
++        timeout=_TIMEOUT_SECONDS,
++    ).stdout
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7aa50d5
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,100 @@
++import os
++import subprocess
++import sys
++import tempfile
++import textwrap
++import unittest
++from unittest import mock
++
++import solution
++from solution import run_child
++
++PRINT_ENV_SCRIPT = textwrap.dedent(
++    """
++    import os
++    print("PYTHONHOME=" + repr(os.environ.get("PYTHONHOME")))
++    print("PYTHONPATH=" + repr(os.environ.get("PYTHONPATH")))
++    print("FOO=" + repr(os.environ.get("FOO")))
++    """
++)
++
++
++class RunChildTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self._tmp.cleanup)
++        self.dir = self._tmp.name
++
++    def write_script(self, name, body):
++        path = os.path.join(self.dir, name)
++        with open(path, "w", encoding="utf-8") as fh:
++            fh.write(body)
++        return path
++
++    def base_env(self, **extra):
++        env = {"PATH": os.environ.get("PATH", ""), "FOO": "bar"}
++        env.update(extra)
++        return env
++
++    def test_returns_stdout_text(self):
++        script = self.write_script("hello.py", "print('hello world')\n")
++        out = run_child(sys.executable, script, self.base_env())
++        self.assertEqual(out, "hello world\n")
++
++    def test_removes_pythonhome_and_pythonpath_from_child(self):
++        script = self.write_script("env.py", PRINT_ENV_SCRIPT)
++        env = self.base_env(PYTHONHOME="/nonexistent/home", PYTHONPATH="/nonexistent/path")
++        out = run_child(sys.executable, script, env)
++        self.assertIn("PYTHONHOME=None", out)
++        self.assertIn("PYTHONPATH=None", out)
++
++    def test_child_starts_with_bogus_pythonhome_inherited(self):
++        # With a bogus PYTHONHOME inherited, the interpreter cannot locate its
++        # standard library. The child must still run because the override is removed.
++        script = self.write_script("stdlib.py", "import json, os\nprint(json.dumps({'ok': True}))\n")
++        env = self.base_env(PYTHONHOME="/nonexistent/home", PYTHONPATH="/nonexistent/path")
++        out = run_child(sys.executable, script, env)
++        self.assertEqual(out.strip(), '{"ok": true}')
++
++    def test_preserves_unrelated_environment_entries(self):
++        script = self.write_script("env.py", PRINT_ENV_SCRIPT)
++        env = self.base_env(PYTHONHOME="/x", PYTHONPATH="/y")
++        out = run_child(sys.executable, script, env)
++        self.assertIn("FOO='bar'", out)
++
++    def test_does_not_mutate_supplied_mapping(self):
++        script = self.write_script("hello.py", "print('hi')\n")
++        env = self.base_env(PYTHONHOME="/x", PYTHONPATH="/y")
++        before = dict(env)
++        run_child(sys.executable, script, env)
++        self.assertEqual(env, before)
++
++    def test_script_path_with_spaces(self):
++        subdir = os.path.join(self.dir, "dir with spaces")
++        os.mkdir(subdir)
++        path = os.path.join(subdir, "my script.py")
++        with open(path, "w", encoding="utf-8") as fh:
++            fh.write("print('spaced')\n")
++        out = run_child(sys.executable, path, self.base_env())
++        self.assertEqual(out, "spaced\n")
++
++    def test_nonzero_exit_raises(self):
++        script = self.write_script("fail.py", "import sys\nsys.exit(3)\n")
++        with self.assertRaises(subprocess.CalledProcessError):
++            run_child(sys.executable, script, self.base_env())
++
++    def test_timeout_is_ten_seconds(self):
++        script = self.write_script("hello.py", "print('x')\n")
++        with mock.patch.object(solution.subprocess, "run", wraps=subprocess.run) as run:
++            run_child(sys.executable, script, self.base_env())
++        self.assertEqual(run.call_args.kwargs["timeout"], 10)
++
++    def test_timeout_expiry_raises(self):
++        script = self.write_script("hang.py", "import time\ntime.sleep(60)\n")
++        with mock.patch.object(solution, "_TIMEOUT_SECONDS", 0.5):
++            with self.assertRaises(subprocess.TimeoutExpired):
++                run_child(sys.executable, script, self.base_env())
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,128 @@
+diff --git a/solution.py b/solution.py
+index a781184..cca1ce2 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,36 @@
++def _count_at(timeline, t):
++    """Cumulative token count reached by time ``t`` (inclusive).
++
++    ``timeline`` is a sorted sequence of cumulative ``(time, count)`` pairs.
++    Returns 0 if no entry has occurred by ``t``.
++    """
++    count = 0
++    for time, cumulative in timeline:
++        if time > t:
++            break
++        count = cumulative
++    return count
++
++
+ def generation_rate(requests):
+-    if not requests:return 0.0
+-    start=max(r['first'] for r in requests);end=max(r['end'] for r in requests)
+-    return sum(r['timeline'][-1][1] if r['timeline'] else 0 for r in requests)/max(end-start,1e-9)
++    """Generation tokens per second over the batch's steady generation window.
++
++    The window opens at the latest first-token time and closes at the latest
++    completion time. Only tokens emitted strictly after the window start are
++    counted (tokens at the boundary belong to prefill), and only up to the
++    window end. Requests that finished in earlier waves therefore contribute
++    nothing. Returns 0.0 for an empty batch or a zero-duration window.
++    Inputs are not modified.
++    """
++    if not requests:
++        return 0.0
++    start = max(r['first'] for r in requests)
++    end = max(r['end'] for r in requests)
++    duration = end - start
++    if duration <= 0:
++        return 0.0
++    tokens = 0
++    for r in requests:
++        timeline = r['timeline']
++        tokens += _count_at(timeline, end) - _count_at(timeline, start)
++    return tokens / duration
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..04b79c1
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,78 @@
++import copy
++import unittest
++
++from solution import generation_rate
++
++
++def req(first, end, timeline):
++    return {'first': first, 'end': end, 'timeline': timeline}
++
++
++class GenerationRateTests(unittest.TestCase):
++    def test_empty_batch_returns_zero(self):
++        self.assertEqual(generation_rate([]), 0.0)
++
++    def test_single_request(self):
++        # 10 tokens emitted over 0..5 after first token at t=1, end at t=5.
++        r = req(1.0, 5.0, [(1.0, 0), (2.0, 4), (5.0, 10)])
++        # Window (1, 5]: tokens after t=1 => 10 - 0 = 10 over 4s.
++        self.assertAlmostEqual(generation_rate([r]), 10 / 4)
++
++    def test_boundary_tokens_at_window_start_belong_to_prefill(self):
++        # Two requests; window starts at latest first token (t=2).
++        a = req(1.0, 4.0, [(1.0, 1), (2.0, 3), (4.0, 5)])
++        b = req(2.0, 4.0, [(2.0, 2), (4.0, 4)])
++        # Tokens in (2, 4]: a: 5 - 3 = 2 ; b: 4 - 2 = 2 => 4 tokens over 2s.
++        self.assertAlmostEqual(generation_rate([a, b]), 4 / 2)
++
++    def test_earlier_wave_contributes_zero(self):
++        # Wave 1 finished entirely before the second wave's first token.
++        early = req(0.0, 2.0, [(0.0, 0), (1.0, 5), (2.0, 10)])
++        late = req(3.0, 6.0, [(3.0, 0), (6.0, 6)])
++        # Window (3, 6]: early contributes 0; late contributes 6 over 3s.
++        self.assertAlmostEqual(generation_rate([early, late]), 6 / 3)
++
++    def test_wave_admission_does_not_inflate_rate(self):
++        # Old formula counted early-wave tokens; the fix must not.
++        early = req(0.0, 1.0, [(0.0, 0), (1.0, 100)])
++        late = req(5.0, 7.0, [(5.0, 0), (7.0, 20)])
++        self.assertAlmostEqual(generation_rate([early, late]), 20 / 2)
++
++    def test_partial_tokens_of_in_flight_request_before_start_excluded(self):
++        a = req(0.0, 10.0, [(0.0, 0), (4.0, 8), (6.0, 12), (10.0, 20)])
++        b = req(6.0, 8.0, [(6.0, 0), (8.0, 4)])
++        # Window (6, 10]: a contributes 20 - 12 = 8; b contributes 4 - 0 = 4.
++        # Total 12 tokens over 4s.
++        self.assertAlmostEqual(generation_rate([a, b]), 12 / 4)
++
++    def test_zero_duration_window_returns_zero(self):
++        r = req(3.0, 3.0, [(3.0, 5)])
++        self.assertEqual(generation_rate([r]), 0.0)
++
++    def test_first_equal_end_across_batch_returns_zero(self):
++        a = req(1.0, 2.0, [(1.0, 0), (2.0, 4)])
++        b = req(2.0, 2.0, [(2.0, 0)])
++        self.assertEqual(generation_rate([a, b]), 0.0)
++
++    def test_request_without_timeline_contributes_zero(self):
++        a = req(0.0, 4.0, [(0.0, 0), (4.0, 8)])
++        b = req(1.0, 4.0, [])
++        # Window (1, 4]: a contributes 8 - 0 = 8 (its count at t=1 is 0);
++        # b has no timeline and contributes 0. Total 8 tokens over 3s.
++        self.assertAlmostEqual(generation_rate([a, b]), 8 / 3)
++
++    def test_does_not_mutate_inputs(self):
++        a = req(0.0, 4.0, [(0.0, 0), (2.0, 3), (4.0, 8)])
++        b = req(1.0, 4.0, [(1.0, 0), (4.0, 6)])
++        batch = [a, b]
++        snapshot = copy.deepcopy(batch)
++        generation_rate(batch)
++        self.assertEqual(batch, snapshot)
++
++    def test_returns_float(self):
++        r = req(0.0, 2.0, [(0.0, 0), (2.0, 3)])
++        self.assertIsInstance(generation_rate([r]), float)
++
++
++if __name__ == '__main__':
++    unittest.main()

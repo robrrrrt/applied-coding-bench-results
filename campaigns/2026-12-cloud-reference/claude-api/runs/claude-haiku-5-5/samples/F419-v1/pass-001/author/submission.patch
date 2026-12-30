@@ -1,0 +1,160 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 178b21a..767cd29 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,12 +2,25 @@ cmake_minimum_required(VERSION 3.22)
+ project(GeneratedHeader C)
+ find_package(Python3 REQUIRED COMPONENTS Interpreter)
+ set(GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
++# Every file that generate.py writes must be listed here. Ninja/Make only
++# re-run a custom command when a declared OUTPUT is missing or stale, so an
++# undeclared output (e.g. value.h) is never regenerated once deleted.
++set(GEN_OUTPUTS
++  "${GEN_DIR}/stamp"
++  "${GEN_DIR}/value.h"
++  "${GEN_DIR}/count")
+ add_custom_command(
+-  OUTPUT "${GEN_DIR}/stamp"
++  OUTPUT ${GEN_OUTPUTS}
+   COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/generate.py" "${GEN_DIR}"
+   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/generate.py"
+   VERBATIM)
+-add_custom_target(generate_header DEPENDS "${GEN_DIR}/stamp")
++add_custom_target(generate_header DEPENDS ${GEN_OUTPUTS})
+ add_executable(demo main.c)
+ add_dependencies(demo generate_header)
++# Recompile main.c whenever the generated header changes.
++set_source_files_properties(main.c PROPERTIES OBJECT_DEPENDS "${GEN_DIR}/value.h")
+ target_include_directories(demo PRIVATE "${GEN_DIR}")
++enable_testing()
++add_test(NAME incremental_rebuild
++  COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_incremental_rebuild.py"
++          "${CMAKE_CURRENT_SOURCE_DIR}")
+diff --git a/tests/test_incremental_rebuild.py b/tests/test_incremental_rebuild.py
+new file mode 100644
+index 0000000..0d766c3
+--- /dev/null
++++ b/tests/test_incremental_rebuild.py
+@@ -0,0 +1,122 @@
++"""Regression tests for the generated-header incremental build graph.
++
++Each test configures a fresh Ninja build in a temporary directory, then checks
++that deleting any generator output triggers exactly one regeneration and that
++an unchanged rebuild neither regenerates nor relinks anything.
++
++The generator run count is read from generated/count, which generate.py
++increments on every invocation.
++
++Usage: test_incremental_rebuild.py <source_dir>
++"""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++SOURCE_DIR = None
++GENERATED = os.path.join("generated")
++
++
++def run(cmd, cwd=None):
++    return subprocess.run(cmd, cwd=cwd, check=False, capture_output=True, text=True)
++
++
++class IncrementalRebuildTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.cmake = shutil.which("cmake")
++        cls.ninja = shutil.which("ninja")
++        if not cls.cmake or not cls.ninja:
++            raise unittest.SkipTest("cmake and ninja are required")
++
++    def setUp(self):
++        self.tmp = tempfile.mkdtemp(prefix="gen-test-")
++        # Work on a copy so tests never modify the real source tree.
++        self.src = os.path.join(self.tmp, "src")
++        os.mkdir(self.src)
++        for name in ("CMakeLists.txt", "generate.py", "main.c"):
++            shutil.copy(os.path.join(SOURCE_DIR, name), self.src)
++        self.build = os.path.join(self.tmp, "build")
++        r = run([self.cmake, "-S", self.src, "-B", self.build, "-G", "Ninja"])
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++
++    def tearDown(self):
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def path(self, *parts):
++        return os.path.join(self.build, *parts)
++
++    def build_once(self):
++        r = run([self.cmake, "--build", self.build])
++        self.assertEqual(r.returncode, 0, "build failed:\n" + r.stdout + r.stderr)
++        return r.stdout + r.stderr
++
++    def generator_runs(self):
++        with open(self.path(GENERATED, "count")) as f:
++            return int(f.read().strip())
++
++    def run_demo(self):
++        exe = self.path("demo.exe" if sys.platform == "win32" else "demo")
++        r = run([exe])
++        self.assertEqual(r.returncode, 0)
++        return r.stdout.strip()
++
++    def assert_noop_rebuild(self):
++        before = self.generator_runs()
++        out = self.build_once()
++        self.assertEqual(self.generator_runs(), before, "generator re-ran on unchanged build")
++        self.assertIn("no work to do", out)
++
++    def test_clean_build_runs_program(self):
++        self.build_once()
++        self.assertEqual(self.run_demo(), "42")
++        self.assertEqual(self.generator_runs(), 1)
++
++    def test_unchanged_rebuild_is_noop(self):
++        self.build_once()
++        self.assert_noop_rebuild()
++        self.assert_noop_rebuild()
++
++    def test_deleted_header_is_regenerated(self):
++        self.build_once()
++        os.remove(self.path(GENERATED, "value.h"))
++        self.build_once()
++        self.assertTrue(os.path.exists(self.path(GENERATED, "value.h")))
++        self.assertEqual(self.generator_runs(), 2)
++        self.assertEqual(self.run_demo(), "42")
++        self.assert_noop_rebuild()
++
++    def test_deleted_stamp_is_regenerated(self):
++        self.build_once()
++        os.remove(self.path(GENERATED, "stamp"))
++        self.build_once()
++        self.assertEqual(self.generator_runs(), 2)
++        self.assertEqual(self.run_demo(), "42")
++        self.assert_noop_rebuild()
++
++    def test_deleted_counter_is_regenerated(self):
++        self.build_once()
++        os.remove(self.path(GENERATED, "count"))
++        self.build_once()
++        self.assertEqual(self.generator_runs(), 1)
++        self.assertEqual(self.run_demo(), "42")
++        self.assert_noop_rebuild()
++
++    def test_generator_script_change_regenerates(self):
++        self.build_once()
++        gen = os.path.join(self.src, "generate.py")
++        with open(gen, "a") as f:
++            f.write("\n# edited\n")
++        self.build_once()
++        self.assertEqual(self.generator_runs(), 2)
++        self.assert_noop_rebuild()
++
++
++if __name__ == "__main__":
++    if len(sys.argv) < 2:
++        sys.exit("usage: test_incremental_rebuild.py <source_dir>")
++    SOURCE_DIR = os.path.abspath(sys.argv[1])
++    unittest.main(argv=[sys.argv[0]], verbosity=2)

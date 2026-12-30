@@ -1,0 +1,265 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..34cb7b6 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,65 @@
+-import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import os
++import sqlite3
++import tempfile
++from pathlib import Path
++
++
++def _open_source_readonly(source_path):
++    """Open the source read-only so this helper never checkpoints or deletes its WAL.
++
++    A read-only connection does not run the checkpoint-and-delete-WAL step on close,
++    and it cannot write to the caller's database.
++    """
++    uri = Path(source_path).resolve().as_uri() + "?mode=ro"
++    return sqlite3.connect(uri, uri=True)
++
++
++def backup_database(source_path, destination_path):
++    """Create a consistent standalone SQLite snapshot of ``source_path`` at ``destination_path``.
++
++    Uses SQLite's online backup API, so committed data still in the WAL is included
++    and uncommitted transactions of other connections are excluded. An existing
++    destination is replaced. The destination is a single self-contained file in
++    rollback-journal mode, with no -wal or -shm sidecars left behind.
++    """
++    source_path = os.fspath(source_path)
++    destination_path = os.fspath(destination_path)
++
++    if os.path.abspath(source_path) == os.path.abspath(destination_path):
++        raise ValueError("source and destination must be different files")
++
++    dest_dir = os.path.dirname(os.path.abspath(destination_path))
++    fd, tmp_path = tempfile.mkstemp(
++        dir=dest_dir, prefix=".backup-", suffix=".tmp"
++    )
++    os.close(fd)
++
++    try:
++        src = _open_source_readonly(source_path)
++        try:
++            dst = sqlite3.connect(tmp_path)
++            try:
++                # Single step (pages=-1) copies a consistent snapshot in one read transaction.
++                src.backup(dst, pages=-1)
++                # A WAL-mode source copies its WAL flag into the header; convert the
++                # snapshot to a standalone file so no sidecar files are needed.
++                dst.execute("PRAGMA journal_mode=DELETE").fetchall()
++            finally:
++                dst.close()
++        finally:
++            src.close()
++
++        # Drop stale destination sidecars so an old WAL cannot be replayed onto the new file.
++        for suffix in ("-wal", "-shm", "-journal"):
++            try:
++                os.remove(destination_path + suffix)
++            except FileNotFoundError:
++                pass
++
++        os.replace(tmp_path, destination_path)
++    except BaseException:
++        try:
++            os.remove(tmp_path)
++        except FileNotFoundError:
++            pass
++        raise
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..dbb8103
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,186 @@
++import os
++import sqlite3
++import tempfile
++import unittest
++
++from solution import backup_database
++
++
++def _rows(path):
++    con = sqlite3.connect(path)
++    try:
++        return con.execute("SELECT id, val FROM t ORDER BY id").fetchall()
++    finally:
++        con.close()
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        self._tmp = tempfile.TemporaryDirectory()
++        self.dir = self._tmp.name
++        self.src = os.path.join(self.dir, "source.db")
++        self.dst = os.path.join(self.dir, "backup.db")
++        self.conns = []
++
++    def tearDown(self):
++        for c in self.conns:
++            try:
++                c.close()
++            except sqlite3.ProgrammingError:
++                pass
++        self._tmp.cleanup()
++
++    def _open_wal_source(self):
++        con = sqlite3.connect(self.src)
++        self.conns.append(con)
++        con.execute("PRAGMA journal_mode=WAL")
++        # Disable auto-checkpoint so committed data stays in the WAL.
++        con.execute("PRAGMA wal_autocheckpoint=0")
++        con.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
++        con.commit()
++        return con
++
++    def test_includes_committed_data_still_in_wal(self):
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('a'), ('b')")
++        con.commit()
++        self.assertTrue(os.path.exists(self.src + "-wal"))
++        self.assertGreater(os.path.getsize(self.src + "-wal"), 0)
++
++        backup_database(self.src, self.dst)
++
++        self.assertEqual(_rows(self.dst), [(1, "a"), (2, "b")])
++
++    def test_excludes_uncommitted_changes(self):
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('committed')")
++        con.commit()
++        con.execute("INSERT INTO t (val) VALUES ('uncommitted')")  # open transaction
++
++        backup_database(self.src, self.dst)
++
++        self.assertEqual(_rows(self.dst), [(1, "committed")])
++        con.rollback()
++
++    def test_caller_connection_remains_usable_and_wal_intact(self):
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('x')")
++        con.commit()
++        wal = self.src + "-wal"
++        wal_size = os.path.getsize(wal)
++
++        backup_database(self.src, self.dst)
++
++        self.assertTrue(os.path.exists(wal))
++        self.assertEqual(os.path.getsize(wal), wal_size)
++        con.execute("INSERT INTO t (val) VALUES ('y')")
++        con.commit()
++        self.assertEqual(
++            con.execute("SELECT val FROM t ORDER BY id").fetchall(),
++            [("x",), ("y",)],
++        )
++
++    def test_replaces_existing_destination(self):
++        with open(self.dst, "wb") as f:
++            f.write(b"not a database at all" * 100)
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('new')")
++        con.commit()
++
++        backup_database(self.src, self.dst)
++
++        self.assertEqual(_rows(self.dst), [(1, "new")])
++
++    def test_replaces_existing_destination_database(self):
++        old = sqlite3.connect(self.dst)
++        old.execute("CREATE TABLE other (z)")
++        old.execute("INSERT INTO other VALUES (42)")
++        old.commit()
++        old.close()
++
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('fresh')")
++        con.commit()
++
++        backup_database(self.src, self.dst)
++
++        check = sqlite3.connect(self.dst)
++        try:
++            tables = [r[0] for r in check.execute(
++                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
++        finally:
++            check.close()
++        self.assertEqual(tables, ["t"])
++        self.assertEqual(_rows(self.dst), [(1, "fresh")])
++
++    def test_stale_destination_wal_is_not_replayed(self):
++        # Build a destination that has a leftover WAL with different content.
++        old = sqlite3.connect(self.dst)
++        old.execute("PRAGMA journal_mode=WAL")
++        old.execute("PRAGMA wal_autocheckpoint=0")
++        old.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)")
++        old.execute("INSERT INTO t (val) VALUES ('stale')")
++        old.commit()
++        old_wal = self.dst + "-wal"
++        self.assertTrue(os.path.exists(old_wal))
++        # Keep the old connection open so its WAL is not checkpointed/removed.
++        self.conns.append(old)
++
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('real')")
++        con.commit()
++
++        backup_database(self.src, self.dst)
++        old.close()
++        self.conns.remove(old)
++
++        self.assertEqual(_rows(self.dst), [(1, "real")])
++
++    def test_destination_is_standalone_without_sidecars(self):
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('s')")
++        con.commit()
++
++        backup_database(self.src, self.dst)
++
++        self.assertFalse(os.path.exists(self.dst + "-wal"))
++        self.assertFalse(os.path.exists(self.dst + "-shm"))
++        check = sqlite3.connect(self.dst)
++        try:
++            self.assertEqual(
++                check.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
++            self.assertEqual(check.execute("PRAGMA integrity_check").fetchone()[0], "ok")
++        finally:
++            check.close()
++        self.assertEqual(_rows(self.dst), [(1, "s")])
++
++    def test_no_temp_files_left_in_destination_dir(self):
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('z')")
++        con.commit()
++
++        backup_database(self.src, self.dst)
++
++        leftovers = [n for n in os.listdir(self.dir) if n.startswith(".backup-")]
++        self.assertEqual(leftovers, [])
++
++    def test_same_source_and_destination_rejected(self):
++        con = self._open_wal_source()
++        con.commit()
++        with self.assertRaises(ValueError):
++            backup_database(self.src, self.src)
++        self.assertEqual(_rows(self.src), [])
++
++    def test_accepts_path_like_objects(self):
++        from pathlib import Path
++        con = self._open_wal_source()
++        con.execute("INSERT INTO t (val) VALUES ('p')")
++        con.commit()
++
++        backup_database(Path(self.src), Path(self.dst))
++
++        self.assertEqual(_rows(self.dst), [(1, "p")])
++
++
++if __name__ == "__main__":
++    unittest.main()
