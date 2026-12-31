@@ -1,0 +1,93 @@
+diff --git a/solution.py b/solution.py
+index 12366df..5a8f83c 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,18 @@
++import asyncio
++
++
+ class Resource:
+-    def __init__(self,release):self.release=release;self.closed=False
++    def __init__(self, release):
++        self.release = release
++        self.closed = False
++        self._close_task = None
++
+     async def close(self):
+-        if self.closed:return
++        # Keep the task even on failure so later callers see the same outcome.
++        if self._close_task is None:
++            self._close_task = asyncio.create_task(self._release())
++        await asyncio.shield(self._close_task)
++
++    async def _release(self):
+         await self.release()
+-        self.closed=True
++        self.closed = True
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..2298ab0
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,61 @@
++import asyncio
++import unittest
++
++from solution import Resource
++
++
++class ResourceTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        self.started = asyncio.Event()
++        self.finish = asyncio.Event()
++        self.calls = 0
++        self.failure = None
++        self.resource = Resource(self.release)
++
++    async def release(self):
++        self.calls += 1
++        self.started.set()
++        await self.finish.wait()
++        if self.failure is not None:
++            raise self.failure
++
++    async def start_two_waiters(self):
++        first = asyncio.create_task(self.resource.close())
++        await asyncio.wait_for(self.started.wait(), timeout=2)
++        second = asyncio.create_task(self.resource.close())
++        await asyncio.sleep(0)  # Let the second caller enter close().
++        self.assertFalse(first.done())
++        self.assertFalse(second.done())
++        self.assertFalse(self.resource.closed)
++        return first, second
++
++    async def test_concurrent_and_later_close_release_once(self):
++        first, second = await self.start_two_waiters()
++        self.finish.set()
++        await asyncio.gather(first, second)
++        self.assertTrue(self.resource.closed)
++        await self.resource.close()
++        self.assertEqual(self.calls, 1)
++
++    async def test_cancelling_first_waiter_preserves_release(self):
++        first, second = await self.start_two_waiters()
++        first.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await first
++        self.assertFalse(second.done())
++        self.finish.set()
++        await second
++        self.assertTrue(self.resource.closed)
++        self.assertEqual(self.calls, 1)
++
++    async def test_failure_reaches_current_and_later_callers(self):
++        self.failure = RuntimeError("release failed")
++        first, second = await self.start_two_waiters()
++        self.finish.set()
++        errors = await asyncio.gather(first, second, return_exceptions=True)
++        self.assertEqual(errors, [self.failure, self.failure])
++        with self.assertRaises(RuntimeError) as caught:
++            await self.resource.close()
++        self.assertIs(caught.exception, self.failure)
++        self.assertFalse(self.resource.closed)
++        self.assertEqual(self.calls, 1)

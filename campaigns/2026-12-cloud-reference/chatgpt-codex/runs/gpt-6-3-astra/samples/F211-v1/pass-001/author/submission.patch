@@ -1,0 +1,145 @@
+diff --git a/solution.py b/solution.py
+index 2353e08..5d6c050 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,13 +1,40 @@
+-import asyncio,os,uuid
++import asyncio
++import os
++import uuid
+ from pathlib import Path
++
++
+ class DiskStore:
+-    def __init__(self,root):self.root=Path(root);self.root.mkdir(exist_ok=True)
+-    def submit(self,key,data,gate):
++    def __init__(self, root):
++        self.root = Path(root)
++        self.root.mkdir(exist_ok=True)
++        self._latest = {}
++
++    def submit(self, key, data, gate):
++        token = object()
++        self._latest[key] = token
++
+         async def write():
+             await gate.wait()
+-            tmp=self.root/(key+'.'+uuid.uuid4().hex+'.tmp')
+-            tmp.write_bytes(data);os.replace(tmp,self.root/key)
+-        return asyncio.create_task(write())
+-    def read(self,key):
+-        p=self.root/key
+-        return p.read_bytes() if p.exists() else None
++            # Keep the check and atomic publication in one event loop turn.
++            if self._latest.get(key) is not token:
++                return
++
++            tmp = self.root / f"{key}.{uuid.uuid4().hex}.tmp"
++            try:
++                tmp.write_bytes(data)
++                os.replace(tmp, self.root / key)
++            finally:
++                tmp.unlink(missing_ok=True)
++
++        def forget_if_latest(task):
++            if self._latest.get(key) is token:
++                del self._latest[key]
++
++        task = asyncio.create_task(write())
++        task.add_done_callback(forget_if_latest)
++        return task
++
++    def read(self, key):
++        path = self.root / key
++        return path.read_bytes() if path.exists() else None
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..f27081f
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,85 @@
++import asyncio
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from solution import DiskStore
++
++
++class DiskStoreTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.root = Path(directory.name)
++        self.store = DiskStore(self.root)
++        self.ready = asyncio.Event()
++        self.ready.set()
++
++    async def test_older_writes_finish_after_latest(self):
++        gate = asyncio.Event()
++        first = self.store.submit("a", b"first", gate)
++        second = self.store.submit("a", b"second", gate)
++        self.assertIsInstance(first, asyncio.Task)
++        await self.store.submit("a", b"latest", self.ready)
++        self.assertEqual(self.store.read("a"), b"latest")
++        self.assertFalse(first.done())
++        self.assertFalse(second.done())
++
++        gate.set()
++        await asyncio.gather(first, second)
++        self.assertEqual(DiskStore(self.root).read("a"), b"latest")
++        self.assertEqual(list(self.root.iterdir()), [self.root / "a"])
++
++    async def test_pending_submission_supersedes_older_write_immediately(self):
++        await self.store.submit("a", b"published", self.ready)
++        older_gate = asyncio.Event()
++        latest_gate = asyncio.Event()
++        older = self.store.submit("a", b"obsolete", older_gate)
++        latest = self.store.submit("a", b"latest", latest_gate)
++
++        older_gate.set()
++        await older
++        self.assertEqual(self.store.read("a"), b"published")
++        latest_gate.set()
++        await latest
++        self.assertEqual(self.store.read("a"), b"latest")
++
++    async def test_gated_write_is_independent_of_other_keys(self):
++        gate = asyncio.Event()
++        pending = self.store.submit("a", b"one", gate)
++        await self.store.submit("b", b"two", self.ready)
++        self.assertFalse(pending.done())
++        self.assertIsNone(self.store.read("a"))
++        self.assertEqual(list(self.root.iterdir()), [self.root / "b"])
++
++        gate.set()
++        await pending
++        self.assertEqual(self.store.read("a"), b"one")
++        self.assertEqual(self.store.read("b"), b"two")
++
++    async def test_cancelling_latest_does_not_revive_older_write(self):
++        gate = asyncio.Event()
++        older = self.store.submit("a", b"obsolete", gate)
++        latest = self.store.submit("a", b"latest", gate)
++        latest.cancel()
++        with self.assertRaises(asyncio.CancelledError):
++            await latest
++
++        gate.set()
++        await older
++        self.assertIsNone(self.store.read("a"))
++        self.assertEqual(list(self.root.iterdir()), [])
++
++    async def test_failed_publication_preserves_previous_file_and_cleans_up(self):
++        await self.store.submit("a", b"published", self.ready)
++        gate = asyncio.Event()
++        older = self.store.submit("a", b"obsolete", gate)
++        with patch("solution.os.replace", side_effect=OSError("replace failed")):
++            with self.assertRaisesRegex(OSError, "replace failed"):
++                await self.store.submit("a", b"latest", self.ready)
++
++        gate.set()
++        await older
++        self.assertEqual(list(self.root.iterdir()), [self.root / "a"])
++        self.assertEqual(self.store.read("a"), b"published")

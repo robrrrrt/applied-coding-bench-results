@@ -1,0 +1,172 @@
+diff --git a/solution.py b/solution.py
+index 3a8be98..509fdfb 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,3 +1,54 @@
++import os
+ import shutil
+-def backup_database(source_path,destination_path):
+-    shutil.copyfile(source_path,destination_path)
++import sqlite3
++import tempfile
++from contextlib import closing
++from pathlib import Path
++
++
++def _write_snapshot(source, destination):
++    # SQLite cannot change the page size of a WAL database during backup.
++    source_size = source.execute("PRAGMA page_size").fetchone()[0]
++    destination_size = destination.execute("PRAGMA page_size").fetchone()[0]
++    if source_size != destination_size:
++        destination.execute("PRAGMA journal_mode=DELETE").fetchone()
++
++    source.backup(destination)
++
++    # The backup can inherit WAL mode from the source. An idle connection
++    # can prevent changing modes, but still allow a complete checkpoint.
++    try:
++        destination.execute("PRAGMA journal_mode=DELETE").fetchone()
++    except sqlite3.OperationalError as error:
++        if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
++            raise
++        busy, _, _ = destination.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
++        if busy:
++            raise
++
++
++def backup_database(source_path, destination_path):
++    """Back up committed SQLite data without disturbing an open writer."""
++    source_path = Path(os.fsdecode(source_path)).absolute()
++    destination_path = Path(os.fsdecode(destination_path)).absolute()
++    source_stat = source_path.stat()
++    if destination_path.exists() and os.path.samestat(source_stat, destination_path.stat()):
++        raise shutil.SameFileError("Source and destination are the same file")
++
++    source_uri = source_path.as_uri() + "?mode=ro"
++    with closing(sqlite3.connect(source_uri, uri=True)) as source:
++        with closing(sqlite3.connect(destination_path)) as destination:
++            try:
++                destination.execute("PRAGMA schema_version").fetchone()
++            except sqlite3.DatabaseError as error:
++                if error.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
++                    raise
++            else:
++                return _write_snapshot(source, destination)
++
++        # SQLite cannot back up directly over a non-database placeholder.
++        with tempfile.TemporaryDirectory(dir=destination_path.parent) as directory:
++            staged = Path(directory) / "snapshot.db"
++            with closing(sqlite3.connect(staged)) as destination:
++                _write_snapshot(source, destination)
++            os.replace(staged, destination_path)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..424af19
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,105 @@
++import shutil
++import sqlite3
++import tempfile
++import unittest
++from contextlib import closing
++from pathlib import Path
++
++from solution import backup_database
++
++
++class BackupDatabaseTests(unittest.TestCase):
++    def setUp(self):
++        directory = tempfile.TemporaryDirectory()
++        self.addCleanup(directory.cleanup)
++        self.source = Path(directory.name) / "source #1.db"
++        self.destination = Path(directory.name) / "backup.db"
++
++    def assert_snapshot(self, expected):
++        # An immutable reader sees only the main database file.
++        uri = self.destination.as_uri() + "?immutable=1"
++        with closing(sqlite3.connect(uri, uri=True)) as snapshot:
++            self.assertEqual(snapshot.execute("PRAGMA integrity_check").fetchone(), ("ok",))
++            rows = snapshot.execute("SELECT * FROM items ORDER BY id")
++            self.assertEqual(rows.fetchall(), expected)
++            tables = snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")
++            self.assertEqual(tables.fetchall(), [("items",)])
++
++    def test_snapshot_during_write_transaction(self):
++        with closing(sqlite3.connect(self.source)) as writer:
++            mode = writer.execute("PRAGMA journal_mode=WAL").fetchone()
++            self.assertEqual(mode, ("wal",))
++            writer.execute("PRAGMA wal_autocheckpoint=0")
++            original_size = self.source.stat().st_size
++            writer.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
++            writer.execute("INSERT INTO items VALUES (1, 'committed')")
++            writer.commit()
++            writer.execute("UPDATE items SET name='pending' WHERE id=1")
++            writer.execute("INSERT INTO items VALUES (2, 'new')")
++            wal = Path(str(self.source) + "-wal")
++            self.assertGreater(wal.stat().st_size, 0)
++
++            backup_database(self.source, self.destination)
++
++            self.assertTrue(writer.in_transaction)
++            self.assertGreater(wal.stat().st_size, 0)
++            self.assertEqual(self.source.stat().st_size, original_size)
++            self.assert_snapshot([(1, "committed")])
++            writer.commit()
++            self.assert_snapshot([(1, "committed")])
++
++            backup_database(self.source, self.destination)
++            self.assert_snapshot([(1, "pending"), (2, "new")])
++
++    def test_replaces_existing_wal_database_with_different_page_size(self):
++        with closing(sqlite3.connect(self.destination)) as old:
++            old.execute("PRAGMA page_size=1024")
++            old.execute("PRAGMA journal_mode=WAL")
++            old.execute("CREATE TABLE obsolete (value)")
++            old.execute("INSERT INTO obsolete VALUES ('old')")
++            old.commit()
++
++        with closing(sqlite3.connect(self.source)) as source:
++            source.execute("PRAGMA page_size=4096")
++            source.execute("CREATE TABLE items (id, name)")
++            source.execute("INSERT INTO items VALUES (1, 'replacement')")
++            source.commit()
++
++        backup_database(str(self.source), str(self.destination))
++        self.assert_snapshot([(1, "replacement")])
++
++    def test_existing_wal_destination_with_idle_connection(self):
++        with closing(sqlite3.connect(self.source)) as source:
++            source.execute("CREATE TABLE items (id, name)")
++
++        with closing(sqlite3.connect(self.destination)) as old:
++            old.execute("PRAGMA journal_mode=WAL")
++            old.execute("CREATE TABLE obsolete (value)")
++            backup_database(self.source, self.destination)
++            self.assert_snapshot([])
++            self.assertEqual(old.execute("SELECT * FROM items").fetchall(), [])
++
++    def test_replaces_non_database_placeholder(self):
++        with closing(sqlite3.connect(self.source)) as source:
++            source.execute("CREATE TABLE items (id, name)")
++        self.destination.write_bytes(b"placeholder")
++
++        backup_database(self.source, self.destination)
++        self.assert_snapshot([])
++
++    def test_same_file_is_rejected(self):
++        with closing(sqlite3.connect(self.source)) as source:
++            source.execute("CREATE TABLE items (id, name)")
++        with self.assertRaises(shutil.SameFileError):
++            backup_database(self.source, self.source)
++
++    def test_missing_source_does_not_replace_destination(self):
++        self.destination.write_bytes(b"keep")
++        with self.assertRaises(FileNotFoundError):
++            backup_database(self.source, self.destination)
++        self.assertFalse(self.source.exists())
++        self.assertEqual(self.destination.read_bytes(), b"keep")
++
++
++if __name__ == "__main__":
++    unittest.main()

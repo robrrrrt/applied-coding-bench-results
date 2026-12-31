@@ -1,0 +1,180 @@
+diff --git a/solution.py b/solution.py
+index 25ba718..8637518 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,4 +1,55 @@
++from collections.abc import Mapping
+ from pathlib import Path
+-def validate(build,donor,directory):
+-    if build.get('implementation')!=donor.get('implementation'):raise ValueError('different implementation')
+-    if not list(Path(directory).rglob('_ext*.so')):raise ValueError('missing extensions')
++
++
++def _abi(descriptor):
++    if not isinstance(descriptor, Mapping):
++        raise ValueError("expected an interpreter descriptor")
++
++    implementation = descriptor.get("implementation")
++    if implementation not in ("cpython", "CPython"):
++        raise ValueError("expected CPython")
++
++    cache_tag = descriptor.get("cache_tag")
++    if not isinstance(cache_tag, str) or not cache_tag.strip():
++        raise ValueError("invalid cache_tag")
++
++    version = descriptor.get("version")
++    if (
++        not isinstance(version, (list, tuple))
++        or len(version) != 2
++        or any(type(part) is not int for part in version)
++    ):
++        raise ValueError("version must contain two integers")
++
++    suffix = descriptor.get("extension_suffix")
++    if not isinstance(suffix, str) or not suffix.strip():
++        raise ValueError("invalid extension_suffix")
++    if suffix in (".so", ".abi3.so", ".abi3t.so"):
++        raise ValueError("expected an interpreter-specific extension_suffix")
++
++    return implementation, cache_tag, tuple(version), suffix
++
++
++def validate(build, donor, directory):
++    """Check recorded CPython ABI metadata and staged extension filenames."""
++    if _abi(build) != _abi(donor):
++        raise ValueError("build and donor ABIs differ")
++
++    try:
++        stage = Path(directory)
++    except TypeError as exc:
++        raise ValueError("invalid staging directory") from exc
++    if not stage.is_dir():
++        raise ValueError("missing staging directory")
++
++    expected = "_ext" + donor["extension_suffix"]
++    found = False
++    for path in stage.rglob("_ext*.so"):
++        if not path.is_file():
++            continue
++        if path.name != expected:
++            raise ValueError(f"unexpected extension {path}, expected {expected}")
++        found = True
++    if not found:
++        raise ValueError("missing extensions")
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..469f305
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,111 @@
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++from solution import validate
++
++
++class ValidateTests(unittest.TestCase):
++    def setUp(self):
++        temp = TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.stage = Path(temp.name)
++        self.donor = {
++            "implementation": "cpython",
++            "cache_tag": "cpython-311",
++            "version": [3, 11],
++            "extension_suffix": ".cpython-311-x86_64-linux-gnu.so",
++        }
++        self.build = self.donor.copy()
++        self.extension = self.stage / "pkg" / ("_ext" + self.donor["extension_suffix"])
++        self.extension.parent.mkdir()
++        self.extension.touch()
++
++    def test_recursive_matches_and_unrelated_files(self):
++        self.assertIsNone(validate(self.build, self.donor, str(self.stage)))
++        (self.stage / self.extension.name).touch()
++        (self.stage / "_other.abi3.so").touch()
++        (self.stage / "_ext.so.bak").touch()
++        (self.stage / "_ext.old.so").mkdir()
++        self.build["version"] = (3, 11)
++        self.build["compiler"] = "gcc"
++        self.assertIsNone(validate(self.build, self.donor, self.stage))
++
++    def test_each_field_must_match(self):
++        for field, value in (
++            ("implementation", "CPython"),
++            ("cache_tag", "cpython-312"),
++            ("version", [3, 12]),
++            ("extension_suffix", ".cpython-311-aarch64-linux-gnu.so"),
++        ):
++            with self.subTest(field=field), self.assertRaises(ValueError):
++                validate({**self.build, field: value}, self.donor, self.stage)
++
++    def test_matching_invalid_descriptors(self):
++        for field in self.donor:
++            missing = self.donor.copy()
++            del missing[field]
++            with self.subTest(missing=field), self.assertRaises(ValueError):
++                validate(missing, missing, self.stage)
++            for value in (None, "", " ", 42):
++                invalid = {**self.donor, field: value}
++                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
++                    validate(invalid, invalid, self.stage)
++
++        pypy = {**self.donor, "implementation": "pypy"}
++        with self.assertRaises(ValueError):
++            validate(pypy, pypy, self.stage)
++        with self.assertRaises(ValueError):
++            validate(None, self.donor, self.stage)
++
++    def test_version_needs_two_integers_on_each_side(self):
++        for version in ([], [3], [3, 11, 0], "3.11", ["3", 11], [3, True], [3, 11.0]):
++            invalid = {**self.donor, "version": version}
++            with self.subTest(version=version), self.assertRaises(ValueError):
++                validate(invalid, invalid, self.stage)
++        # A float can compare equal to an integer on the other side.
++        float_version = {**self.donor, "version": [3, 11.0]}
++        for build, donor in ((float_version, self.donor), (self.build, float_version)):
++            with self.assertRaises(ValueError):
++                validate(build, donor, self.stage)
++
++    def test_missing_or_non_directory_stage(self):
++        for stage in (self.stage / "missing", self.extension, None):
++            with self.subTest(stage=stage), self.assertRaises(ValueError):
++                validate(self.build, self.donor, stage)
++
++    def test_requires_a_matching_file(self):
++        self.extension.unlink()
++        self.extension.mkdir()
++        (self.stage / "other.so").touch()
++        with self.assertRaises(ValueError):
++            validate(self.build, self.donor, self.stage)
++
++    def test_stale_files_fail_alone_and_alongside_a_match(self):
++        nested = self.stage / "other" / "pkg"
++        nested.mkdir(parents=True)
++        for name in (
++            "_ext.cpython-310-x86_64-linux-gnu.so",
++            "_ext.abi3.so",
++            "_ext.so",
++            "_ext_old" + self.donor["extension_suffix"],
++        ):
++            stale = nested / name
++            stale.touch()
++            with self.subTest(name=name, mixed=True), self.assertRaises(ValueError):
++                validate(self.build, self.donor, self.stage)
++            self.extension.unlink()
++            with self.subTest(name=name, mixed=False), self.assertRaises(ValueError):
++                validate(self.build, self.donor, self.stage)
++            stale.unlink()
++            self.extension.touch()
++
++    def test_generic_and_limited_abi_suffixes_are_not_interpreter_specific(self):
++        self.extension.unlink()
++        for suffix in (".so", ".abi3.so", ".abi3t.so"):
++            descriptor = {**self.donor, "extension_suffix": suffix}
++            candidate = self.stage / ("_ext" + suffix)
++            candidate.touch()
++            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
++                validate(descriptor, descriptor, self.stage)
++            candidate.unlink()

@@ -1,0 +1,189 @@
+diff --git a/solution.py b/solution.py
+index a48dd01..d14481f 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,6 +1,64 @@
++import errno
++import os
++import stat
++from contextlib import ExitStack, contextmanager
+ from pathlib import Path
+-def apply_event(root,index,relative_path,flags):
+-    result=dict(index);p=Path(root)/relative_path
+-    if p.is_file() and not p.is_symlink():result[relative_path]=p.read_text()
+-    else:result.pop(relative_path,None)
++
++
++MUST_SCAN_SUB_DIRS = 0x01
++
++
++@contextmanager
++def _directory(name, parent_fd=None):
++    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
++    try:
++        yield fd
++    finally:
++        os.close(fd)
++
++
++def _refresh(parent_fd, path, result, recursive):
++    name = path.name or "."
++    try:
++        mode = os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode
++        if stat.S_ISREG(mode):
++            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
++            fd = os.open(name, flags, dir_fd=parent_fd)
++            with os.fdopen(fd, encoding="utf-8") as file:
++                if stat.S_ISREG(os.fstat(fd).st_mode):
++                    result[path.as_posix()] = file.read()
++        elif recursive and stat.S_ISDIR(mode):
++            with _directory(name, parent_fd) as directory:
++                for child in os.listdir(directory):
++                    _refresh(directory, path / child, result, recursive)
++    except OSError as error:
++        # Entries may disappear or be replaced between stat and open.
++        if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR):
++            raise
++
++
++def apply_event(root, index, relative_path, flags):
++    path = Path(relative_path)
++    key = path.as_posix()
++    recursive = bool(flags & MUST_SCAN_SUB_DIRS)
++
++    # Invalidate first so a missing subtree also clears its former contents.
++    if recursive:
++        prefix = key + "/" if path.parts else ""
++        result = {k: v for k, v in index.items() if k != key and not k.startswith(prefix)}
++    else:
++        result = dict(index)
++        result.pop(key, None)
++
++    # O_NOFOLLOW protects only the last component of each open.
++    with ExitStack() as stack:
++        try:
++            parent = stack.enter_context(_directory(root))
++            for part in path.parts[:-1]:
++                parent = stack.enter_context(_directory(part, parent))
++        except OSError as error:
++            if error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
++                return result
++            raise
++        _refresh(parent, path, result, recursive)
+     return result
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..7e455ef
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,110 @@
++import os
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++from solution import apply_event
++
++
++class ApplyEventTests(unittest.TestCase):
++    def setUp(self):
++        temp = TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.root = Path(temp.name) / "root"
++        self.root.mkdir()
++
++    def write(self, path, content):
++        file = self.root / path
++        file.parent.mkdir(parents=True, exist_ok=True)
++        file.write_text(content, encoding="utf-8")
++
++    def test_rescan_replaces_only_the_affected_subtree(self):
++        self.write("a/nested/file", "café")
++        self.write("a/new", "added")
++        self.write("ab/file", "changed on disk")
++        index = {
++            "a": "formerly a file",
++            "a/nested/file": "old",
++            "a/gone/file": "deleted",
++            "ab/file": "keep",
++            "other": "also keep",
++        }
++        before = index.copy()
++
++        result = apply_event(str(self.root), index, "a", 0x101)
++
++        self.assertEqual(result, {
++            "a/nested/file": "café",
++            "a/new": "added",
++            "ab/file": "keep",
++            "other": "also keep",
++        })
++        self.assertEqual(index, before)
++        self.assertIsNot(result, index)
++
++    def test_deleted_subtree(self):
++        index = {"a/b/c": "gone", "a/d": "gone", "ab/c": "keep"}
++        self.assertEqual(
++            apply_event(self.root, index, "a/b", 1),
++            {"a/d": "gone", "ab/c": "keep"},
++        )
++        self.assertEqual(apply_event(self.root, index, "a", 1), {"ab/c": "keep"})
++
++    def test_nested_rescan_only_indexes_regular_files(self):
++        self.write("parent/a/b/file", "new")
++        os.mkfifo(self.root / "parent/a/pipe")
++        index = {"parent/a/pipe": "old", "parent/ab": "keep"}
++        self.assertEqual(
++            apply_event(self.root, index, "parent/a", 1),
++            {"parent/a/b/file": "new", "parent/ab": "keep"},
++        )
++
++    def test_rescan_after_directory_becomes_file(self):
++        self.write("a", "replacement")
++        index = {"a/old": "gone"}
++        self.assertEqual(apply_event(self.root, index, "a", 1), {"a": "replacement"})
++
++    def test_root_rescan(self):
++        self.write("top", "one")
++        self.write("dir/nested", "two")
++        for path in ("", "."):
++            with self.subTest(path=path):
++                self.assertEqual(
++                    apply_event(self.root, {"gone": "old"}, path, 1),
++                    {"top": "one", "dir/nested": "two"},
++                )
++
++    def test_ordinary_event_only_changes_the_named_file(self):
++        self.write("a/file", "new")
++        self.write("a/sibling", "unrelated")
++        index = {"a/file": "old", "a/gone": "old"}
++        updated = apply_event(self.root, index, "a/file", 2)
++        self.assertEqual(updated, {"a/file": "new", "a/gone": "old"})
++        self.assertEqual(apply_event(self.root, updated, "a/gone", 0), {"a/file": "new"})
++        self.assertEqual(apply_event(self.root, index, "a", 2), index)
++        self.assertEqual(index, {"a/file": "old", "a/gone": "old"})
++
++    def test_rescan_excludes_file_and_directory_symlinks(self):
++        self.write("a/real", "keep")
++        self.write("elsewhere/file", "skip")
++        (self.root / "a/link").symlink_to("real")
++        (self.root / "a/dir").symlink_to("../elsewhere")
++        (self.root / "a/broken").symlink_to("missing")
++        index = {"a/link": "stale", "a/dir/file": "stale"}
++        self.assertEqual(apply_event(self.root, index, "a", 1), {"a/real": "keep"})
++        self.assertEqual(apply_event(self.root, index, "a/dir", 1), {"a/link": "stale"})
++        self.assertEqual(apply_event(self.root, index, "a/link", 0), {"a/dir/file": "stale"})
++
++    def test_event_below_symlink_cannot_read_outside_root(self):
++        outside = self.root.parent / "outside"
++        outside.mkdir()
++        (outside / "file").write_text("private", encoding="utf-8")
++        (self.root / "link").symlink_to(outside)
++        index = {"link/file": "stale"}
++        for path, flags in (("link/file", 0), ("link/file", 1), ("link", 1), (".", 1)):
++            with self.subTest(path=path, flags=flags):
++                self.assertEqual(apply_event(self.root, index, path, flags), {})
++
++
++if __name__ == "__main__":
++    unittest.main()

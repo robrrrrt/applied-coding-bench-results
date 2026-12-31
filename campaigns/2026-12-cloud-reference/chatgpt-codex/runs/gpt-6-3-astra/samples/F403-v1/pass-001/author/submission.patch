@@ -1,0 +1,102 @@
+diff --git a/solution.py b/solution.py
+index 99a64b1..3cd7690 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,19 +1,32 @@
+ import contextlib
+-import select,time
+-def read_to_eof(sock,timeout=2):
+-    old=sock.gettimeout();sock.setblocking(False);out=[]
++import select
++import time
++
++
++def read_to_eof(sock, timeout=2):
++    original_timeout = sock.gettimeout()
++    deadline = time.monotonic() + timeout
++    chunks = []
+     try:
++        sock.setblocking(False)
+         with contextlib.closing(select.kqueue()) as queue:
+-            event=select.kevent(sock.fileno(),filter=select.KQ_FILTER_READ,flags=select.KQ_EV_ADD)
+-            queue.control([event],0)
+-            deadline=time.monotonic()+timeout
++            event = select.kevent(
++                sock.fileno(), filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD
++            )
++            queue.control([event], 0)
+             while True:
+-                remain=deadline-time.monotonic()
+-                if remain<=0:raise TimeoutError()
+-                events=queue.control(None,1,remain)
+-                if not events:raise TimeoutError()
+-                if events[0].flags&select.KQ_EV_EOF:return b''.join(out)
+-                data=sock.recv(4096)
+-                if not data:return b''.join(out)
+-                out.append(data)
+-    finally:sock.settimeout(old)
++                remaining = deadline - time.monotonic()
++                if remaining <= 0 or not queue.control(None, 1, remaining):
++                    raise TimeoutError()
++
++                # EV_EOF can accompany buffered data. The level-triggered filter
++                # stays ready until recv() returns the final empty read.
++                try:
++                    data = sock.recv(4096)
++                except BlockingIOError:
++                    continue
++                if not data:
++                    return b"".join(chunks)
++                chunks.append(data)
++    finally:
++        sock.settimeout(original_timeout)
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..14793bb
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,44 @@
++import select
++import socket
++import unittest
++
++from solution import read_to_eof
++
++
++@unittest.skipUnless(hasattr(select, "kqueue"), "requires kqueue")
++class ReadToEofTests(unittest.TestCase):
++    def setUp(self):
++        self.reader, self.peer = socket.socketpair()
++        self.addCleanup(self.reader.close)
++        self.addCleanup(self.peer.close)
++        self.peer.settimeout(1)
++
++    def test_half_close_with_multiple_reads_buffered(self):
++        self.reader.settimeout(0.5)
++        payload = bytes(range(256)) * 24
++        self.peer.sendall(payload)
++        self.peer.shutdown(socket.SHUT_WR)
++
++        self.assertEqual(read_to_eof(self.reader), payload)
++        self.assertEqual(self.reader.gettimeout(), 0.5)
++        self.reader.sendall(b"ack")
++        self.assertEqual(self.peer.recv(3), b"ack")
++
++    def test_empty_stream(self):
++        self.peer.shutdown(socket.SHUT_WR)
++        self.assertEqual(read_to_eof(self.reader), b"")
++        self.assertIsNone(self.reader.gettimeout())
++        self.assertTrue(self.reader.getblocking())
++
++    def test_data_without_eof_times_out(self):
++        for original_timeout in (None, 0.0, 0.5):
++            with self.subTest(original_timeout=original_timeout):
++                self.reader.settimeout(original_timeout)
++                self.peer.sendall(b"partial")
++
++                with self.assertRaises(TimeoutError):
++                    read_to_eof(self.reader, timeout=0.05)
++
++                self.assertEqual(self.reader.gettimeout(), original_timeout)
++                self.reader.sendall(b"x")
++                self.assertEqual(self.peer.recv(1), b"x")

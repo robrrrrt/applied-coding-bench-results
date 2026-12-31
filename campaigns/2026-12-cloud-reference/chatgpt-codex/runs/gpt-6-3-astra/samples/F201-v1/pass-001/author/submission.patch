@@ -1,0 +1,136 @@
+diff --git a/solution.py b/solution.py
+index f55509e..9c04e81 100644
+--- a/solution.py
++++ b/solution.py
+@@ -1,8 +1,36 @@
+-import subprocess,tempfile
++import subprocess
+ from pathlib import Path
++
++
+ def mount_image(dmg):
+-    mount=Path(tempfile.mkdtemp(prefix='update-mount-'))
+-    subprocess.run(['/usr/sbin/diskutil','image','attach','--readOnly','--nobrowse','--mountPoint',str(mount),str(dmg)],check=True,capture_output=True)
++    dmg = Path(dmg).absolute()
++    mount = dmg.parent / "mount"
++    # diskutil removes mount points it creates itself on unmount.
++    mount.mkdir(mode=0o700, exist_ok=True)
++    if mount.is_symlink():
++        raise FileExistsError(f"Mount point is a symbolic link: {mount}")
++
++    subprocess.run(
++        [
++            "/usr/sbin/diskutil",
++            "image",
++            "attach",
++            "--readOnly",
++            "--nobrowse",
++            "--mountPoint",
++            str(mount),
++            str(dmg),
++        ],
++        check=True,
++        capture_output=True,
++    )
+     return mount
++
++
+ def eject_image(mountpoint):
+-    subprocess.run(['/usr/sbin/diskutil','eject','force',str(mountpoint)],check=True,capture_output=True)
++    # diskutil eject unmounts the volume before returning.
++    subprocess.run(
++        ["/usr/sbin/diskutil", "eject", "force", str(mountpoint)],
++        check=True,
++        capture_output=True,
++    )
+diff --git a/test_solution.py b/test_solution.py
+new file mode 100644
+index 0000000..933e305
+--- /dev/null
++++ b/test_solution.py
+@@ -0,0 +1,85 @@
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++from solution import eject_image, mount_image
++
++
++class ImageTests(unittest.TestCase):
++    def setUp(self):
++        temp = tempfile.TemporaryDirectory(prefix="updater test ")
++        self.addCleanup(temp.cleanup)
++        self.dmg = Path(temp.name) / "update package.dmg"
++        self.mount = self.dmg.parent / "mount"
++
++    @patch("solution.subprocess.run")
++    def test_mount_directory_exists_before_attach(self, run):
++        self.addCleanup(os.chdir, Path.cwd())
++        os.chdir(self.dmg.parent)
++        expected = Path.cwd() / "mount"
++
++        def attach(args, **kwargs):
++            self.assertTrue(expected.is_dir())
++            self.assertEqual(args[args.index("--mountPoint") + 1], str(expected))
++            self.assertIn("--readOnly", args)
++            self.assertIn("--nobrowse", args)
++            self.assertTrue(kwargs["check"])
++
++        run.side_effect = attach
++        self.assertEqual(mount_image(self.dmg.name), expected)
++        run.assert_called_once()
++
++    @patch("solution.subprocess.run")
++    def test_mount_does_not_follow_symlink(self, run):
++        self.mount.symlink_to(self.dmg.parent, target_is_directory=True)
++        with self.assertRaises(FileExistsError):
++            mount_image(self.dmg)
++        run.assert_not_called()
++
++    @patch("solution.subprocess.run")
++    def test_command_failures_propagate(self, run):
++        run.side_effect = subprocess.CalledProcessError(1, "diskutil")
++        with self.assertRaises(subprocess.CalledProcessError):
++            mount_image(self.dmg)
++        with self.assertRaises(subprocess.CalledProcessError):
++            eject_image(self.mount)
++        self.assertTrue(run.call_args.kwargs["check"])
++
++    @unittest.skipUnless(sys.platform == "darwin", "requires macOS diskutil")
++    def test_read_only_image_lifecycle(self):
++        source = self.dmg.parent / "source"
++        source.mkdir()
++        (source / "marker").write_text("update contents")
++        subprocess.run(
++            [
++                "/usr/sbin/diskutil",
++                "image",
++                "create",
++                "from",
++                "--format",
++                "RAW",
++                source,
++                self.dmg,
++            ],
++            check=True,
++            stdout=subprocess.DEVNULL,
++        )
++        self.mount.mkdir()
++        original = self.mount.stat()
++        mounted = mount_image(self.dmg)
++        try:
++            self.assertEqual(mounted, self.mount)
++            self.assertEqual((mounted / "marker").read_text(), "update contents")
++            self.assertTrue(os.statvfs(mounted).f_flag & os.ST_RDONLY)
++        finally:
++            eject_image(mounted)
++        self.assertFalse((mounted / "marker").exists())
++        self.assertTrue(os.path.samestat(mounted.stat(), original))
++
++
++if __name__ == "__main__":
++    unittest.main()
